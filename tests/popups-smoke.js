@@ -8,7 +8,7 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
 (async () => {
   const hooks = new Map();
   const registrations = [];
-  const timers = [];
+  const microtasks = [];
   const documentListeners = new Map();
 
   class DialogV2 {
@@ -36,6 +36,7 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
     rendered: true,
     window: { windowId: "tabbed-window" },
     _tabbedApps: new Map(),
+    element: { ownerDocument: doc },
     _enqueueTransition: operation => operation(),
     async ensureDetachedWindow() { this.ensureCalls = (this.ensureCalls ?? 0) + 1; },
     async renderChild(app, options) {
@@ -49,7 +50,7 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
   };
 
   const doc = {
-    defaultView: { setTimeout(callback) { timers.push(callback); } },
+    defaultView: { queueMicrotask(callback) { microtasks.push(callback); } },
     addEventListener(type, callback, capture) { documentListeners.set(type, { callback, capture }); },
     removeEventListener(type) { documentListeners.delete(type); }
   };
@@ -116,7 +117,40 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
   }, {});
   assert.equal(standaloneNativeCalls, 1, "dialogs without a Tabbed click context retain native rendering");
 
-  for (const timer of timers) timer();
+  // A directory action may return a promise that remains pending. Its global
+  // capture context must still be released synchronously, otherwise dialogs
+  // from unrelated Foundry UI can be moved into Tabbed while it is pending.
+  const directoryEntryRegistration = registrations.find(entry =>
+    entry.target.endsWith("DocumentDirectory.prototype._onCreateEntry")
+  );
+  assert.ok(directoryEntryRegistration, "directory entry wrapper is available");
+  let resolveDirectoryOperation;
+  const pendingDirectoryOperation = new Promise(resolve => {
+    resolveDirectoryOperation = resolve;
+  });
+  const directoryOperation = directoryEntryRegistration.fn.call(
+    { element: { ownerDocument: doc } },
+    () => pendingDirectoryOperation,
+    { type: "click" },
+    { ownerDocument: doc }
+  );
+
+  const unrelatedDialog = new DialogV2();
+  let unrelatedNativeCalls = 0;
+  await dialogRegistration.fn.call(unrelatedDialog, async function () {
+    unrelatedNativeCalls += 1;
+    return this;
+  }, {});
+  assert.equal(
+    unrelatedNativeCalls,
+    1,
+    "an unrelated dialog stays in the native Foundry window while an async directory operation is pending"
+  );
+
+  resolveDirectoryOperation();
+  await directoryOperation;
+
+  for (const task of microtasks) task();
   console.log("Tabbed Foundry popup smoke tests passed.");
 })().catch(error => {
   console.error(error);

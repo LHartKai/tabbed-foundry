@@ -1288,6 +1288,144 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
   firstMacroHost._detachingApps = layoutStateBackup.detaching;
 
 
+  // Switching an active tab should update only active-state UI, preserving the
+  // existing tab nodes and their event handlers instead of rebuilding panes.
+  const activationHost = firstMacroHost;
+  const activationBackup = {
+    element: activationHost.element,
+    tree: activationHost._layoutTree,
+    activePaneId: activationHost._activePaneId,
+    scheduleLayout: activationHost._scheduleLayout,
+    renderWorkspace: activationHost._renderWorkspace,
+    persistLayout: activationHost.persistLayout
+  };
+  const createClassList = (initial = []) => {
+    const values = new Set(initial);
+    return {
+      contains(name) { return values.has(name); },
+      add(name) { values.add(name); },
+      remove(name) { values.delete(name); }
+    };
+  };
+  const createTabElement = (appId, active) => {
+    const attributes = new Map([["aria-pressed", String(active)]]);
+    const button = {
+      getAttribute(name) { return attributes.get(name) ?? null; },
+      setAttribute(name, value) { attributes.set(name, value); }
+    };
+    return {
+      dataset: { appId },
+      classList: createClassList(active ? ["active"] : []),
+      querySelector(selector) {
+        return selector === ".tabbed-foundry-tab-label" ? button : null;
+      },
+      button
+    };
+  };
+  const firstTab = createTabElement("activation-app-1", true);
+  const secondTab = createTabElement("activation-app-2", false);
+  const thirdTab = createTabElement("activation-app-3", true);
+  const firstPaneElement = {
+    dataset: { paneId: "activation-pane-a" },
+    classList: createClassList(["active"]),
+    querySelectorAll(selector) {
+      return selector === ".tabbed-foundry-tab" ? [firstTab, secondTab] : [];
+    }
+  };
+  const secondPaneElement = {
+    dataset: { paneId: "activation-pane-b" },
+    classList: createClassList(),
+    querySelectorAll(selector) {
+      return selector === ".tabbed-foundry-tab" ? [thirdTab] : [];
+    }
+  };
+  const workspace = {
+    querySelectorAll(selector) {
+      return selector === ".tabbed-foundry-pane"
+        ? [firstPaneElement, secondPaneElement]
+        : [];
+    }
+  };
+  activationHost.element = {
+    querySelector(selector) {
+      return selector === "[data-tabbed-workspace]" ? workspace : null;
+    }
+  };
+  const activationPaneA = {
+    type: "pane",
+    id: "activation-pane-a",
+    tabs: ["activation-app-1", "activation-app-2"],
+    activeId: "activation-app-1"
+  };
+  const activationPaneB = {
+    type: "pane",
+    id: "activation-pane-b",
+    tabs: ["activation-app-3"],
+    activeId: "activation-app-3"
+  };
+  activationHost._layoutTree = {
+    type: "split",
+    id: "activation-split",
+    direction: "horizontal",
+    ratio: 0.5,
+    first: activationPaneA,
+    second: activationPaneB
+  };
+  activationHost._activePaneId = activationPaneA.id;
+  let activationLayoutSchedules = 0;
+  let activationWorkspaceRenders = 0;
+  let activationPersists = 0;
+  activationHost._scheduleLayout = () => { activationLayoutSchedules += 1; };
+  activationHost._renderWorkspace = () => { activationWorkspaceRenders += 1; };
+  activationHost.persistLayout = () => { activationPersists += 1; };
+
+  activationHost.activate("activation-app-2", activationPaneA.id);
+  assert.equal(activationPaneA.activeId, "activation-app-2", "activation updates the active tab in the layout model");
+  assert.equal(firstTab.classList.contains("active"), false, "the previous tab loses its active class");
+  assert.equal(secondTab.classList.contains("active"), true, "the selected tab gains its active class");
+  assert.equal(firstTab.button.getAttribute("aria-pressed"), "false");
+  assert.equal(secondTab.button.getAttribute("aria-pressed"), "true");
+  assert.equal(firstPaneElement.classList.contains("active"), true, "the selected pane remains marked active");
+  assert.equal(secondPaneElement.classList.contains("active"), false, "other panes remain inactive");
+  assert.equal(activationLayoutSchedules, 1, "tab activation schedules child visibility/layout updates");
+  assert.equal(activationWorkspaceRenders, 0, "a normal tab switch does not rebuild the workspace");
+  assert.equal(activationPersists, 1, "tab activation still persists the layout");
+  assert.equal(workspace.querySelectorAll(".tabbed-foundry-pane")[0], firstPaneElement, "pane DOM nodes are retained");
+  assert.equal(firstPaneElement.querySelectorAll(".tabbed-foundry-tab")[1], secondTab, "tab DOM nodes are retained");
+
+  activationHost.activate("activation-app-3", activationPaneB.id);
+  assert.equal(activationHost._activePaneId, activationPaneB.id, "activating a tab in another pane changes the focused pane");
+  assert.equal(firstPaneElement.classList.contains("active"), false);
+  assert.equal(secondPaneElement.classList.contains("active"), true);
+  assert.equal(thirdTab.classList.contains("active"), true, "the other pane keeps its own active tab");
+  assert.equal(thirdTab.button.getAttribute("aria-pressed"), "true");
+  assert.equal(activationLayoutSchedules, 2);
+  assert.equal(activationWorkspaceRenders, 0);
+  assert.equal(activationPersists, 2);
+
+  activationHost.activate("activation-app-3", activationPaneB.id);
+  assert.equal(activationLayoutSchedules, 2, "activating the already active tab is a no-op");
+  assert.equal(activationWorkspaceRenders, 0);
+  assert.equal(activationPersists, 2, "an unchanged active state is not redundantly persisted");
+
+  activationHost.element = {
+    querySelector() {
+      return { querySelectorAll() { return []; } };
+    }
+  };
+  activationHost.activate("activation-app-1", activationPaneA.id);
+  assert.equal(activationPaneA.activeId, "activation-app-1", "activation still updates the model when workspace DOM is stale");
+  assert.equal(activationWorkspaceRenders, 1, "a missing pane in the rendered workspace falls back to a full render");
+  assert.equal(activationPersists, 3);
+
+  activationHost.element = activationBackup.element;
+  activationHost._layoutTree = activationBackup.tree;
+  activationHost._activePaneId = activationBackup.activePaneId;
+  activationHost._scheduleLayout = activationBackup.scheduleLayout;
+  activationHost._renderWorkspace = activationBackup.renderWorkspace;
+  activationHost.persistLayout = activationBackup.persistLayout;
+
+
   console.log("Tabbed Foundry smoke tests passed.");
 })().catch(error => {
   console.error(error);

@@ -1990,13 +1990,69 @@ class TabbedFoundryHost extends HandlebarsApplication {
     this.persistLayout();
   }
 
+  _updateWorkspaceActivation(pane) {
+    const workspace = this.element?.querySelector("[data-tabbed-workspace]");
+    if (!workspace) return false;
+
+    const paneElements = [...workspace.querySelectorAll(".tabbed-foundry-pane")];
+    const paneElement = paneElements.find(element => element.dataset.paneId === pane.id);
+    if (!paneElement) return false;
+
+    const tabElements = [...paneElement.querySelectorAll(".tabbed-foundry-tab")];
+    const tabControls = tabElements.map(tab => ({
+      tab,
+      button: tab.querySelector(".tabbed-foundry-tab-label")
+    }));
+    if (
+      !tabControls.some(({ tab }) => tab.dataset.appId === pane.activeId) ||
+      tabControls.some(({ button }) => !button)
+    ) return false;
+
+    // The pane tree and tab order are unchanged here. Update only the state
+    // classes and accessibility pressed state, leaving drag/drop listeners,
+    // context menus, close handlers and divider elements intact.
+    for (const element of paneElements) {
+      const active = element.dataset.paneId === this._activePaneId;
+      const hasActiveClass = element.classList.contains("active");
+      if (active !== hasActiveClass) {
+        if (active) element.classList.add("active");
+        else element.classList.remove("active");
+      }
+    }
+
+    for (const { tab, button } of tabControls) {
+      const active = tab.dataset.appId === pane.activeId;
+      const hasActiveClass = tab.classList.contains("active");
+      if (active !== hasActiveClass) {
+        if (active) tab.classList.add("active");
+        else tab.classList.remove("active");
+      }
+
+      const pressed = String(active);
+      if (button.getAttribute("aria-pressed") !== pressed) {
+        button.setAttribute("aria-pressed", pressed);
+      }
+    }
+
+    return true;
+  }
+
   activate(appId, paneId) {
     const pane = this._findPane(this._layoutTree, paneId) || this._findPaneForApp(appId);
     if (!pane || !pane.tabs.includes(appId)) return;
+
+    if (pane.activeId === appId && this._activePaneId === pane.id) return;
+
     pane.activeId = appId;
     this._activePaneId = pane.id;
-    for (const app of this._tabbedApps.values()) this._decorateChild(app);
-    this._renderWorkspace();
+
+    if (this._updateWorkspaceActivation(pane)) {
+      this._scheduleLayout();
+    } else {
+      // The workspace may not have rendered yet or may be structurally stale.
+      // Retain the full-render path as a safe fallback for those cases.
+      this._renderWorkspace();
+    }
     this.persistLayout();
   }
 

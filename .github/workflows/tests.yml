@@ -11,6 +11,7 @@ on:
       - perf/safe-optimizations
       - perf/batch-layout-geometry-reads
       - perf/reduce-redundant-layout-writes
+      - perf/incremental-tab-activation
 
 permissions:
   contents: read

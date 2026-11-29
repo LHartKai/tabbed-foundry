@@ -579,6 +579,8 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
   assert.match(source, /CONFIG\.ui\?\.\[tabName\]/, "sidebar popout restoration can fall back to the Foundry v14 core class registry");
   assert.match(source, /await tab\.renderPopout\(\)/, "core sidebar popouts are restored through the native sidebar API");
   assert.match(source, /matchingSidebarPopout/, "sidebar popouts can match stable tab identity when options.id differs");
+  assert.match(source, /isRegisteredSidebarPopout/, "registered sidebar popouts are distinguished from their native in-sidebar tabs");
+  assert.match(source, /async openHost\(\)/, "the public API can reopen a closed Tabbed host");
   assert.match(source, /target\.restorePendingApplication\(app\)/, "intercepted popouts retain their original saved pane");
   assert.match(source, /isDirectoryPopout[\s\S]*?app\.isPopout === true/, "native directory tabs are not mistaken for saved popout windows");
   assert.match(source, /directoryMatches\.length === 1/, "a recreated directory popout is mapped to its unique saved pane by class");

@@ -1511,7 +1511,7 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
   closeHost._closeWhenEmpty = () => {};
   closeHost.release(closingId, { closeWhenEmpty: false });
   assert.equal(closeWorkspaceRenders, 0, "closing one of multiple tabs does not rebuild the workspace");
-  assert.equal(closeLayoutSchedules, 1, "the remaining child layout is scheduled once");
+  assert.equal(closeLayoutSchedules, 0, "an in-place tab close does not schedule redundant geometry work");
   assert.deepEqual(closePane.tabs, [remainingId], "the closed application is removed from the pane model");
   assert.equal(closePane.activeId, remainingId, "closing the active tab selects the remaining tab");
   assert.deepEqual(renderedCloseTabs, [remainingTabElement], "only the closed tab element is removed");

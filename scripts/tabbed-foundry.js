@@ -2210,8 +2210,7 @@ class TabbedFoundryHost extends HandlebarsApplication {
 
     const updatedInPlace = canRemoveTabInPlace &&
       this._removeTabFromRenderedPane(paneBeforeRemoval, id);
-    if (updatedInPlace) this._scheduleLayout();
-    else this._renderWorkspace({ immediateLayout: true });
+    if (!updatedInPlace) this._renderWorkspace({ immediateLayout: true });
 
     this.persistLayout();
     if (closeWhenEmpty) this._closeWhenEmpty();

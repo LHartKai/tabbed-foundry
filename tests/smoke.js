@@ -1081,6 +1081,109 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
   assert.equal(originalTab.parent, originalParent, "repeated macro execution still leaves the original app in its original host");
   assert.deepEqual(env.context.game.settings.get("tabbed-foundry", "layoutState"), originalSavedLayout, "running the macro never overwrites the ordinary Tabbed layout");
 
+  // Layout geometry is read for every pane before child styles are written.
+  // This guards against read/write interleaving that can force repeated layout.
+  const geometryHost = firstMacroHost;
+  const geometryBackup = {
+    element: geometryHost.element,
+    tree: geometryHost._layoutTree,
+    apps: geometryHost._tabbedApps,
+    panes: geometryHost._paneContentElements,
+    detaching: geometryHost._detachingApps
+  };
+  const geometryEvents = [];
+  const makeGeometryChild = label => {
+    const values = new Map();
+    const attributes = new Map();
+    return {
+      style: {
+        setProperty(property, value, priority) {
+          geometryEvents.push("write:" + label + ":" + property);
+          values.set(property, { value, priority });
+        },
+        getPropertyValue(property) {
+          return values.get(property)?.value ?? "";
+        }
+      },
+      classList: { add() {} },
+      hidden: false,
+      getAttribute(name) {
+        return attributes.get(name) ?? null;
+      },
+      setAttribute(name, value) {
+        attributes.set(name, value);
+      },
+      values
+    };
+  };
+  const geometryChildA = makeGeometryChild("child-a");
+  const geometryChildB = makeGeometryChild("child-b");
+  const geometryAppA = "geometry-app-a";
+  const geometryAppB = "geometry-app-b";
+  const geometryPaneA = {
+    type: "pane",
+    id: "geometry-pane-a",
+    tabs: [geometryAppA],
+    activeId: geometryAppA
+  };
+  const geometryPaneB = {
+    type: "pane",
+    id: "geometry-pane-b",
+    tabs: [geometryAppB],
+    activeId: geometryAppB
+  };
+  geometryHost.element = {};
+  geometryHost._layoutTree = {
+    type: "split",
+    id: "geometry-split",
+    direction: "horizontal",
+    ratio: 0.5,
+    first: geometryPaneA,
+    second: geometryPaneB
+  };
+  geometryHost._tabbedApps = new Map([
+    [geometryAppA, { element: geometryChildA }],
+    [geometryAppB, { element: geometryChildB }]
+  ]);
+  geometryHost._paneContentElements = new Map([
+    [geometryPaneA.id, {
+      getBoundingClientRect() {
+        geometryEvents.push("read:pane-a");
+        return { left: 10, top: 20, width: 400, height: 600 };
+      }
+    }],
+    [geometryPaneB.id, {
+      getBoundingClientRect() {
+        geometryEvents.push("read:pane-b");
+        return { left: 415, top: 20, width: 400, height: 600 };
+      }
+    }]
+  ]);
+  geometryHost._detachingApps = new Set();
+
+  geometryHost._layoutChildren();
+  const firstGeometryWrite = geometryEvents.findIndex(event => event.startsWith("write:"));
+  assert.deepEqual(
+    geometryEvents.slice(0, firstGeometryWrite),
+    ["read:pane-a", "read:pane-b"],
+    "all panel geometry is read before any child style is written"
+  );
+  assert.equal(
+    geometryEvents.filter(event => event.startsWith("write:")).length,
+    12,
+    "both children receive all six required positioning styles"
+  );
+  assert.equal(geometryChildA.style.getPropertyValue("left"), "10px");
+  assert.equal(geometryChildA.style.getPropertyValue("width"), "400px");
+  assert.equal(geometryChildB.style.getPropertyValue("left"), "415px");
+  assert.equal(geometryChildB.style.getPropertyValue("width"), "400px");
+
+  geometryHost.element = geometryBackup.element;
+  geometryHost._layoutTree = geometryBackup.tree;
+  geometryHost._tabbedApps = geometryBackup.apps;
+  geometryHost._paneContentElements = geometryBackup.panes;
+  geometryHost._detachingApps = geometryBackup.detaching;
+
   console.log("Tabbed Foundry smoke tests passed.");
 })().catch(error => {
   console.error(error);

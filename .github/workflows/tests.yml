@@ -8,6 +8,7 @@ on:
     branches:
       - feature/session-macro-instances
       - perf/safe-optimizations
+      - perf/batch-layout-geometry-reads
 
 permissions:
   contents: read

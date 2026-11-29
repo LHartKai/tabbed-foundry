@@ -192,10 +192,20 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
   assert.equal(existingNativeCalls, 1, "already-rendered ApplicationV2 instances keep native refresh behavior");
   assert.equal(existingPopup.parent, null, "an existing application is not adopted a second time");
 
-  // A second macro-created host in a different Electron document must capture
-  // its own dialogs, independently of the first host.
-  const click2 = secondDocument.listeners.get("click");
-  assert.ok(click2?.capture, "the second Tabbed host gets its own document listener");
+  // A second macro-created host is first rendered in the main document, then
+  // detached into its own Electron document. The hook must move its capture
+  // listener from the former document to the new one.
+  const detachedMacroDocument = makeDocument();
+  const detachedMacroWindow = { document: detachedMacroDocument.document };
+  for (const callback of hooks.get("openDetachedWindow") ?? []) {
+    callback("tabbed-window-2", detachedMacroWindow);
+  }
+  assert.equal(secondDocument.listeners.has("click"), false, "the macro host stops listening in its previous document");
+  secondHost.element.ownerDocument = detachedMacroDocument.document;
+  child2.element.ownerDocument = detachedMacroDocument.document;
+
+  const click2 = detachedMacroDocument.listeners.get("click");
+  assert.ok(click2?.capture, "the detached macro host binds its own document listener");
   click2.callback({ target: target2 });
   const secondHostDialog = new DialogV2();
   secondHostDialog.id = "macro-session-dialog";

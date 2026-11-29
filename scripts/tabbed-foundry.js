@@ -581,7 +581,7 @@ class TabbedFoundryHost extends HandlebarsApplication {
       "  console.error(\"[Tabbed Foundry] Não foi possível abrir a sessão do macro.\", error);",
       "  ui.notifications?.error(\"Não foi possível recriar esta sessão do Tabbed Foundry. Consulte o console.\");",
       "});"
-    ].join("\\n");
+    ].join("\n");
 
     try {
       const MacroClass = getDocumentClass("Macro");
@@ -987,6 +987,20 @@ class TabbedFoundryHost extends HandlebarsApplication {
     }
     try {
       await this._adoptApplication(app, {}, { preserveLayout: true });
+      const savedTabGroups = record.tabGroups ?? app._tabbedRestoredTabGroups ?? {};
+      for (const [group, tab] of Object.entries(savedTabGroups)) {
+        if (typeof tab !== "string" || !tab || typeof app.changeTab !== "function") continue;
+        try {
+          app.changeTab(tab, group, { force: true });
+        } catch (error) {
+          console.warn(
+            "[" + MODULE_ID + "] Não foi possível restaurar a guia interna '" + tab +
+            "' do grupo '" + group + "' em " + record.title + ".",
+            error
+          );
+        }
+      }
+      delete app._tabbedRestoredTabGroups;
       pending.apps = pending.apps.filter(item => item !== record);
       this._renderWorkspace();
       if (pending.apps.length === 0) {
@@ -2027,6 +2041,49 @@ async function getOrCreateWorkspaceAnchor() {
   return sidebar;
 }
 
+async function openSessionSnapshot(snapshot, sessionName = "") {
+  if (
+    !snapshot ||
+    snapshot.version !== 1 ||
+    !snapshot.tree ||
+    !Array.isArray(snapshot.apps) ||
+    snapshot.apps.length === 0
+  ) {
+    throw new TypeError("O macro não contém uma sessão válida do Tabbed Foundry.");
+  }
+
+  const sessionId = foundry.utils.randomID();
+  const safeName = String(sessionName || "Sessão").trim() || "Sessão";
+  const instance = new TabbedFoundryHost(
+    {
+      id: "tabbed-foundry-session-" + sessionId,
+      window: { title: "Tabbed Foundry — " + safeName }
+    },
+    { persistLayout: false, sessionId }
+  );
+
+  try {
+    await instance.ensureDetachedWindow();
+    await instance.restorePersistedLayout(snapshot, { cloneApplications: true });
+    if (instance._tabbedApps.size !== snapshot.apps.length) {
+      throw new Error(
+        "A sessão foi aberta com " + instance._tabbedApps.size +
+        " de " + snapshot.apps.length + " guias. A criação foi cancelada para não abrir uma sessão incompleta."
+      );
+    }
+    instance.bringToFront();
+    return instance;
+  } catch (error) {
+    try {
+      await instance.close();
+    } catch (closeError) {
+      console.warn("[" + MODULE_ID + "] Não foi possível limpar a janela incompleta da sessão.", closeError);
+    }
+    tabbedHosts.delete(instance);
+    throw error;
+  }
+}
+
 async function getOrCreateHost() {
   // A return-to-workspace operation temporarily attaches the host to the main
   // window. Wait for that transfer before deciding whether it needs detaching.
@@ -2243,6 +2300,12 @@ Hooks.once("ready", async () => {
       const openedHost = await getOrCreateHost();
       openedHost.bringToFront();
       return openedHost;
+    },
+    async openSession(snapshot, sessionName = "") {
+      return openSessionSnapshot(snapshot, sessionName);
+    },
+    get instances() {
+      return [...tabbedHosts];
     },
     async closeHost() {
       if (host) await host.close();

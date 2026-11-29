@@ -12,24 +12,25 @@ const documentBindings = new Set();
 let activePopupCapture = null;
 let popupCaptureInstalled = false;
 
-function getTabbedHost() {
+function getTabbedHosts() {
   const api = game.modules.get(MODULE_ID)?.api;
-  if (!api?.enabled) return null;
-  const candidate = api.host;
-  return candidate?.rendered ? candidate : null;
+  if (!api) return [];
+  const registered = Array.isArray(api.instances) ? api.instances : [];
+  const candidates = new Set(registered);
+  if (api.host) candidates.add(api.host);
+  return [...candidates].filter(candidate => candidate?.rendered);
 }
 
 function findHostForApplication(app, doc) {
-  const candidate = getTabbedHost();
-  if (!candidate || !app || !doc || candidate.element?.ownerDocument !== doc) return null;
+  if (!app || !doc) return null;
 
-  // The main Foundry window and the detached host can share the same
-  // ownerDocument. Document equality alone does not prove that this directory
-  // belongs to Tabbed; require the exact application instance to be managed
-  // as one of the host's children.
-  const isTabbedChild = app.parent === candidate ||
-    (candidate._tabbedApps instanceof Map && [...candidate._tabbedApps.values()].includes(app));
-  return isTabbedChild ? candidate : null;
+  // More than one Tabbed host can be open at once. Resolve the exact owner
+  // through the child application, not through the legacy singleton host.
+  return getTabbedHosts().find(candidate => {
+    if (candidate.element?.ownerDocument !== doc) return false;
+    return app.parent === candidate ||
+      (candidate._tabbedApps instanceof Map && [...candidate._tabbedApps.values()].includes(app));
+  }) ?? null;
 }
 
 function withPopupCaptureContext(targetHost, callback) {
@@ -144,7 +145,12 @@ function installPopupCapture() {
       "foundry.applications.api.DialogV2.prototype.render",
       function (wrapped, options = {}, legacyOptions = {}) {
         const capture = activePopupCapture;
-        if (!capture || !capture.host?.rendered || !getTabbedHost() || this === capture.host) {
+        if (
+          !capture ||
+          !capture.host?.rendered ||
+          !getTabbedHosts().includes(capture.host) ||
+          this === capture.host
+        ) {
           return wrapped(options, legacyOptions);
         }
         // Consume the current call context on its first dialog. Later dialogs
@@ -190,15 +196,15 @@ Hooks.once("init", () => {
   installPopupCapture();
 
   Hooks.on("renderApplicationV2", (app, element) => {
-    const targetHost = getTabbedHost();
-    if (targetHost && app === targetHost) bindHostDocument(targetHost, element?.ownerDocument);
+    if (!getTabbedHosts().includes(app)) return;
+    bindHostDocument(app, element?.ownerDocument);
   });
 
   Hooks.on("openDetachedWindow", (windowId, win) => {
-    const targetHost = getTabbedHost();
-    if (!targetHost) return;
-    if (targetHost.window?.windowId && targetHost.window.windowId !== windowId) return;
-    bindHostDocument(targetHost, win?.document);
+    const targetHost = getTabbedHosts().find(candidate =>
+      candidate.window?.windowId === windowId
+    );
+    if (targetHost) bindHostDocument(targetHost, win?.document);
   });
 
   Hooks.on("closeDetachedWindow", (_windowId, win) => unbindDetachedDocument(win));

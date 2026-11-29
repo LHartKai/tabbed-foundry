@@ -10,7 +10,7 @@ const { ApplicationV2, DialogV2 } = foundry.applications.api;
 const popupRenderBypass = new WeakSet();
 const boundDocuments = new WeakMap();
 const documentBindings = new Set();
-const INTERACTION_EVENTS = ["pointerdown", "click", "contextmenu", "keydown", "focusin", "submit", "change"];
+const INTERACTION_EVENTS = ["pointerdown", "pointerup", "click", "dblclick", "contextmenu", "keydown", "keyup", "focusin", "submit", "change", "dragstart", "drop"];
 
 let activeInteractionContext = null;
 let popupCaptureInstalled = false;
@@ -121,10 +121,14 @@ function getActiveInteractionContext() {
   return context;
 }
 
-function rememberRoutedApplication(targetHost, app) {
+function rememberRoutedApplication(targetHost, app, originContext) {
+  // An application may finish rendering after the user has already interacted
+  // with a different app/window. Only extend the exact interaction context
+  // that initiated this render; never attach it to a newer unrelated context.
   const context = activeInteractionContext;
   if (
-    !context ||
+    !originContext ||
+    context !== originContext ||
     context.host !== targetHost ||
     context.document !== app?.element?.ownerDocument
   ) return;
@@ -248,7 +252,7 @@ function isOverlayApplication(app) {
   return app instanceof DialogV2 || OVERLAY_APPLICATIONS.has(app?.constructor?.name);
 }
 
-function renderApplicationInHost(app, targetHost, options, nativeRender) {
+function renderApplicationInHost(app, targetHost, options, nativeRender, originContext) {
   if (!(app instanceof ApplicationV2) || popupRenderBypass.has(app) || !targetHost?.rendered) {
     return nativeRender();
   }
@@ -264,7 +268,7 @@ function renderApplicationInHost(app, targetHost, options, nativeRender) {
     popupRenderBypass.add(app);
     return Promise.resolve(targetHost.adopt(app, options))
       .then(result => {
-        rememberRoutedApplication(targetHost, app);
+        rememberRoutedApplication(targetHost, app, originContext);
         return result;
       })
       .finally(() => popupRenderBypass.delete(app));
@@ -322,7 +326,8 @@ function installPopupCapture() {
           this,
           origin.host,
           renderOptions,
-          () => wrapped(options, legacyOptions)
+          () => wrapped(options, legacyOptions),
+          origin
         );
       },
       "MIXED"

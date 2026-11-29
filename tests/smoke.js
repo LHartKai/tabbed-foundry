@@ -283,6 +283,51 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
   );
   assert.equal(actionPanel.rendered, true);
 
+  // A session macro must still clone OP2 panels when their source windows are
+  // closed. The system exposes singleton openers, not the module-scoped classes.
+  await investigationPanel.close();
+  await actionPanel.close();
+  env.ApplicationV2._instances.delete(investigationPanel);
+  env.ApplicationV2._instances.delete(actionPanel);
+
+  const investigationClone = await env.context.reopenSessionApplication({
+    id: "op2-painel-investigacao",
+    className: "PainelInvestigacao",
+    title: "Painel de investigação",
+    identity: {
+      key: "module:ordem-paranormal:PainelInvestigacao:op2-painel-investigacao:50",
+      moduleId: "ordem-paranormal",
+      className: "PainelInvestigacao",
+      configuredId: "op2-painel-investigacao",
+      uniqueId: "50",
+      documentUuid: null
+    },
+    options: { uniqueId: "50" }
+  }, "macro-op2");
+  assert.ok(investigationClone instanceof PainelInvestigacao);
+  assert.match(investigationClone.id, /^tabbed-session-macro-op2-painelinvestigacao-/);
+  assert.notEqual(investigationClone, investigationPanel, "OP2 investigation macros clone instead of reusing the singleton source");
+  assert.equal(investigationPanel.rendered, false, "the temporary OP2 investigation source is closed after resolving its class");
+
+  const actionClone = await env.context.reopenSessionApplication({
+    id: "op2-painel-acao",
+    className: "PainelAcaoApp",
+    title: "Cena de ação",
+    identity: {
+      key: "module:ordem-paranormal:PainelAcaoApp:op2-painel-acao:51",
+      moduleId: "ordem-paranormal",
+      className: "PainelAcaoApp",
+      configuredId: "op2-painel-acao",
+      uniqueId: "51",
+      documentUuid: null
+    },
+    options: { uniqueId: "51" }
+  }, "macro-op2");
+  assert.ok(actionClone instanceof PainelAcaoApp);
+  assert.match(actionClone.id, /^tabbed-session-macro-op2-painelacaoapp-/);
+  assert.notEqual(actionClone, actionPanel, "OP2 action macros clone instead of reusing the singleton source");
+  assert.equal(actionPanel.rendered, false, "the temporary OP2 action source is closed after resolving its class");
+
   class EnhancedJournal extends env.ApplicationV2 {
     constructor(document) {
       super();

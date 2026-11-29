@@ -1551,7 +1551,7 @@ class TabbedFoundryHost extends HandlebarsApplication {
     divider.addEventListener("pointerdown", (event) => this._startDividerResize(event, node, split, first, second));
     divider.addEventListener("dblclick", () => {
       node.ratio = 0.5;
-      this._applySplitRatio(node, split, first, second);
+      this._applySplitRatio(node, split, first, second, size);
       this._scheduleLayout();
       this.persistLayout();
     });
@@ -1576,9 +1576,15 @@ class TabbedFoundryHost extends HandlebarsApplication {
     parentElement.append(split);
   }
 
-  _applySplitRatio(node, split, first, second) {
-    const bounds = split.getBoundingClientRect();
-    const size = node.direction === "horizontal" ? bounds.width : bounds.height;
+  _applySplitRatio(node, split, first, second, measuredSize = null) {
+    // During pointer-driven resizing, reuse the dimensions captured at pointerdown.
+    // This avoids forcing a layout read on every pointermove event.
+    const size = Number.isFinite(measuredSize)
+      ? measuredSize
+      : (() => {
+          const bounds = split.getBoundingClientRect();
+          return node.direction === "horizontal" ? bounds.width : bounds.height;
+        })();
     const minRatio = size > 0 ? Math.min(0.5, 180 / size) : 0.18;
     const ratio = Math.max(minRatio, Math.min(1 - minRatio, node.ratio));
     node.ratio = ratio;

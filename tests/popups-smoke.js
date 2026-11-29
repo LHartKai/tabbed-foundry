@@ -85,8 +85,8 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
   const dialogRegistration = registrations.find(entry => entry.target === "foundry.applications.api.DialogV2.prototype.render");
   assert.ok(dialogRegistration, "DialogV2 render is intercepted");
   assert.ok(!registrations.some(entry => entry.target === "foundry.applications.api.ApplicationV2.prototype.render"), "ApplicationV2 render is not globally intercepted");
-  assert.ok(registrations.some(entry => entry.target.endsWith("DocumentDirectory.prototype._onCreateEntry")), "directory create actions receive a persistent context");
-  assert.ok(registrations.some(entry => entry.target.endsWith("DocumentDirectory.prototype._onCreateFolder")), "directory folder actions receive a persistent context");
+  assert.ok(registrations.some(entry => entry.target.endsWith("DocumentDirectory.prototype._onCreateEntry")), "directory create actions receive a scoped context");
+  assert.ok(registrations.some(entry => entry.target.endsWith("DocumentDirectory.prototype._onCreateFolder")), "directory folder actions receive a scoped context");
 
   for (const callback of hooks.get("renderApplicationV2") ?? []) callback(host, { ownerDocument: doc });
   const click = documentListeners.get("click");

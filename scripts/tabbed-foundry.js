@@ -685,7 +685,28 @@ class TabbedFoundryHost extends HandlebarsApplication {
       let app = this._findRestorableApplication(record);
       if (!app) app = await reopenKnownApplication(record);
       if (!app) app = await reopenDocumentSheet(record);
-      if (app && !this._tabbedApps.has(app.id)) {
+
+      if (!app) {
+        console.warn(
+          "[" + MODULE_ID + "] Não foi possível localizar nem recriar a aplicação salva " + record.title + ".",
+          {
+            savedId: record.id,
+            savedClass: record.className,
+            savedIdentity: getRecordIdentity(record),
+            availableApplications: getOpenApplications()
+              .filter(candidate => candidate instanceof ApplicationV2)
+              .map(candidate => ({
+                id: String(candidate.id),
+                className: candidate.constructor?.name ?? "",
+                tabName: candidate.tabName ?? null,
+                isPopout: candidate.isPopout ?? null
+              }))
+          }
+        );
+        continue;
+      }
+
+      if (!this._tabbedApps.has(app.id)) {
         const restored = await this.restorePendingApplication(app);
         if (!restored) {
           console.warn(
@@ -697,7 +718,8 @@ class TabbedFoundryHost extends HandlebarsApplication {
               savedClass: record.className,
               restoredClass: app.constructor?.name,
               parentId: app.parent?.id ?? null,
-              workspaceId: workspaceAnchor?.id ?? null
+              workspaceId: workspaceAnchor?.id ?? null,
+              restoredIdentity: getApplicationIdentity(app)
             }
           );
         }
@@ -1109,10 +1131,19 @@ class TabbedFoundryHost extends HandlebarsApplication {
       const content = doc.createElement("div");
       content.className = "tabbed-foundry-pane-content";
       content.dataset.paneContent = node.id;
-      if (node.tabs.length === 0) {
+      const hasRestoredTab = node.tabs.some(appId => this._tabbedApps.has(appId));
+      if (node.tabs.length === 0 || !hasRestoredTab) {
         const empty = doc.createElement("div");
         empty.className = "tabbed-foundry-pane-empty";
-        empty.textContent = "Arraste uma aba para este painel";
+        if (node.tabs.length === 0) {
+          empty.textContent = "Arraste uma aba para este painel";
+        } else {
+          const pendingIds = new Set((this._pendingRestore?.apps ?? []).map(record => record.id));
+          const pendingCount = node.tabs.filter(appId => pendingIds.has(appId)).length;
+          empty.textContent = pendingCount
+            ? "Recuperando " + pendingCount + " aplicação(ões) salva(s)..."
+            : "As aplicações salvas deste painel não foram recuperadas. Consulte o console.";
+        }
         content.append(empty);
       }
       this._paneContentElements.set(node.id, content);

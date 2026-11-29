@@ -158,7 +158,7 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
   persistentSheet.options = { id: "ActorSheet", uniqueId: "primary" };
   persistentSheet.document = { uuid: "Actor.persistent-test" };
   const sheetIdentity = env.context.getApplicationIdentity(persistentSheet);
-  assert.equal(sheetIdentity.key, "document:Actor.persistent-test:PersistentSheet:");
+  assert.equal(sheetIdentity.key, "document:Actor.persistent-test:PersistentSheet:primary");
   assert.equal(sheetIdentity.documentUuid, "Actor.persistent-test");
   assert.equal(sheetIdentity.configuredId, "ActorSheet");
   assert.equal(sheetIdentity.uniqueId, "primary");

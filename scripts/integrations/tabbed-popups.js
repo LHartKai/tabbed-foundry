@@ -19,10 +19,17 @@ function getTabbedHost() {
   return candidate?.rendered ? candidate : null;
 }
 
-function findHostForDocument(doc) {
+function findHostForApplication(app, doc) {
   const candidate = getTabbedHost();
-  if (!candidate || !doc || candidate.element?.ownerDocument !== doc) return null;
-  return candidate;
+  if (!candidate || !app || !doc || candidate.element?.ownerDocument !== doc) return null;
+
+  // The main Foundry window and the detached host can share the same
+  // ownerDocument. Document equality alone does not prove that this directory
+  // belongs to Tabbed; require the exact application instance to be managed
+  // as one of the host's children.
+  const isTabbedChild = app.parent === candidate ||
+    (candidate._tabbedApps instanceof Map && [...candidate._tabbedApps.values()].includes(app));
+  return isTabbedChild ? candidate : null;
 }
 
 function withPopupCaptureContext(targetHost, callback) {
@@ -30,20 +37,14 @@ function withPopupCaptureContext(targetHost, callback) {
   const previous = activePopupCapture;
   const capture = { host: targetHost, previous };
   activePopupCapture = capture;
-  let result;
   try {
-    result = callback();
-  } catch (error) {
+    // Keep the context only for the synchronous call that originated in the
+    // Tabbed child. Holding this module-global state until an async operation
+    // settles can capture unrelated dialogs opened elsewhere in Foundry.
+    return callback();
+  } finally {
     if (activePopupCapture === capture) activePopupCapture = previous;
-    throw error;
   }
-  if (result && typeof result.then === "function") {
-    return Promise.resolve(result).finally(() => {
-      if (activePopupCapture === capture) activePopupCapture = previous;
-    });
-  }
-  if (activePopupCapture === capture) activePopupCapture = previous;
-  return result;
 }
 
 function unbindDocument(doc) {
@@ -74,9 +75,16 @@ function bindHostDocument(targetHost, doc) {
     const previous = activePopupCapture;
     const capture = { host: targetHost, previous };
     activePopupCapture = capture;
-    doc.defaultView?.setTimeout(() => {
+    // Keep the marker through the current task and its promise microtasks,
+    // then clear it before a later unrelated UI interaction can reuse it.
+    const clearCapture = () => {
       if (activePopupCapture === capture) activePopupCapture = previous;
-    }, 0);
+    };
+    if (typeof doc.defaultView?.setTimeout === "function") {
+      doc.defaultView.setTimeout(clearCapture, 0);
+    } else {
+      Promise.resolve().then(clearCapture);
+    }
   };
 
   doc.addEventListener("click", listener, true);
@@ -139,8 +147,8 @@ function installPopupCapture() {
         if (!capture || !capture.host?.rendered || !getTabbedHost() || this === capture.host) {
           return wrapped(options, legacyOptions);
         }
-        // Consume the context on the first dialog only. This prevents a long
-        // async create flow from capturing unrelated dialogs opened afterward.
+        // Consume the current call context on its first dialog. Later dialogs
+        // must not inherit it from this interaction.
         if (activePopupCapture === capture) activePopupCapture = capture.previous;
         const renderOptions = normalizeRenderOptions(options, legacyOptions);
         return renderPopupInHost(this, capture.host, renderOptions, () => wrapped(options, legacyOptions));
@@ -164,7 +172,7 @@ function installPopupCapture() {
         target,
         function (wrapped, event, button, ...args) {
           const doc = this?.element?.ownerDocument ?? button?.ownerDocument ?? event?.currentTarget?.ownerDocument;
-          const targetHost = findHostForDocument(doc);
+          const targetHost = findHostForApplication(this, doc);
           return withPopupCaptureContext(targetHost, () => wrapped(event, button, ...args));
         },
         "WRAPPER"

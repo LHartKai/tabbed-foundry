@@ -603,13 +603,18 @@ class TabbedFoundryHost extends HandlebarsApplication {
     buttons.push({
       action: "create-session-macro",
       label: "Criar macro desta sessão",
-      icon: "fas fa-file-code",
-      onClick: (event) => {
-        event?.preventDefault?.();
-        return this._createSessionMacro();
-      }
+      icon: "fas fa-file-code"
     });
     return buttons;
+  }
+
+  _onClickAction(event, target) {
+    const action = target?.dataset?.action ?? target?.getAttribute?.("data-action");
+    if (action === "create-session-macro") {
+      event?.preventDefault?.();
+      return this._createSessionMacro();
+    }
+    return super._onClickAction(event, target);
   }
 
   async _createSessionMacro() {

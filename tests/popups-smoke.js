@@ -137,8 +137,14 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
       get instances() { return [host, secondHost]; }
     }
   };
+  class Combat {
+    async endCombat() { return this; }
+  }
   const context = {
-    foundry: { applications: { api: { ApplicationV2, DialogV2 } } },
+    foundry: {
+      applications: { api: { ApplicationV2, DialogV2 } },
+      documents: { Combat }
+    },
     game: { modules: { get(id) { return id === "tabbed-foundry" ? module : id === "lib-wrapper" ? { active: true } : null; } } },
     Hooks: {
       once(name, callback) { const list = hooks.get(name) ?? []; list.push(callback); hooks.set(name, list); },
@@ -169,6 +175,10 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
     entry.target === "foundry.applications.sidebar.tabs.CombatTracker.prototype._onClickAction"
   );
   assert.ok(combatActionRegistration, "CombatTracker actions receive an async capture scope");
+  const combatEndRegistration = registrations.find(entry =>
+    entry.target === "foundry.documents.Combat.prototype.endCombat"
+  );
+  assert.ok(combatEndRegistration, "the native Combat.endCombat method receives a capture scope");
 
   for (const callback of hooks.get("renderApplicationV2") ?? []) {
     callback(host, { ownerDocument: doc });
@@ -193,19 +203,22 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
   assert.equal(dialog.renderOptions.force, true, "render options are preserved");
   assert.equal(host.frontCalls, 1, "the host is brought to front after the popup opens");
 
-  // The native CombatTracker "End Combat" action awaits DialogV2.confirm.
-  // Its action handler must preserve Tabbed ownership across that async wait.
-  let resolveCombatAction;
-  const combatActionGate = new Promise(resolve => {
-    resolveCombatAction = resolve;
+  // Foundry's native Combat.endCombat awaits DialogV2.confirm. The wrapper
+  // resolves the CombatTracker displaying this encounter and keeps the
+  // confirmation in that host even when rendering follows asynchronous work.
+  const combat = new Combat();
+  combatTracker.viewed = combat;
+  let resolveCombatEnd;
+  const combatEndGate = new Promise(resolve => {
+    resolveCombatEnd = resolve;
   });
   const endCombatDialog = new DialogV2();
   endCombatDialog.id = "end-combat-confirmation";
   endCombatDialog.element.ownerDocument = doc;
-  const combatAction = combatActionRegistration.fn.call(
-    combatTracker,
-    async () => {
-      await combatActionGate;
+  const endCombatPromise = combatEndRegistration.fn.call(
+    combat,
+    async function () {
+      await combatEndGate;
       return applicationRegistration.fn.call(
         endCombatDialog,
         async function (options) {
@@ -215,14 +228,12 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
         },
         { force: true }
       );
-    },
-    { type: "click", target: combatButton },
-    combatButton
+    }
   );
   await Promise.resolve();
-  resolveCombatAction();
-  const combatActionResult = await combatAction;
-  assert.equal(combatActionResult, endCombatDialog);
+  resolveCombatEnd();
+  const endCombatResult = await endCombatPromise;
+  assert.equal(endCombatResult, endCombatDialog);
   assert.equal(endCombatDialog.parent, host, "the End Combat confirmation is rendered inside the same Tabbed host");
   assert.equal(endCombatDialog.element.classList.contains("tabbed-foundry-popup"), true);
   assert.equal(host.children.get(endCombatDialog.id), endCombatDialog);

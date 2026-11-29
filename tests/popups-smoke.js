@@ -228,6 +228,7 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
   const journalSheet = new JournalEntrySheet();
   journalSheet.id = "journal-entry-sheet";
   journalSheet.element.ownerDocument = doc;
+  click.callback({ target });
   const journalResult = await applicationRegistration.fn.call(
     journalSheet,
     async function (options) {

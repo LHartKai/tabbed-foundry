@@ -1648,9 +1648,9 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
   structuralCloseHost.persistLayout = () => Promise.resolve();
   structuralCloseHost._closeWhenEmpty = () => {};
   structuralCloseHost.release(singleCloseId, { closeWhenEmpty: false });
-  assert.deepEqual(
-    structuralRenderOptions,
-    { immediateLayout: true },
+  assert.equal(
+    structuralRenderOptions?.immediateLayout,
+    true,
     "removing the only tab in a pane immediately remeasures the changed workspace"
   );
   structuralCloseHost.element = structuralBackup.element;

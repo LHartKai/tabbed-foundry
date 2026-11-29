@@ -45,6 +45,16 @@ function getOpenApplications() {
   return [...apps];
 }
 
+function setImportantStyleIfChanged(style, property, value) {
+  if (
+    style.getPropertyValue(property) === value &&
+    style.getPropertyPriority(property) === "important"
+  ) return false;
+
+  style.setProperty(property, value, "important");
+  return true;
+}
+
 function getApplicationDocumentUuid(app) {
   const uuid = app?.document?.uuid ?? app?.object?.uuid ?? null;
   return typeof uuid === "string" && uuid.length ? uuid : null;
@@ -1490,15 +1500,26 @@ class TabbedFoundryHost extends HandlebarsApplication {
         const child = app?.element;
         if (!child) continue;
 
-        child.classList.add("tabbed-foundry-child");
-        child.hidden = pane.activeId !== appId;
-        child.setAttribute("aria-hidden", String(pane.activeId !== appId));
-        child.style.setProperty("position", "fixed", "important");
-        child.style.setProperty("left", bounds.left + "px", "important");
-        child.style.setProperty("top", bounds.top + "px", "important");
-        child.style.setProperty("width", bounds.width + "px", "important");
-        child.style.setProperty("height", bounds.height + "px", "important");
-        child.style.setProperty("z-index", "99999", "important");
+        if (!child.classList.contains("tabbed-foundry-child")) {
+          child.classList.add("tabbed-foundry-child");
+        }
+
+        const hidden = pane.activeId !== appId;
+        if (child.hidden !== hidden) child.hidden = hidden;
+        const ariaHidden = String(hidden);
+        if (child.getAttribute("aria-hidden") !== ariaHidden) {
+          child.setAttribute("aria-hidden", ariaHidden);
+        }
+
+        // ResizeObserver can schedule layout passes even when the resulting
+        // geometry is unchanged. Avoid invalidating styles with identical
+        // inline writes, while still checking the live bounds on every pass.
+        setImportantStyleIfChanged(child.style, "position", "fixed");
+        setImportantStyleIfChanged(child.style, "left", bounds.left + "px");
+        setImportantStyleIfChanged(child.style, "top", bounds.top + "px");
+        setImportantStyleIfChanged(child.style, "width", bounds.width + "px");
+        setImportantStyleIfChanged(child.style, "height", bounds.height + "px");
+        setImportantStyleIfChanged(child.style, "z-index", "99999");
       }
     }
   }

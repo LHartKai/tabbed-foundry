@@ -9,6 +9,7 @@ on:
       - feature/session-macro-instances
       - perf/safe-optimizations
       - perf/batch-layout-geometry-reads
+      - perf/reduce-redundant-layout-writes
 
 permissions:
   contents: read

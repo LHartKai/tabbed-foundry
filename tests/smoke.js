@@ -1184,6 +1184,107 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
   geometryHost._paneContentElements = geometryBackup.panes;
   geometryHost._detachingApps = geometryBackup.detaching;
 
+  // Layout passes must still read current bounds, but should not rewrite
+  // identical CSS/visibility state on every ResizeObserver or animation frame.
+  const layoutStateBackup = {
+    element: firstMacroHost.element,
+    tree: firstMacroHost._layoutTree,
+    apps: firstMacroHost._tabbedApps,
+    paneContent: firstMacroHost._paneContentElements,
+    detaching: firstMacroHost._detachingApps
+  };
+  const styleValues = new Map();
+  const stylePriorities = new Map();
+  let styleWriteCount = 0;
+  const layoutStyle = {
+    getPropertyValue(property) {
+      return styleValues.get(property) ?? "";
+    },
+    getPropertyPriority(property) {
+      return stylePriorities.get(property) ?? "";
+    },
+    setProperty(property, value, priority) {
+      styleWriteCount += 1;
+      styleValues.set(property, value);
+      stylePriorities.set(property, priority);
+    }
+  };
+  const classes = new Set();
+  let classAddCount = 0;
+  const layoutAttributes = new Map();
+  let attributeWriteCount = 0;
+  const layoutChild = {
+    style: layoutStyle,
+    classList: {
+      contains(name) {
+        return classes.has(name);
+      },
+      add(name) {
+        classAddCount += 1;
+        classes.add(name);
+      }
+    },
+    hidden: false,
+    getAttribute(name) {
+      return layoutAttributes.get(name) ?? null;
+    },
+    setAttribute(name, value) {
+      attributeWriteCount += 1;
+      layoutAttributes.set(name, value);
+    }
+  };
+  let geometryReadCount = 0;
+  const currentBounds = { left: 20, top: 30, width: 900, height: 600 };
+  const layoutAppId = "layout-write-test-app";
+  const layoutPaneId = "layout-write-test-pane";
+  firstMacroHost.element = {};
+  firstMacroHost._layoutTree = {
+    type: "pane",
+    id: layoutPaneId,
+    tabs: [layoutAppId],
+    activeId: layoutAppId
+  };
+  firstMacroHost._tabbedApps = new Map([[layoutAppId, { element: layoutChild }]]);
+  firstMacroHost._paneContentElements = new Map([[layoutPaneId, {
+    getBoundingClientRect() {
+      geometryReadCount += 1;
+      return { ...currentBounds };
+    }
+  }]]);
+  firstMacroHost._detachingApps = new Set();
+
+  firstMacroHost._layoutChildren();
+  assert.equal(styleWriteCount, 6, "the initial layout applies the six required important style properties");
+  assert.equal(classAddCount, 1, "the child layout class is added once");
+  assert.equal(attributeWriteCount, 1, "the initial aria-hidden state is set once");
+  assert.equal(geometryReadCount, 1);
+
+  firstMacroHost._layoutChildren();
+  assert.equal(styleWriteCount, 6, "an unchanged layout pass performs no redundant inline style writes");
+  assert.equal(classAddCount, 1, "an unchanged layout pass does not re-add the child class");
+  assert.equal(attributeWriteCount, 1, "an unchanged layout pass does not rewrite aria-hidden");
+  assert.equal(geometryReadCount, 2, "each layout pass still reads live geometry");
+
+  currentBounds.left = 44;
+  firstMacroHost._layoutChildren();
+  assert.equal(styleWriteCount, 7, "only the changed left coordinate is rewritten when geometry changes");
+  assert.equal(layoutStyle.getPropertyValue("left"), "44px");
+
+  firstMacroHost._layoutTree.activeId = "another-app";
+  firstMacroHost._layoutChildren();
+  assert.equal(layoutChild.hidden, true, "tab visibility still updates when the active tab changes");
+  assert.equal(layoutChild.getAttribute("aria-hidden"), "true", "accessibility visibility still updates with the active tab");
+  assert.equal(attributeWriteCount, 2);
+  assert.equal(styleWriteCount, 7, "visibility-only changes do not rewrite unchanged geometry styles");
+  assert.equal(geometryReadCount, 4);
+
+  firstMacroHost.element = layoutStateBackup.element;
+  firstMacroHost._layoutTree = layoutStateBackup.tree;
+  firstMacroHost._tabbedApps = layoutStateBackup.apps;
+  firstMacroHost._paneContentElements = layoutStateBackup.paneContent;
+  firstMacroHost._detachingApps = layoutStateBackup.detaching;
+
+
   console.log("Tabbed Foundry smoke tests passed.");
 })().catch(error => {
   console.error(error);

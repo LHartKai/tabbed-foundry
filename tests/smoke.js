@@ -881,7 +881,7 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
   assert.equal(buttonDefaultPrevented, true, "the header button prevents the default frame action");
   assert.ok(createdMacro, "clicking the frame button creates a Macro document");
   assert.equal(typeof env.context.getDocumentClass, "undefined", "macro creation does not rely on a non-existent global helper");
-  assert.equal(typeof env.context.game.macros.documentClass.create, "function", "the macro class is resolved from the real world collection");
+  assert.equal(typeof env.context.game.macros.documentClass.createDocuments, "function", "the macro class is resolved from the real world collection");
   assert.equal(createdMacro.type, "script");
   assert.equal(createdMacro.scope, "global", "the session macro is explicitly global");
   assert.equal(createdMacro.name, "Tabbed Foundry - Macro Session Directory");

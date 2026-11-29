@@ -8,6 +8,7 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
 (async () => {
   const hooks = new Map();
   const registrations = [];
+  const timers = [];
   const documentListeners = new Map();
 
   class DialogV2 {
@@ -48,7 +49,7 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
   };
 
   const doc = {
-    defaultView: {},
+    defaultView: { setTimeout(callback) { timers.push(callback); } },
     addEventListener(type, callback, capture) { documentListeners.set(type, { callback, capture }); },
     removeEventListener(type) { documentListeners.delete(type); }
   };
@@ -108,6 +109,8 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
   assert.equal(dialog.renderOptions.force, true, "render options are preserved");
   assert.equal(host.frontCalls, 1, "the host is brought to front after the popup opens");
 
+  for (const timer of timers) timer();
+
   const standalone = new DialogV2();
   let standaloneNativeCalls = 0;
   await dialogRegistration.fn.call(standalone, async function () {
@@ -116,19 +119,57 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
   }, {});
   assert.equal(standaloneNativeCalls, 1, "dialogs without a Tabbed click context retain native rendering");
 
-  // A directory action may return a promise that remains pending. Its global
-  // capture context must still be released synchronously, otherwise dialogs
-  // from unrelated Foundry UI can be moved into Tabbed while it is pending.
   const directoryEntryRegistration = registrations.find(entry =>
     entry.target.endsWith("DocumentDirectory.prototype._onCreateEntry")
   );
   assert.ok(directoryEntryRegistration, "directory entry wrapper is available");
+
+  // The exact app instance must be a Tabbed child. Sharing ownerDocument with
+  // the host is not enough: the native Foundry sidebar can share that document.
+  const nativeDirectory = { element: { ownerDocument: doc } };
+  const nativeDirectoryDialog = new DialogV2();
+  let nativeDirectoryCalls = 0;
+  await directoryEntryRegistration.fn.call(
+    nativeDirectory,
+    () => dialogRegistration.fn.call(nativeDirectoryDialog, async function () {
+      nativeDirectoryCalls += 1;
+      return this;
+    }, {}),
+    { type: "click" },
+    { ownerDocument: doc }
+  );
+  assert.equal(
+    nativeDirectoryCalls,
+    1,
+    "a native directory in the same document must not send its dialog into Tabbed"
+  );
+  assert.equal(nativeDirectoryDialog.parent, null);
+
+  // A directory app that is actually managed by Tabbed may route its dialog.
+  const childDirectoryDialog = new DialogV2();
+  childDirectoryDialog.id = "child-directory-dialog";
+  let childDirectoryCalls = 0;
+  await directoryEntryRegistration.fn.call(
+    child,
+    () => dialogRegistration.fn.call(childDirectoryDialog, async function () {
+      childDirectoryCalls += 1;
+      return this;
+    }, {}),
+    { type: "click" },
+    { ownerDocument: doc }
+  );
+  assert.equal(childDirectoryCalls, 0, "the native render is bypassed for a managed Tabbed child");
+  assert.equal(childDirectoryDialog.parent, host, "dialogs from managed directory children are captured");
+
+  // A directory action may return a promise that remains pending. Its global
+  // capture context must still be released synchronously, otherwise dialogs
+  // from unrelated Foundry UI can be moved into Tabbed while it is pending.
   let resolveDirectoryOperation;
   const pendingDirectoryOperation = new Promise(resolve => {
     resolveDirectoryOperation = resolve;
   });
   const directoryOperation = directoryEntryRegistration.fn.call(
-    { element: { ownerDocument: doc } },
+    child,
     () => pendingDirectoryOperation,
     { type: "click" },
     { ownerDocument: doc }

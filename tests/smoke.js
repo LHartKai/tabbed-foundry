@@ -274,9 +274,16 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
       this.id = "actors";
       this.tabName = "actors";
     }
+    constructor() {
+      super();
+      this.id = "actors";
+      this.tabName = "actors";
+      this.isPopout = false;
+    }
     async renderPopout() {
       const popout = new ActorDirectory();
       popout.id = "actors-popout";
+      popout.isPopout = true;
       popout.rendered = true;
       return popout;
     }
@@ -286,10 +293,12 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
       super();
       this.id = "playlists";
       this.tabName = "playlists";
+      this.isPopout = false;
     }
     async renderPopout() {
       const popout = new PlaylistDirectory();
       popout.id = "playlists-popout";
+      popout.isPopout = true;
       popout.rendered = true;
       return popout;
     }
@@ -322,6 +331,140 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
     title: "Actor Directory"
   });
   assert.equal(fallbackDirectory.id, "actors-popout", "CONFIG.ui.actors is used when no rendered directory instance exists");
+
+  // Foundry v14 AbstractSidebarTab subclasses must restore through the native
+  // sidebar tab's renderPopout API, including directories and Settings.
+  class ItemDirectory extends env.ApplicationV2 {
+    constructor() {
+      super();
+      this.id = "items";
+      this.tabName = "items";
+      this.isPopout = false;
+      this.options = { id: "{id}", uniqueId: "items" };
+    }
+    async renderPopout() {
+      const popout = new ItemDirectory();
+      popout.id = "items-popout";
+      popout.isPopout = true;
+      popout.options = { id: "{id}", uniqueId: "items" };
+      popout.rendered = true;
+      return popout;
+    }
+  }
+  class SceneDirectory extends env.ApplicationV2 {
+    constructor() {
+      super();
+      this.id = "scenes";
+      this.tabName = "scenes";
+      this.isPopout = false;
+      this.options = { id: "{id}", uniqueId: "scenes" };
+    }
+    async renderPopout() {
+      const popout = new SceneDirectory();
+      popout.id = "scenes-popout";
+      popout.isPopout = true;
+      popout.options = { id: "{id}", uniqueId: "scenes" };
+      popout.rendered = true;
+      return popout;
+    }
+  }
+  class Settings extends env.ApplicationV2 {
+    constructor() {
+      super();
+      this.id = "settings";
+      this.tabName = "settings";
+      this.isPopout = false;
+      this.options = { id: "{id}", uniqueId: "settings" };
+    }
+    async renderPopout() {
+      const popout = new Settings();
+      popout.id = "settings-popout";
+      popout.isPopout = true;
+      popout.options = { id: "{id}", uniqueId: "settings" };
+      popout.rendered = true;
+      return popout;
+    }
+  }
+
+  env.context.CONFIG.ui.items = ItemDirectory;
+  env.context.CONFIG.ui.scenes = SceneDirectory;
+  env.context.CONFIG.ui.settings = Settings;
+
+  const itemTab = new ItemDirectory();
+  const sceneTab = new SceneDirectory();
+  const settingsTab = new Settings();
+
+  const savedSidebarRecords = [
+    {
+      id: "items-popout",
+      className: "ItemDirectory",
+      title: "Item Directory",
+      configId: "items-popout",
+      identity: {
+        key: "application:ItemDirectory:items-popout:items",
+        moduleId: null,
+        className: "ItemDirectory",
+        configuredId: "items-popout",
+        uniqueId: "items",
+        documentUuid: null
+      }
+    },
+    {
+      id: "scenes-popout",
+      className: "SceneDirectory",
+      title: "Scene Directory",
+      configId: "scenes-popout",
+      identity: {
+        key: "application:SceneDirectory:scenes-popout:scenes",
+        moduleId: null,
+        className: "SceneDirectory",
+        configuredId: "scenes-popout",
+        uniqueId: "scenes",
+        documentUuid: null
+      }
+    },
+    {
+      id: "settings-popout",
+      className: "Settings",
+      title: "Settings",
+      configId: "settings-popout",
+      identity: {
+        key: "application:Settings:settings-popout:settings",
+        moduleId: null,
+        className: "Settings",
+        configuredId: "settings-popout",
+        uniqueId: "settings",
+        documentUuid: null
+      }
+    }
+  ];
+
+  for (const record of savedSidebarRecords) {
+    const baseTab = {
+      ItemDirectory: itemTab,
+      SceneDirectory: sceneTab,
+      Settings: settingsTab
+    }[record.className];
+
+    assert.equal(
+      env.context.applicationMatchesIdentity(baseTab, record.identity),
+      false,
+      "a native in-sidebar tab must not be mistaken for its saved popout"
+    );
+
+    const restoredPopout = await env.context.reopenKnownApplication(record);
+    assert.equal(restoredPopout.id, record.id);
+    assert.equal(restoredPopout.isPopout, true);
+    assert.equal(
+      env.context.applicationMatchesIdentity(restoredPopout, record.identity),
+      true,
+      record.className + " popouts match their saved identity even when options.id is the Foundry template"
+    );
+  }
+
+  assert.equal(itemTab.rendered, false, "the native Item Directory tab remains separate from its popout");
+  assert.equal(sceneTab.rendered, false, "the native Scene Directory tab remains separate from its popout");
+  assert.equal(settingsTab.rendered, false, "the native Settings tab remains separate from its popout");
 
   const legacySheet = new env.ApplicationV2();
   legacySheet.document = { uuid: "Actor.legacy-test" };
@@ -432,9 +575,10 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
   assert.match(source, /PainelInvestigacao: game\.op2\?\.painelInvestigacao/, "the Ordem Paranormal investigation panel uses its public reopen function");
   assert.match(source, /PainelAcaoApp: game\.op2\?\.painelAcao/, "the Ordem Paranormal action panel uses its public reopen function");
   assert.match(source, /mej\.openJournalEntry\(\)/, "Monk's Enhanced Journal reopens without changing its active internal tab");
-  assert.match(source, /getOpenApplications\(\)[\s\S]*?app\.isPopout !== true/, "directory restoration locates the original tab among ApplicationV2 instances");
-  assert.match(source, /CONFIG\.ui\?\.\[tabName\]/, "directory restoration can fall back to the Foundry v14 core class registry");
-  assert.match(source, /await tab\.renderPopout\(\)/, "core directory popouts are restored through the native sidebar API");
+  assert.match(source, /getOpenApplications\(\)[\s\S]*?app\.isPopout !== true/, "sidebar popout restoration locates the original tab among ApplicationV2 instances");
+  assert.match(source, /CONFIG\.ui\?\.\[tabName\]/, "sidebar popout restoration can fall back to the Foundry v14 core class registry");
+  assert.match(source, /await tab\.renderPopout\(\)/, "core sidebar popouts are restored through the native sidebar API");
+  assert.match(source, /matchingSidebarPopout/, "sidebar popouts can match stable tab identity when options.id differs");
   assert.match(source, /target\.restorePendingApplication\(app\)/, "intercepted popouts retain their original saved pane");
   assert.match(source, /isDirectoryPopout[\s\S]*?app\.isPopout === true/, "native directory tabs are not mistaken for saved popout windows");
   assert.match(source, /directoryMatches\.length === 1/, "a recreated directory popout is mapped to its unique saved pane by class");

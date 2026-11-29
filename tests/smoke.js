@@ -1105,7 +1105,10 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
           return values.get(property)?.value ?? "";
         }
       },
-      classList: { add() {} },
+      classList: {
+        contains() { return false; },
+        add() {}
+      },
       hidden: false,
       getAttribute(name) {
         return attributes.get(name) ?? null;

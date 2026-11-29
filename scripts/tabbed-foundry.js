@@ -381,7 +381,7 @@ function buildSessionMacroCommand(snapshot, sessionName = "Sessão") {
     "  console.error(\"[Tabbed Foundry] Não foi possível abrir a sessão do macro.\", error);",
     "  ui.notifications?.error(\"Não foi possível recriar esta sessão do Tabbed Foundry. Consulte o console.\");",
     "});"
-  ].join("\\n");
+  ].join("\n");
 }
 
 function createSessionApplicationId(sessionId, record) {

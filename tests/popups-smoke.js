@@ -48,11 +48,19 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
     bringToFront() { this.frontCalls = (this.frontCalls ?? 0) + 1; }
   };
 
-  const doc = {
-    defaultView: { setTimeout(callback) { timers.push(callback); } },
-    addEventListener(type, callback, capture) { documentListeners.set(type, { callback, capture }); },
-    removeEventListener(type) { documentListeners.delete(type); }
-  };
+  function makeDocument() {
+    const listeners = new Map();
+    return {
+      listeners,
+      document: {
+        defaultView: { setTimeout(callback) { timers.push(callback); } },
+        addEventListener(type, callback, capture) { listeners.set(type, { callback, capture }); },
+        removeEventListener(type) { listeners.delete(type); }
+      }
+    };
+  }
+  const firstDocument = makeDocument();
+  const doc = firstDocument.document;
   host.element = { ownerDocument: doc };
   const target = {};
   const child = {
@@ -61,7 +69,38 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
   };
   host._tabbedApps.set("journal", child);
 
-  const module = { api: { enabled: true, host } };
+  const secondHost = {
+    rendered: true,
+    window: { windowId: "tabbed-window-2" },
+    _tabbedApps: new Map(),
+    _enqueueTransition: operation => operation(),
+    async ensureDetachedWindow() { this.ensureCalls = (this.ensureCalls ?? 0) + 1; },
+    async renderChild(app, options) {
+      this.children ??= new Map();
+      this.children.set(app.id, app);
+      app.parent = this;
+      await app.render(options);
+      return app;
+    },
+    bringToFront() { this.frontCalls = (this.frontCalls ?? 0) + 1; }
+  };
+  const secondDocument = makeDocument();
+  const doc2 = secondDocument.document;
+  secondHost.element = { ownerDocument: doc2 };
+  const target2 = {};
+  const child2 = {
+    rendered: true,
+    element: { ownerDocument: doc2, contains: value => value === target2 }
+  };
+  secondHost._tabbedApps.set("items", child2);
+
+  const module = {
+    api: {
+      enabled: true,
+      host,
+      get instances() { return [host, secondHost]; }
+    }
+  };
   const context = {
     foundry: { applications: { api: { DialogV2 } } },
     game: { modules: { get(id) { return id === "tabbed-foundry" ? module : id === "lib-wrapper" ? { active: true } : null; } } },
@@ -89,8 +128,11 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
   assert.ok(registrations.some(entry => entry.target.endsWith("DocumentDirectory.prototype._onCreateEntry")), "directory create actions receive a scoped context");
   assert.ok(registrations.some(entry => entry.target.endsWith("DocumentDirectory.prototype._onCreateFolder")), "directory folder actions receive a scoped context");
 
-  for (const callback of hooks.get("renderApplicationV2") ?? []) callback(host, { ownerDocument: doc });
-  const click = documentListeners.get("click");
+  for (const callback of hooks.get("renderApplicationV2") ?? []) {
+    callback(host, { ownerDocument: doc });
+    callback(secondHost, { ownerDocument: doc2 });
+  }
+  const click = firstDocument.listeners.get("click");
   assert.ok(click?.capture, "the host document listener runs in capture phase");
   click.callback({ target });
 
@@ -108,6 +150,28 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
   assert.equal(dialog.element.classList.contains("tabbed-foundry-popup"), true, "the dialog receives popup overlay styling");
   assert.equal(dialog.renderOptions.force, true, "render options are preserved");
   assert.equal(host.frontCalls, 1, "the host is brought to front after the popup opens");
+
+  // A second macro-created host in a different Electron document must capture
+  // its own dialogs, independently of the first host.
+  const click2 = secondDocument.listeners.get("click");
+  assert.ok(click2?.capture, "the second Tabbed host gets its own document listener");
+  click2.callback({ target: target2 });
+  const secondHostDialog = new DialogV2();
+  secondHostDialog.id = "macro-session-dialog";
+  const secondHostResult = await dialogRegistration.fn.call(
+    secondHostDialog,
+    async function (options) {
+      this.rendered = true;
+      this.renderOptions = options;
+      return this;
+    },
+    { force: true }
+  );
+  assert.equal(secondHostResult, secondHostDialog);
+  assert.equal(secondHostDialog.parent, secondHost, "a macro-session dialog belongs to its own host");
+  assert.equal(secondHost.children.get(secondHostDialog.id), secondHostDialog);
+  assert.equal(host.children.get(dialog.id), dialog, "the first host keeps its original dialog");
+  assert.equal(secondHost.frontCalls, 1);
 
   for (const timer of timers) timer();
 

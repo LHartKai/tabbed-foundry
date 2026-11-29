@@ -604,7 +604,10 @@ class TabbedFoundryHost extends HandlebarsApplication {
       action: "create-session-macro",
       label: "Criar macro desta sessão",
       icon: "fas fa-file-code",
-      onClick: () => this._createSessionMacro()
+      onClick: (event) => {
+        event?.preventDefault?.();
+        void this._createSessionMacro();
+      }
     });
     return buttons;
   }
@@ -625,34 +628,53 @@ class TabbedFoundryHost extends HandlebarsApplication {
       macroName.replace(/^Tabbed Foundry - /, "")
     );
 
+    ui.notifications?.info("Criando macro da sessão...");
+
     try {
-      // Resolve the document class through Foundry's world Macro collection.
-      // In v14, getDocumentClass is namespaced under foundry.utils; it is not
-      // assumed to exist as a free global function.
+      // Use the active world's Macro document class. createDocuments is the
+      // explicit collection-backed API and returns the saved Macro documents.
       const MacroClass = game.macros?.documentClass ??
         foundry.utils.getDocumentClass?.("Macro") ??
         CONFIG.Macro?.documentClass;
-      if (typeof MacroClass?.create !== "function") {
-        throw new Error("A classe de documentos Macro não está disponível em game.macros.documentClass.");
+      if (!MacroClass || typeof MacroClass.createDocuments !== "function") {
+        throw new Error("A API game.macros.documentClass.createDocuments não está disponível.");
       }
+      if (typeof MacroClass.canUserCreate === "function" && !MacroClass.canUserCreate(game.user)) {
+        throw new Error("O usuário atual não tem permissão para criar documentos Macro neste mundo.");
+      }
+
       const ownership = {
         default: CONST.DOCUMENT_OWNERSHIP_LEVELS.NONE,
         [game.user.id]: CONST.DOCUMENT_OWNERSHIP_LEVELS.OWNER
       };
-      const macro = await MacroClass.create({
+      const created = await MacroClass.createDocuments([{
         name: macroName,
         type: "script",
+        scope: "global",
         img: "icons/svg/book.svg",
         command,
         ownership
-      });
-      if (!macro) throw new Error("O Foundry não criou o macro. A operação pode ter sido recusada pelas permissões ou por uma validação do sistema.");
-      ui.notifications?.info("Macro criado: " + macro.name + ". Ele pertence somente ao usuário que o criou.");
-      return macro;
+      }]);
+      const macro = Array.isArray(created) ? created[0] : created;
+      if (!macro?.id) {
+        throw new Error("O Foundry não retornou um Macro salvo. Verifique as permissões do usuário e o console do servidor.");
+      }
+
+      // Confirm it reached the active world's collection before reporting success.
+      const savedMacro = game.macros.get(macro.id) ?? macro;
+      ui.notifications?.info("Macro criado com sucesso: " + savedMacro.name + ".");
+      return savedMacro;
     } catch (error) {
       reservedSessionMacroNames.delete(macroName.toLocaleLowerCase());
-      console.error("[" + MODULE_ID + "] Não foi possível criar o macro da sessão.", error);
-      ui.notifications?.error("Não foi possível criar o macro: " + (error?.message || "verifique suas permissões e o console."));
+      console.error("[" + MODULE_ID + "] Falha ao criar Macro da sessão.", {
+        error,
+        userId: game.user?.id,
+        canCreate: game.macros?.documentClass?.canUserCreate?.(game.user),
+        collectionAvailable: Boolean(game.macros),
+        documentClassAvailable: Boolean(game.macros?.documentClass),
+        createDocumentsAvailable: typeof game.macros?.documentClass?.createDocuments === "function"
+      });
+      ui.notifications?.error("Falha ao criar macro: " + (error?.message || "consulte o console para detalhes."));
       return null;
     }
   }

@@ -97,14 +97,145 @@ function applicationMatchesIdentity(app, identity) {
   if (identity.documentUuid && candidate.documentUuid !== identity.documentUuid) return false;
   if (identity.className && candidate.className !== identity.className) return false;
   if (identity.moduleId && candidate.moduleId !== identity.moduleId) return false;
-  if (identity.configuredId != null && candidate.configuredId !== String(identity.configuredId)) return false;
-  if (identity.uniqueId != null && candidate.uniqueId !== String(identity.uniqueId)) return false;
+
+  // AbstractSidebarTab pop-outs keep the tab's uniqueId, but Foundry may
+  // expose the configured id as a template (for example "{id}") on the
+  // native sidebar tab and a concrete popout id on the detached instance.
+  // For a real popout, tabName + className is the stable identity.
+  const matchingSidebarPopout = app.isPopout === true &&
+    typeof app.tabName === "string" &&
+    identity.uniqueId != null &&
+    app.tabName === String(identity.uniqueId);
+
+  if (
+    identity.configuredId != null &&
+    candidate.configuredId !== String(identity.configuredId) &&
+    !matchingSidebarPopout
+  ) return false;
+  if (
+    identity.uniqueId != null &&
+    candidate.uniqueId !== String(identity.uniqueId) &&
+    !matchingSidebarPopout
+  ) return false;
+
   return Boolean(
     identity.documentUuid ||
     identity.moduleId ||
     identity.configuredId != null ||
     identity.uniqueId != null
   );
+}
+
+function getSidebarTabName(record) {
+  const className = String(record?.className ?? "");
+  const savedTabName = record?.identity?.uniqueId;
+  if (
+    typeof savedTabName === "string" &&
+    savedTabName &&
+    typeof CONFIG.ui?.[savedTabName] === "function" &&
+    CONFIG.ui[savedTabName].name === className
+  ) return savedTabName;
+
+  const registered = Object.entries(CONFIG.ui ?? {}).filter(([, TabClass]) =>
+    typeof TabClass === "function" && TabClass.name === className
+  );
+  if (registered.length === 1) return registered[0][0];
+
+  const liveMatches = getOpenApplications().filter(app =>
+    app instanceof ApplicationV2 &&
+    app.constructor?.name === className &&
+    typeof app.tabName === "string" &&
+    typeof app.renderPopout === "function"
+  );
+  const names = [...new Set(liveMatches.map(app => app.tabName))];
+  return names.length === 1 ? names[0] : null;
+}
+
+async function reopenSidebarTab(record) {
+  const className = String(record?.className ?? "");
+  const tabName = getSidebarTabName(record);
+  if (!tabName) return null;
+
+  const sidebar = ui?.sidebar;
+  const isMatchingPopout = app =>
+    app instanceof ApplicationV2 &&
+    app.constructor?.name === className &&
+    app.isPopout === true &&
+    (app.tabName === tabName || String(app.id) === String(record.id));
+
+  const existingPopouts = getOpenApplications().filter(isMatchingPopout);
+  if (existingPopouts.length === 1) return existingPopouts[0];
+  if (existingPopouts.length > 1) {
+    console.warn(
+      "[" + MODULE_ID + "] Mais de um pop-out corresponde à guia salva " + record.title + ".",
+      existingPopouts.map(app => app.id)
+    );
+    return null;
+  }
+
+  const registeredPopout = sidebar?.popouts?.[tabName];
+  if (isMatchingPopout(registeredPopout)) return registeredPopout;
+
+  const baseTabs = getOpenApplications().filter(app =>
+    app instanceof ApplicationV2 &&
+    app.constructor?.name === className &&
+    app.isPopout !== true &&
+    app.tabName === tabName &&
+    typeof app.renderPopout === "function"
+  );
+
+  let tab = baseTabs.length === 1 ? baseTabs[0] : null;
+  if (!tab && baseTabs.length > 1) {
+    console.warn(
+      "[" + MODULE_ID + "] Mais de uma aba nativa corresponde à guia salva " + record.title + ".",
+      baseTabs.map(app => app.id)
+    );
+    return null;
+  }
+
+  if (!tab) {
+    const TabClass = CONFIG.ui?.[tabName];
+    if (typeof TabClass === "function" && TabClass.name === className) {
+      try {
+        tab = new TabClass();
+      } catch (error) {
+        console.warn(
+          "[" + MODULE_ID + "] Não foi possível instanciar a aba nativa " + tabName + ".",
+          error
+        );
+        return null;
+      }
+    }
+  }
+
+  if (!tab || typeof tab.renderPopout !== "function") {
+    console.warn(
+      "[" + MODULE_ID + "] Não foi possível localizar a aba nativa para recriar " + record.title + ".",
+      { className, tabName }
+    );
+    return null;
+  }
+
+  try {
+    const popout = tab.popout ?? sidebar?.popouts?.[tabName];
+    if (isMatchingPopout(popout)) return popout;
+
+    const app = await tab.renderPopout();
+    if (!(app instanceof ApplicationV2) || app.isPopout !== true) {
+      console.warn(
+        "[" + MODULE_ID + "] renderPopout() não retornou um pop-out ApplicationV2 válido para " + record.title + ".",
+        app
+      );
+      return null;
+    }
+    return app;
+  } catch (error) {
+    console.warn(
+      "[" + MODULE_ID + "] Não foi possível recriar o pop-out nativo " + record.title + ".",
+      error
+    );
+    return null;
+  }
 }
 
 async function reopenKnownApplication(record) {
@@ -148,53 +279,12 @@ async function reopenKnownApplication(record) {
     }
   }
 
-  // Core directory popouts are recreated through the owning sidebar tab's
-  // public renderPopout() method, not by constructing another directory.
-  if (["ActorDirectory", "PlaylistDirectory"].includes(record.className)) {
-    const sidebar = ui?.sidebar;
-    const tabName = record.className === "ActorDirectory" ? "actors" : "playlists";
-    const directories = getOpenApplications();
-    let tab = directories.find(app =>
-      app?.constructor?.name === record.className &&
-      app.isPopout !== true &&
-      typeof app.renderPopout === "function"
-    );
-
-    // CONFIG.ui contains the native Application classes in Foundry v14.
-    // If startup did not create the directory instance yet, create its native
-    // tab controller as a fallback and ask it for the standard popout.
-    if (!tab) {
-      const DirectoryClass = CONFIG.ui?.[tabName];
-      if (typeof DirectoryClass === "function") {
-        try {
-          tab = new DirectoryClass();
-        } catch (error) {
-          console.warn("[" + MODULE_ID + "] Não foi possível criar a origem nativa do diretório " + record.title + ".", error);
-          return null;
-        }
-      }
-    }
-
-    if (!tab || typeof tab.renderPopout !== "function") {
-      console.warn(
-        "[" + MODULE_ID + "] A instância/classe nativa do diretório " +
-        record.title + " não está disponível para restauração."
-      );
-      return null;
-    }
-
-    try {
-      // Reuse an existing popout, otherwise let the native sidebar-tab class
-      // create it. The returned instance is then adopted into its saved pane.
-      const existingPopout = tab.popout ?? sidebar?.popouts?.[tabName];
-      const app = existingPopout ?? await tab.renderPopout();
-      if (!(app instanceof ApplicationV2)) return null;
-      return app;
-    } catch (error) {
-      console.warn("[" + MODULE_ID + "] Não foi possível reabrir o diretório " + record.title + ".", error);
-      return null;
-    }
-  }
+  // Foundry v14 sidebar tabs (directories, Settings, ChatLog, etc.) all
+  // expose renderPopout() through AbstractSidebarTab. Recreate them through
+  // their native tab controller instead of trying to construct a second
+  // detached instance with guessed options.
+  const sidebarPopout = await reopenSidebarTab(record);
+  if (sidebarPopout) return sidebarPopout;
 
   return null;
 }

@@ -60,6 +60,20 @@ function releasePopupCapture(capture) {
   }
 }
 
+function consumePopupCapture(capture) {
+  if (!capture) return;
+  // The native click listener and the asynchronous action wrapper can both
+  // describe the same interaction. Consume all matching scopes together.
+  for (let current = capture; current; current = current.previous) {
+    if (current.host === capture.host && current.sourceApp === capture.sourceApp) {
+      current.released = true;
+    }
+  }
+  while (activePopupCapture?.released) {
+    activePopupCapture = activePopupCapture.previous;
+  }
+}
+
 function isCaptureStillValid(capture) {
   const sourceApp = capture?.sourceApp;
   if (!sourceApp) return true;
@@ -81,9 +95,23 @@ function isCaptureStillValid(capture) {
 function withPopupCaptureContext(targetHost, callback, sourceApp = null) {
   if (!targetHost) return callback();
 
+  // A subclass action can call the base ApplicationV2 action handler. Avoid
+  // stacking identical persistent scopes for the same source application.
+  for (let current = activePopupCapture; current; current = current.previous) {
+    if (
+      !current.released &&
+      current.persistent &&
+      current.host === targetHost &&
+      current.sourceApp === sourceApp
+    ) {
+      return callback();
+    }
+  }
+
   const capture = {
     host: targetHost,
     sourceApp,
+    persistent: true,
     previous: activePopupCapture,
     released: false
   };
@@ -136,6 +164,7 @@ function bindHostDocument(targetHost, doc) {
     const capture = {
       host: targetHost,
       sourceApp,
+      persistent: false,
       previous: activePopupCapture,
       released: false
     };
@@ -265,7 +294,7 @@ function installPopupCapture() {
         // Do not consume context for an existing or already-parented app. Only
         // a genuinely new, standalone ApplicationV2 counts as the pop-up
         // created by this interaction.
-        releasePopupCapture(capture);
+        consumePopupCapture(capture);
         const renderOptions = normalizeRenderOptions(options, legacyOptions);
         return renderApplicationInHost(this, capture.host, renderOptions, () => wrapped(options, legacyOptions));
       },
@@ -275,6 +304,32 @@ function installPopupCapture() {
   } catch (error) {
     console.error("[" + MODULE_ID + "] Não foi possível instalar a captura de DialogV2; o comportamento nativo foi preservado.", error);
     return false;
+  }
+
+  const actionTargets = [
+    "foundry.applications.api.ApplicationV2.prototype._onClickAction",
+    "foundry.applications.sidebar.tabs.CombatTracker.prototype._onClickAction",
+    "foundry.applications.sidebar.DocumentDirectory.prototype._onClickAction"
+  ];
+  for (const target of actionTargets) {
+    try {
+      libWrapper.register(
+        MODULE_ID,
+        target,
+        function (wrapped, event, actionTarget, ...args) {
+          const doc = this?.element?.ownerDocument ?? event?.target?.ownerDocument;
+          const targetHost = findHostForApplication(this, doc);
+          return withPopupCaptureContext(
+            targetHost,
+            () => wrapped(event, actionTarget, ...args),
+            this
+          );
+        },
+        "WRAPPER"
+      );
+    } catch (error) {
+      console.warn("[" + MODULE_ID + "] Não foi possível adicionar captura assíncrona ao método " + target + "; a captura por clique continua ativa.", error);
+    }
   }
 
   const directoryTargets = [

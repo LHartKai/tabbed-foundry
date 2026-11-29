@@ -16,14 +16,20 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
   const macroCollection = { contents: [] };
   let randomIdSequence = 0;
   class MacroDocument {
-    static async create(data) {
-      createdMacros.push(data);
-      const macro = { ...data, id: "created-macro-" + createdMacros.length };
-      macroCollection.contents.push(macro);
-      return macro;
+    static canUserCreate() {
+      return true;
+    }
+    static async createDocuments(data) {
+      return data.map(entry => {
+        createdMacros.push(entry);
+        const macro = { ...entry, id: "created-macro-" + createdMacros.length };
+        macroCollection.contents.push(macro);
+        return macro;
+      });
     }
   }
   macroCollection.documentClass = MacroDocument;
+  macroCollection.get = id => macroCollection.contents.find(macro => macro.id === id) ?? null;
   const moduleObjects = new Map([
     ["lib-wrapper", { active: libWrapperActive }],
     ["tabbed-foundry", { active: true, api: null }]
@@ -868,11 +874,16 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
   assert.equal(macroButton.label, "Criar macro desta sessão");
   assert.equal(typeof macroButton.onClick, "function");
 
-  const createdMacro = await macroButton.onClick();
+  let buttonDefaultPrevented = false;
+  const createdMacro = await macroButton.onClick({
+    preventDefault() { buttonDefaultPrevented = true; }
+  });
+  assert.equal(buttonDefaultPrevented, true, "the header button prevents the default frame action");
   assert.ok(createdMacro, "clicking the frame button creates a Macro document");
   assert.equal(typeof env.context.getDocumentClass, "undefined", "macro creation does not rely on a non-existent global helper");
   assert.equal(typeof env.context.game.macros.documentClass.create, "function", "the macro class is resolved from the real world collection");
   assert.equal(createdMacro.type, "script");
+  assert.equal(createdMacro.scope, "global", "the session macro is explicitly global");
   assert.equal(createdMacro.name, "Tabbed Foundry - Macro Session Directory");
   assert.equal(createdMacro.ownership.default, 0, "session macro defaults to private ownership");
   assert.equal(createdMacro.ownership["test-user"], 3, "the creating user owns the session macro");

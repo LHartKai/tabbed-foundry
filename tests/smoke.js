@@ -872,10 +872,13 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
   const macroButton = frameButtons.find(button => button.action === "create-session-macro");
   assert.ok(macroButton, "the Tabbed frame exposes a button to create a session macro");
   assert.equal(macroButton.label, "Criar macro desta sessão");
-  assert.equal(typeof macroButton.onClick, "function");
+  assert.equal(typeof macroButton.onClick, "undefined", "frame buttons rely on ApplicationV2 action dispatch");
+  const invokeMacroButton = (event = {}) => firstMacroHost._onClickAction(event, {
+    dataset: { action: macroButton.action }
+  });
 
   let buttonDefaultPrevented = false;
-  const createdMacro = await macroButton.onClick({
+  const createdMacro = await invokeMacroButton({
     preventDefault() { buttonDefaultPrevented = true; }
   });
   assert.equal(buttonDefaultPrevented, true, "the header button prevents the default frame action");
@@ -893,7 +896,7 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
 
   // Clicking the same control again must create another Macro with a unique
   // name instead of silently colliding with the first document.
-  const secondCreatedMacro = await macroButton.onClick();
+  const secondCreatedMacro = await invokeMacroButton();
   assert.ok(secondCreatedMacro, "a second click creates another Macro document");
   assert.equal(env.createdMacros.length, 2, "two clicks create two Macro documents");
   assert.equal(secondCreatedMacro.name, "Tabbed Foundry - Macro Session Directory (2)");
@@ -905,19 +908,19 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
   const originalCreateDocuments = macroDocumentClass.createDocuments;
 
   macroDocumentClass.canUserCreate = () => false;
-  assert.equal(await macroButton.onClick(), null, "a permission denial is reported without throwing");
+  assert.equal(await invokeMacroButton(), null, "a permission denial is reported without throwing");
   macroDocumentClass.canUserCreate = originalCanUserCreate;
 
   macroDocumentClass.createDocuments = async () => {
     throw new Error("simulated createDocuments failure");
   };
-  assert.equal(await macroButton.onClick(), null, "a createDocuments rejection is reported without throwing");
+  assert.equal(await invokeMacroButton(), null, "a createDocuments rejection is reported without throwing");
   macroDocumentClass.createDocuments = originalCreateDocuments;
 
   macroDocumentClass.createDocuments = async () => [
     { id: "unpersisted-macro", name: "Unpersisted macro" }
   ];
-  assert.equal(await macroButton.onClick(), null, "a returned Macro absent from game.macros is not reported as saved");
+  assert.equal(await invokeMacroButton(), null, "a returned Macro absent from game.macros is not reported as saved");
   macroDocumentClass.createDocuments = originalCreateDocuments;
 
   const originalSerializeLayout = firstMacroHost._serializeLayout;

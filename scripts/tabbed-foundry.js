@@ -410,6 +410,51 @@ function createSessionApplicationId(sessionId, record) {
   return "tabbed-session-" + sessionId + "-" + base + "-" + foundry.utils.randomID();
 }
 
+async function resolveKnownSessionApplicationClass(record) {
+  // Ordem Paranormal 2 keeps these ApplicationV2 classes module-scoped and
+  // exposes only singleton openers through game.op2. Ask the public API for
+  // an instance when no live source exists, then use its constructor to make
+  // the independent copy required by a session macro.
+  const op2Openers = {
+    PainelInvestigacao: game.op2?.painelInvestigacao,
+    PainelAcaoApp: game.op2?.painelAcao
+  };
+  const opener = op2Openers[record?.className];
+  if (typeof opener !== "function") return null;
+
+  let referenceApp = null;
+  try {
+    referenceApp = await opener.call(game.op2);
+    if (!(referenceApp instanceof ApplicationV2)) return null;
+
+    // The public opener starts rendering without awaiting it. Await a render
+    // request here before closing this temporary source instance.
+    await referenceApp.render({ force: true });
+    return referenceApp.constructor;
+  } catch (error) {
+    console.warn(
+      "[" + MODULE_ID + "] Não foi possível resolver a classe da aplicação " +
+      record.title + " pela API do Ordem Paranormal 2.",
+      error
+    );
+    return null;
+  } finally {
+    // Never close an instance that the system (or another Tabbed host) has
+    // already attached to a parent. A temporary standalone source can close.
+    if (referenceApp instanceof ApplicationV2 && referenceApp.rendered && !referenceApp.parent) {
+      try {
+        await referenceApp.close();
+      } catch (error) {
+        console.warn(
+          "[" + MODULE_ID + "] Não foi possível fechar a instância temporária usada para resolver " +
+          record.title + ".",
+          error
+        );
+      }
+    }
+  }
+}
+
 async function reopenSessionApplication(record, sessionId) {
   if (!record || !record.className) return null;
   const source = findSessionApplicationSource(record);
@@ -441,6 +486,10 @@ async function reopenSessionApplication(record, sessionId) {
 
   if (!ApplicationClass && document?.sheet instanceof ApplicationV2) {
     ApplicationClass = document.sheet.constructor;
+  }
+
+  if (!ApplicationClass) {
+    ApplicationClass = await resolveKnownSessionApplicationClass(record);
   }
 
   if (typeof ApplicationClass !== "function") {

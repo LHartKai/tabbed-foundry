@@ -335,7 +335,7 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
     }
     async close() {
       this.rendered = false;
-      if (mej.journal === this) mej.journal = null;
+      mej.journal = null;
       return this;
     }
   }

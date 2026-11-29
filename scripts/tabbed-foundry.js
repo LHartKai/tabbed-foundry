@@ -1551,7 +1551,7 @@ class TabbedFoundryHost extends HandlebarsApplication {
     divider.addEventListener("pointerdown", (event) => this._startDividerResize(event, node, split, first, second));
     divider.addEventListener("dblclick", () => {
       node.ratio = 0.5;
-      this._applySplitRatio(node, split, first, second, size);
+      this._applySplitRatio(node, split, first, second);
       this._scheduleLayout();
       this.persistLayout();
     });
@@ -1611,7 +1611,7 @@ class TabbedFoundryHost extends HandlebarsApplication {
       const rawRatio = coordinate / size;
       const minRatio = Math.min(0.5, 180 / size);
       node.ratio = Math.max(minRatio, Math.min(1 - minRatio, rawRatio));
-      this._applySplitRatio(node, split, first, second);
+      this._applySplitRatio(node, split, first, second, size);
       this._scheduleLayout();
     };
     const onEnd = () => this._stopDividerResize();

@@ -334,13 +334,13 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
 
   // Once the action and its capture scope have completed, standalone Foundry
   // applications must keep their native rendering behavior.
-  const standalone = new DialogV2();
-  let standaloneNativeCalls = 0;
-  await applicationRegistration.fn.call(standalone, async function () {
-    standaloneNativeCalls += 1;
+  const postAsyncStandalone = new DialogV2();
+  let postAsyncNativeCalls = 0;
+  await applicationRegistration.fn.call(postAsyncStandalone, async function () {
+    postAsyncNativeCalls += 1;
     return this;
   }, {});
-  assert.equal(standaloneNativeCalls, 1, "applications outside an active Tabbed action remain native");
+  assert.equal(postAsyncNativeCalls, 1, "applications outside an active Tabbed action remain native");
 
   console.log("Tabbed Foundry popup smoke tests passed.");
 })().catch(error => {

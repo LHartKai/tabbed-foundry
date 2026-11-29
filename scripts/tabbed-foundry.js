@@ -633,7 +633,11 @@ class TabbedFoundryHost extends HandlebarsApplication {
   _findRestorableApplication(record) {
     const apps = getOpenApplications().filter(app => app instanceof ApplicationV2 && app !== this);
     const isDirectoryPopout = ["ActorDirectory", "PlaylistDirectory"].includes(record.className);
-    const candidates = isDirectoryPopout
+    const savedSidebarTabName = record.identity?.uniqueId;
+    const isRegisteredSidebarPopout =
+      typeof savedSidebarTabName === "string" &&
+      CONFIG.ui?.[savedSidebarTabName]?.name === record.className;
+    const candidates = (isDirectoryPopout || isRegisteredSidebarPopout)
       ? apps.filter(app => app.isPopout === true)
       : apps;
     const exact = candidates.find(app => String(app.id) === record.id);
@@ -2054,6 +2058,11 @@ Hooks.once("ready", async () => {
     get attachInterceptorInstalled() { return attachInterceptorInstalled; },
     get mejCompatibility() {
       return game[Symbol.for("tabbed-foundry.integrations")]?.mejCompatibility ?? null;
+    },
+    async openHost() {
+      const openedHost = await getOrCreateHost();
+      openedHost.bringToFront();
+      return openedHost;
     },
     async closeHost() {
       if (host) await host.close();

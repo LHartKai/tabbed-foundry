@@ -9,6 +9,8 @@ let host = null;
 let workspaceAnchor = null;
 let hostCreation = null;
 let detachInterceptorInstalled = false;
+const tabbedHosts = new Set();
+const reservedSessionMacroNames = new Set();
 const pendingCaptures = new WeakMap();
 const detachedFromTabbedApps = new WeakSet();
 const patchedMejCloseRoots = new WeakSet();
@@ -327,6 +329,155 @@ async function reopenDocumentSheet(record) {
   }
 }
 
+function cloneSerializableValue(value, depth = 0) {
+  if (depth > 8 || value === undefined || typeof value === "function" || typeof value === "symbol") return undefined;
+  if (value === null || ["string", "number", "boolean"].includes(typeof value)) return value;
+  if (Array.isArray(value)) {
+    return value.map(item => cloneSerializableValue(item, depth + 1)).filter(item => item !== undefined);
+  }
+  if (typeof value !== "object") return undefined;
+  const prototype = Object.getPrototypeOf(value);
+  if (prototype !== Object.prototype && prototype !== null) return undefined;
+  const result = {};
+  for (const [key, nested] of Object.entries(value)) {
+    if (["document", "object", "parent", "element", "window", "children"].includes(key)) continue;
+    const cloned = cloneSerializableValue(nested, depth + 1);
+    if (cloned !== undefined) result[key] = cloned;
+  }
+  return result;
+}
+
+function getSerializableApplicationOptions(app) {
+  const options = cloneSerializableValue(app?.options ?? {}) ?? {};
+  delete options.id;
+  return options;
+}
+
+function findSessionApplicationSource(record) {
+  const apps = getOpenApplications().filter(app =>
+    app instanceof ApplicationV2 && app.constructor?.name === record.className
+  );
+  if (record.documentUuid) {
+    const documentMatches = apps.filter(app => getApplicationDocumentUuid(app) === record.documentUuid);
+    if (documentMatches.length) return documentMatches.find(app => app.parent instanceof TabbedFoundryHost) ?? documentMatches[0];
+  }
+  const identityMatches = apps.filter(app => applicationMatchesIdentity(app, getRecordIdentity(record)));
+  if (identityMatches.length) return identityMatches.find(app => app.parent instanceof TabbedFoundryHost) ?? identityMatches[0];
+  return apps.find(app => String(app.id) === String(record.id)) ?? null;
+}
+
+function reserveUniqueSessionMacroName(baseName) {
+  const existingMacros = game.macros?.contents ??
+    (typeof game.macros?.values === "function" ? [...game.macros.values()] : []);
+  const existingNames = new Set(
+    [...existingMacros].map(macro => String(macro?.name ?? "").trim().toLocaleLowerCase())
+  );
+  let candidate = String(baseName || "Tabbed Foundry - Sessão").trim();
+  let suffix = 2;
+
+  while (
+    existingNames.has(candidate.toLocaleLowerCase()) ||
+    reservedSessionMacroNames.has(candidate.toLocaleLowerCase())
+  ) {
+    candidate = String(baseName || "Tabbed Foundry - Sessão").trim() + " (" + suffix++ + ")";
+  }
+
+  reservedSessionMacroNames.add(candidate.toLocaleLowerCase());
+  return candidate;
+}
+
+function buildSessionMacroCommand(snapshot, sessionName = "Sessão") {
+  return [
+    "// Sessão salva pelo Tabbed Foundry.",
+    "(async () => {",
+    "  const module = game.modules.get(" + JSON.stringify(MODULE_ID) + ");",
+    "  const api = module?.api;",
+    "  if (typeof api?.openSession !== \"function\") {",
+    "    ui.notifications?.error(\"Tabbed Foundry não está disponível para abrir esta sessão.\");",
+    "    return;",
+    "  }",
+    "  const snapshot = " + JSON.stringify(snapshot) + ";",
+    "  await api.openSession(snapshot, " + JSON.stringify(sessionName) + ");",
+    "})().catch(error => {",
+    "  console.error(\"[Tabbed Foundry] Não foi possível abrir a sessão do macro.\", error);",
+    "  ui.notifications?.error(\"Não foi possível recriar esta sessão do Tabbed Foundry. Consulte o console.\");",
+    "});"
+  ].join("\n");
+}
+
+function createSessionApplicationId(sessionId, record) {
+  const base = String(record.className || "application").toLowerCase().replace(/[^a-z0-9_-]/g, "-");
+  return "tabbed-session-" + sessionId + "-" + base + "-" + foundry.utils.randomID();
+}
+
+async function reopenSessionApplication(record, sessionId) {
+  if (!record || !record.className) return null;
+  const source = findSessionApplicationSource(record);
+  const documentUuid = record.documentUuid ?? record.identity?.documentUuid ?? null;
+  let document = null;
+  if (documentUuid && typeof fromUuid === "function") {
+    try {
+      document = await fromUuid(documentUuid);
+    } catch (error) {
+      console.warn("[" + MODULE_ID + "] Não foi possível localizar o documento da macro " + record.title + ".", error);
+    }
+  }
+
+  let ApplicationClass = source?.constructor ?? null;
+  let options = {
+    ...(record.options ?? {}),
+    id: createSessionApplicationId(sessionId, record)
+  };
+  if (document) options.document = document;
+
+  // Core sidebar tabs can be created from CONFIG.ui even after their original
+  // pop-out has been moved into another Tabbed instance.
+  const tabName = record.tabName || getSidebarTabName(record);
+  const TabClass = tabName ? CONFIG.ui?.[tabName] : null;
+  if (typeof TabClass === "function" && TabClass.name === record.className) {
+    ApplicationClass = TabClass;
+    options.uniqueId = record.identity?.uniqueId ?? tabName;
+  }
+
+  if (!ApplicationClass && document?.sheet instanceof ApplicationV2) {
+    ApplicationClass = document.sheet.constructor;
+  }
+
+  if (typeof ApplicationClass !== "function") {
+    console.warn("[" + MODULE_ID + "] Não há uma classe disponível para recriar a guia " + record.title + ".");
+    return null;
+  }
+
+  try {
+    const app = new ApplicationClass(options);
+    if (!(app instanceof ApplicationV2) || app === source) return null;
+    if (app.rendered || app.parent) {
+      console.warn(
+        "[" + MODULE_ID + "] A aplicação " + record.title +
+        " retornou uma instância já aberta; ela não será movida da sessão original."
+      );
+      return null;
+    }
+    const duplicateId = getOpenApplications().find(candidate =>
+      candidate !== app && String(candidate.id) === String(app.id)
+    );
+    if (duplicateId) {
+      console.warn(
+        "[" + MODULE_ID + "] A aplicação " + record.title +
+        " não aceitou um identificador independente; a sessão original foi preservada."
+      );
+      return null;
+    }
+    if (record.tabGroups && typeof record.tabGroups === "object") {
+      app._tabbedRestoredTabGroups = { ...record.tabGroups };
+    }
+    return app;
+  } catch (error) {
+    console.warn("[" + MODULE_ID + "] Não foi possível instanciar uma cópia independente de " + record.title + ".", error);
+    return null;
+  }
+}
+
 function findApplicationById(appId) {
   const windows = ui?.windows;
   const direct = windows?.get?.(appId) ?? windows?.[appId];
@@ -339,7 +490,8 @@ function installExternalDragSources() {
 }
 
 function installExternalApplicationDrag(app) {
-  if (!(app instanceof ApplicationV2) || app instanceof TabbedFoundryHost || !host?.rendered) return false;
+  if (!(app instanceof ApplicationV2) || app instanceof TabbedFoundryHost ||
+      ![...tabbedHosts].some(instance => instance.rendered)) return false;
   if (!app.window?.windowId || app.parent instanceof TabbedFoundryHost) return false;
   if (app.parent && app.parent !== workspaceAnchor) return false;
   if (externalDragApplications.has(app)) return true;
@@ -379,6 +531,12 @@ class TabbedFoundryHost extends HandlebarsApplication {
   static DEFAULT_OPTIONS = {
     id: "tabbed-foundry-host",
     classes: ["tabbed-foundry-host"],
+    actions: {
+      "create-session-macro": function (event) {
+        event?.preventDefault?.();
+        return this._createSessionMacro();
+      }
+    },
     window: {
       title: "Tabbed Foundry",
       icon: "fas fa-layer-group",
@@ -393,8 +551,11 @@ class TabbedFoundryHost extends HandlebarsApplication {
     main: { template: "modules/tabbed-foundry/templates/host.hbs" }
   };
 
-  constructor(options = {}) {
+  constructor(options = {}, { persistLayout = true, sessionId = null } = {}) {
     super(options);
+    this._persistLayoutToSettings = persistLayout;
+    this._sessionId = sessionId;
+    tabbedHosts.add(this);
     this._tabbedApps = new Map();
     this._childListeners = new Map();
     this._originalPositions = new Map();
@@ -423,7 +584,8 @@ class TabbedFoundryHost extends HandlebarsApplication {
     this._restoreStarted = false;
     this._restoringLayout = false;
     this.addEventListener("close", () => {
-      this.persistLayout();
+      if (this._persistLayoutToSettings) this.persistLayout();
+      tabbedHosts.delete(this);
       this._removeLayoutObservers();
       this._closeTabContextMenu();
       this._finishDragSession(false);
@@ -440,6 +602,163 @@ class TabbedFoundryHost extends HandlebarsApplication {
       tabs: [],
       activeId: null
     };
+  }
+
+  _getFrameButtons(options) {
+    const buttons = super._getFrameButtons(options) ?? [];
+    buttons.push({
+      action: "create-session-macro",
+      label: "Criar macro desta sessão",
+      icon: "fas fa-file-code"
+    });
+    return buttons;
+  }
+
+  async _createSessionMacro() {
+    let stage = "snapshot";
+    let macroName = null;
+    let MacroClass = null;
+    const collection = game.macros;
+
+    try {
+      console.info("[" + MODULE_ID + "][MACRO] Iniciando criação.", {
+        hostId: this.id,
+        rendered: this.rendered,
+        tabCount: this._tabbedApps?.size ?? null
+      });
+
+      const snapshot = this._serializeLayout();
+      if (!snapshot?.apps?.length) {
+        console.warn("[" + MODULE_ID + "][MACRO] Nenhuma guia foi encontrada na sessão.", {
+          hostId: this.id,
+          snapshotAvailable: Boolean(snapshot),
+          appCount: snapshot?.apps?.length ?? 0
+        });
+        ui.notifications?.warn("Adicione pelo menos uma guia antes de criar um macro desta sessão.");
+        return null;
+      }
+      console.info("[" + MODULE_ID + "][MACRO] Snapshot gerado.", {
+        appCount: snapshot.apps.length,
+        version: snapshot.version
+      });
+
+      stage = "macro-name";
+      const activePane = this._findPane(this._layoutTree, this._activePaneId);
+      const activeApp = activePane?.activeId ? this._tabbedApps.get(activePane.activeId) : null;
+      const baseMacroName = "Tabbed Foundry - " + (activeApp?.title || "Sessão");
+      macroName = reserveUniqueSessionMacroName(baseMacroName);
+      const command = buildSessionMacroCommand(
+        snapshot,
+        macroName.replace(/^Tabbed Foundry - /, "")
+      );
+
+      ui.notifications?.info("Criando macro da sessão...");
+
+      stage = "resolve-document-class";
+      MacroClass = collection?.documentClass ??
+        foundry.utils.getDocumentClass?.("Macro") ??
+        CONFIG.Macro?.documentClass;
+      console.info("[" + MODULE_ID + "][MACRO] Classe Macro resolvida.", {
+        collectionAvailable: Boolean(collection),
+        collectionName: collection?.constructor?.name ?? null,
+        documentClassName: MacroClass?.name ?? null,
+        createDocumentsAvailable: typeof MacroClass?.createDocuments === "function"
+      });
+      if (!MacroClass || typeof MacroClass.createDocuments !== "function") {
+        throw new Error("A classe Macro ou seu método createDocuments não está disponível.");
+      }
+
+      stage = "permission-check";
+      const canCreate = typeof MacroClass.canUserCreate === "function"
+        ? MacroClass.canUserCreate(game.user)
+        : null;
+      console.info("[" + MODULE_ID + "][MACRO] Permissão de criação verificada.", {
+        userId: game.user?.id ?? null,
+        isGM: game.user?.isGM ?? null,
+        canCreate
+      });
+      if (canCreate === false) {
+        throw new Error("O usuário atual não tem permissão para criar documentos Macro neste mundo.");
+      }
+
+      stage = "create-document";
+      const ownershipLevels = CONST.DOCUMENT_OWNERSHIP_LEVELS;
+      if (!ownershipLevels || ownershipLevels.NONE === undefined || ownershipLevels.OWNER === undefined) {
+        throw new Error("Os níveis de propriedade de documentos não estão disponíveis em CONST.DOCUMENT_OWNERSHIP_LEVELS.");
+      }
+      const ownership = {
+        default: ownershipLevels.NONE,
+        [game.user.id]: ownershipLevels.OWNER
+      };
+      console.info("[" + MODULE_ID + "][MACRO] Chamando createDocuments.", {
+        macroName,
+        commandLength: command.length,
+        ownership
+      });
+      const created = await MacroClass.createDocuments([{
+        name: macroName,
+        type: "script",
+        scope: "global",
+        img: "icons/svg/book.svg",
+        command,
+        ownership
+      }]);
+      const macro = Array.isArray(created) ? created[0] : created;
+      if (!macro?.id) {
+        throw new Error("createDocuments não retornou um documento Macro com ID.");
+      }
+      console.info("[" + MODULE_ID + "][MACRO] Documento retornado pela criação.", {
+        id: macro.id,
+        name: macro.name ?? macroName
+      });
+
+      stage = "verify-collection";
+      const savedMacro = collection?.get?.(macro.id) ??
+        collection?.contents?.find?.(entry => entry?.id === macro.id) ??
+        null;
+      if (!savedMacro) {
+        throw new Error(
+          "O Macro foi retornado com ID " + macro.id +
+          ", mas não foi encontrado na coleção game.macros após createDocuments."
+        );
+      }
+      console.info("[" + MODULE_ID + "][MACRO] Documento confirmado na coleção mundial.", {
+        id: savedMacro.id,
+        name: savedMacro.name
+      });
+
+      reservedSessionMacroNames.delete(macroName.toLocaleLowerCase());
+      ui.notifications?.info("Macro criado com sucesso: " + savedMacro.name + ".");
+      return savedMacro;
+    } catch (error) {
+      if (macroName) reservedSessionMacroNames.delete(macroName.toLocaleLowerCase());
+      console.error("[" + MODULE_ID + "][MACRO] Falha durante a criação.", {
+        stage,
+        error,
+        errorName: error?.name ?? null,
+        errorMessage: error?.message ?? String(error),
+        stack: error?.stack ?? null,
+        hostId: this.id,
+        userId: game.user?.id ?? null,
+        isGM: game.user?.isGM ?? null,
+        collectionAvailable: Boolean(collection),
+        collectionClass: collection?.constructor?.name ?? null,
+        documentClassName: MacroClass?.name ?? null,
+        createDocumentsAvailable: typeof MacroClass?.createDocuments === "function",
+        canCreate: typeof MacroClass?.canUserCreate === "function"
+          ? (() => {
+              try { return MacroClass.canUserCreate(game.user); }
+              catch (permissionError) { return "permission check threw: " + (permissionError?.message ?? permissionError); }
+            })()
+          : null,
+        returnedCollectionSize: collection?.contents?.length ?? null
+      });
+      ui.notifications?.error(
+        "Falha ao criar macro na etapa '" + stage + "': " +
+        (error?.message || "consulte o console para detalhes.")
+      );
+      return null;
+    }
   }
 
   async _prepareContext(_options) {
@@ -604,7 +923,10 @@ class TabbedFoundryHost extends HandlebarsApplication {
         configId: app.options?.id == null ? null : String(app.options.id),
         title: app.title ?? "",
         documentUuid: getApplicationDocumentUuid(app),
-        identity: getApplicationIdentity(app)
+        identity: getApplicationIdentity(app),
+        options: getSerializableApplicationOptions(app),
+        tabName: typeof app.tabName === "string" ? app.tabName : null,
+        tabGroups: cloneSerializableValue(app.tabGroups) ?? null
       });
     }
     for (const record of this._pendingRestore?.apps ?? []) {
@@ -619,7 +941,7 @@ class TabbedFoundryHost extends HandlebarsApplication {
   }
 
   persistLayout() {
-    if (this._restoringLayout) return this._persistQueue;
+    if (!this._persistLayoutToSettings || this._restoringLayout) return this._persistQueue;
     const snapshot = this._serializeLayout();
     if (!snapshot) return this._persistQueue;
     this._persistQueue = this._persistQueue
@@ -655,15 +977,16 @@ class TabbedFoundryHost extends HandlebarsApplication {
     return matches.length === 1 ? matches[0] : null;
   }
 
-  async restorePersistedLayout() {
+  async restorePersistedLayout(snapshot = undefined, { cloneApplications = false } = {}) {
     if (this._restoreStarted) return;
     this._restoreStarted = true;
-    let snapshot;
-    try {
-      snapshot = game.settings.get(MODULE_ID, SETTING_LAYOUT_STATE);
-    } catch (error) {
-      console.warn("[" + MODULE_ID + "] Não foi possível ler a organização salva.", error);
-      return;
+    if (snapshot === undefined) {
+      try {
+        snapshot = game.settings.get(MODULE_ID, SETTING_LAYOUT_STATE);
+      } catch (error) {
+        console.warn("[" + MODULE_ID + "] Não foi possível ler a organização salva.", error);
+        return;
+      }
     }
     if (!snapshot || snapshot.version !== 1 || !snapshot.tree || !Array.isArray(snapshot.apps)) return;
 
@@ -681,14 +1004,19 @@ class TabbedFoundryHost extends HandlebarsApplication {
         configId: record.configId == null ? null : String(record.configId),
         title: String(record.title ?? ""),
         documentUuid: record.documentUuid == null ? null : String(record.documentUuid),
-        identity: getRecordIdentity(record)
+        identity: getRecordIdentity(record),
+        options: cloneSerializableValue(record.options ?? {}) ?? {},
+        tabName: record.tabName == null ? null : String(record.tabName),
+        tabGroups: cloneSerializableValue(record.tabGroups) ?? null
       }))
     };
     this._renderWorkspace();
     for (const record of [...(this._pendingRestore?.apps ?? [])]) {
-      let app = this._findRestorableApplication(record);
-      if (!app) app = await reopenKnownApplication(record);
-      if (!app) app = await reopenDocumentSheet(record);
+      let app = cloneApplications
+        ? await reopenSessionApplication(record, this._sessionId)
+        : this._findRestorableApplication(record);
+      if (!cloneApplications && !app) app = await reopenKnownApplication(record);
+      if (!cloneApplications && !app) app = await reopenDocumentSheet(record);
 
       if (!app) {
         console.warn(
@@ -711,7 +1039,7 @@ class TabbedFoundryHost extends HandlebarsApplication {
       }
 
       if (!this._tabbedApps.has(app.id)) {
-        const restored = await this.restorePendingApplication(app);
+        const restored = await this.restorePendingApplication(app, cloneApplications ? record : null);
         if (!restored) {
           console.warn(
             "[" + MODULE_ID + "] A aplicação " + record.title +
@@ -730,6 +1058,10 @@ class TabbedFoundryHost extends HandlebarsApplication {
       }
     }
     this._restoringLayout = false;
+    if (cloneApplications && this._pendingRestore?.apps.length) {
+      const missing = this._pendingRestore.apps.map(record => record.title || record.className);
+      throw new Error("Não foi possível recriar todas as guias desta sessão: " + missing.join(", "));
+    }
     if (!this._pendingRestore || this._pendingRestore.apps.length === 0) {
       this._pendingRestore = null;
       await this.persistLayout();
@@ -750,11 +1082,11 @@ class TabbedFoundryHost extends HandlebarsApplication {
     return ids;
   }
 
-  async restorePendingApplication(app) {
+  async restorePendingApplication(app, recordHint = null) {
     const existingRestore = this._pendingApplicationRestores.get(app);
     if (existingRestore) return existingRestore;
 
-    const task = this._restorePendingApplication(app);
+    const task = this._restorePendingApplication(app, recordHint);
     this._pendingApplicationRestores.set(app, task);
     try {
       return await task;
@@ -763,13 +1095,15 @@ class TabbedFoundryHost extends HandlebarsApplication {
     }
   }
 
-  async _restorePendingApplication(app) {
+  async _restorePendingApplication(app, recordHint = null) {
     const pending = this._pendingRestore;
     if (!pending || !(app instanceof ApplicationV2) || app === this) return false;
-    const identityMatches = pending.apps.filter(item =>
+    let record = recordHint && pending.apps.includes(recordHint) ? recordHint : null;
+    if (record && app.constructor?.name !== record.className) return false;
+    const identityMatches = record ? [] : pending.apps.filter(item =>
       applicationMatchesIdentity(app, getRecordIdentity(item))
     );
-    let record = identityMatches.length === 1 ? identityMatches[0] : null;
+    if (!record) record = identityMatches.length === 1 ? identityMatches[0] : null;
     if (!record && identityMatches.length > 1) return false;
 
     const documentUuid = getApplicationDocumentUuid(app);
@@ -807,6 +1141,20 @@ class TabbedFoundryHost extends HandlebarsApplication {
     }
     try {
       await this._adoptApplication(app, {}, { preserveLayout: true });
+      const savedTabGroups = record.tabGroups ?? app._tabbedRestoredTabGroups ?? {};
+      for (const [group, tab] of Object.entries(savedTabGroups)) {
+        if (typeof tab !== "string" || !tab || typeof app.changeTab !== "function") continue;
+        try {
+          app.changeTab(tab, group, { force: true });
+        } catch (error) {
+          console.warn(
+            "[" + MODULE_ID + "] Não foi possível restaurar a guia interna '" + tab +
+            "' do grupo '" + group + "' em " + record.title + ".",
+            error
+          );
+        }
+      }
+      delete app._tabbedRestoredTabGroups;
       pending.apps = pending.apps.filter(item => item !== record);
       this._renderWorkspace();
       if (pending.apps.length === 0) {
@@ -1847,6 +2195,49 @@ async function getOrCreateWorkspaceAnchor() {
   return sidebar;
 }
 
+async function openSessionSnapshot(snapshot, sessionName = "") {
+  if (
+    !snapshot ||
+    snapshot.version !== 1 ||
+    !snapshot.tree ||
+    !Array.isArray(snapshot.apps) ||
+    snapshot.apps.length === 0
+  ) {
+    throw new TypeError("O macro não contém uma sessão válida do Tabbed Foundry.");
+  }
+
+  const sessionId = foundry.utils.randomID();
+  const safeName = String(sessionName || "Sessão").trim() || "Sessão";
+  const instance = new TabbedFoundryHost(
+    {
+      id: "tabbed-foundry-session-" + sessionId,
+      window: { title: "Tabbed Foundry — " + safeName }
+    },
+    { persistLayout: false, sessionId }
+  );
+
+  try {
+    await instance.ensureDetachedWindow();
+    await instance.restorePersistedLayout(snapshot, { cloneApplications: true });
+    if (instance._tabbedApps.size !== snapshot.apps.length) {
+      throw new Error(
+        "A sessão foi aberta com " + instance._tabbedApps.size +
+        " de " + snapshot.apps.length + " guias. A criação foi cancelada para não abrir uma sessão incompleta."
+      );
+    }
+    instance.bringToFront();
+    return instance;
+  } catch (error) {
+    try {
+      await instance.close();
+    } catch (closeError) {
+      console.warn("[" + MODULE_ID + "] Não foi possível limpar a janela incompleta da sessão.", closeError);
+    }
+    tabbedHosts.delete(instance);
+    throw error;
+  }
+}
+
 async function getOrCreateHost() {
   // A return-to-workspace operation temporarily attaches the host to the main
   // window. Wait for that transfer before deciding whether it needs detaching.
@@ -2063,6 +2454,12 @@ Hooks.once("ready", async () => {
       const openedHost = await getOrCreateHost();
       openedHost.bringToFront();
       return openedHost;
+    },
+    async openSession(snapshot, sessionName = "") {
+      return openSessionSnapshot(snapshot, sessionName);
+    },
+    get instances() {
+      return [...tabbedHosts];
     },
     async closeHost() {
       if (host) await host.close();

@@ -12,20 +12,63 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
   const hooks = new Map();
   const settings = new Map();
   const registrations = [];
+  const createdMacros = [];
+  const macroCollection = { contents: [] };
+  let randomIdSequence = 0;
+  class MacroDocument {
+    static canUserCreate() {
+      return true;
+    }
+    static async createDocuments(data) {
+      return data.map(entry => {
+        createdMacros.push(entry);
+        const macro = { ...entry, id: "created-macro-" + createdMacros.length };
+        macroCollection.contents.push(macro);
+        return macro;
+      });
+    }
+  }
+  macroCollection.documentClass = MacroDocument;
+  macroCollection.get = id => macroCollection.contents.find(macro => macro.id === id) ?? null;
   const moduleObjects = new Map([
     ["lib-wrapper", { active: libWrapperActive }],
     ["tabbed-foundry", { active: true, api: null }]
   ]);
 
+  let applicationIdSequence = 0;
   class ApplicationV2 {
     static _instances = new Set();
     static instances() {
       return this._instances.values();
     }
-    constructor() {
+    constructor(options = {}) {
+      this.options = { ...options };
+      this.id = options.id ?? "test-application-" + (++applicationIdSequence);
+      this.title = options.title ?? "";
+      this.position = {};
+      this.parent = null;
       this.children = new Map();
       this.rendered = false;
+      this.window = { windowId: "test-window-" + (++applicationIdSequence) };
+      this._eventListeners = new Map();
+      this.tabGroups = {};
       ApplicationV2._instances.add(this);
+    }
+    addEventListener(type, callback) {
+      const listeners = this._eventListeners.get(type) ?? new Set();
+      listeners.add(callback);
+      this._eventListeners.set(type, listeners);
+    }
+    removeEventListener(type, callback) {
+      this._eventListeners.get(type)?.delete(callback);
+    }
+    _getFrameButtons() {
+      return [];
+    }
+    async close() {
+      this.rendered = false;
+      for (const callback of this._eventListeners.get("close") ?? []) callback();
+      return this;
     }
     async render(options = {}) {
       this.rendered = true;
@@ -66,6 +109,12 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
 
   const context = {
     foundry: {
+      utils: {
+        randomID() {
+          randomIdSequence += 1;
+          return "random-" + randomIdSequence;
+        }
+      },
       applications: {
         api: {
           ApplicationV2,
@@ -105,10 +154,12 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
           return moduleObjects.get(id) ?? null;
         }
       },
-      user: { isGM: true }
+      macros: macroCollection,
+      user: { isGM: true, id: "test-user" }
     },
     libWrapper,
-    ui: { sidebar: null, notifications: { warn() {}, error() {} } },
+    CONST: { DOCUMENT_OWNERSHIP_LEVELS: { NONE: 0, OWNER: 3 } },
+    ui: { sidebar: null, notifications: { warn() {}, error() {}, info() {} } },
     console,
     setTimeout,
     clearTimeout,
@@ -130,6 +181,8 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
     registrations,
     hooks,
     moduleObjects,
+    createdMacros,
+    macroCollection,
     setAutoGrouping(value) {
       settings.set("tabbed-foundry.autoGrouping.value", value);
     }
@@ -564,7 +617,7 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
   assert.match(source, /_layoutFrameView/, "animation frames are cancelled against their originating Electron view");
   assert.match(source, /SETTING_LAYOUT_STATE/, "the workspace layout has a persistent client setting");
   assert.match(source, /game\.settings\.set\(MODULE_ID, SETTING_LAYOUT_STATE, snapshot\)/, "layout changes are saved as they happen");
-  assert.match(source, /async restorePersistedLayout\(\)/, "the saved workspace layout is restored on startup");
+  assert.match(source, /async restorePersistedLayout\(snapshot = undefined, \{ cloneApplications = false \} = \{\}\)/, "saved settings and explicit macro snapshots use the same layout restoration path");
   assert.match(source, /documentUuid: getApplicationDocumentUuid\(app\)/, "document UUIDs are persisted for document-backed applications");
   assert.match(source, /identity: getApplicationIdentity\(app\)/, "persistent application identity is saved alongside legacy layout metadata");
   assert.match(source, /applicationMatchesIdentity\(app, identity\)/, "restoration matches applications through persistent identity");
@@ -581,6 +634,15 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
   assert.match(source, /matchingSidebarPopout/, "sidebar popouts can match stable tab identity when options.id differs");
   assert.match(source, /isRegisteredSidebarPopout/, "registered sidebar popouts are distinguished from their native in-sidebar tabs");
   assert.match(source, /async openHost\(\)/, "the public API can reopen a closed Tabbed host");
+  assert.match(source, /function buildSessionMacroCommand\(/, "session macro commands are built from a serialized snapshot");
+  assert.match(source, /function createSessionApplicationId\(/, "each macro session assigns fresh IDs to cloned applications");
+  assert.match(source, /async function openSessionSnapshot\(/, "macros open a dedicated session host");
+  assert.match(source, /id: "tabbed-foundry-session-" \+ sessionId/, "each macro host receives a unique ApplicationV2 ID");
+  assert.match(source, /persistLayout: false/, "macro hosts are isolated from the automatic layout setting");
+  assert.match(source, /tabbedHosts\.add\(this\)/, "all simultaneous hosts are registered independently");
+  assert.match(source, /async openSession\(snapshot, sessionName = ""\)/, "the module API can open a captured macro session");
+  assert.match(source, /const duplicateId = getOpenApplications\(\)\.find/, "cloning refuses IDs already owned by another application");
+  assert.match(source, /app\.changeTab\(tab, group, \{ force: true \}\)/, "application tab groups are restored from the snapshot");
   assert.match(source, /target\.restorePendingApplication\(app\)/, "intercepted popouts retain their original saved pane");
   assert.match(source, /isDirectoryPopout[\s\S]*?app\.isPopout === true/, "native directory tabs are not mistaken for saved popout windows");
   assert.match(source, /directoryMatches\.length === 1/, "a recreated directory popout is mapped to its unique saved pane by class");
@@ -706,6 +768,182 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
   );
   assert.ok(returnMethod.includes("await attachApplicationToMainWorkspace(app)"));
   assert.doesNotMatch(returnMethod, /this\.attachWindow\(|this\.detachWindow\(/, "returning one tab no longer reattaches and re-detaches the entire Tabbed host");
+
+  // A macro session must create distinct hosts and distinct application objects
+  // without replacing the source application or the ordinary saved layout.
+  env.context.ui.sidebar = new env.ApplicationV2();
+  const originalSavedLayout = { sentinel: "do-not-overwrite" };
+  env.settings.set("tabbed-foundry.layoutState.value", originalSavedLayout);
+  for (const callback of env.hooks.get("ready") ?? []) await callback();
+
+  const api = env.moduleObjects.get("tabbed-foundry").api;
+  assert.equal(typeof api?.openSession, "function", "the public API exposes independent session opening");
+
+  class MacroSessionTab extends env.ApplicationV2 {
+    constructor(options = {}) {
+      super(options);
+      this.title = "Macro Session Directory";
+      this.tabName = "macroSessionTab";
+      this.tabGroups = { primary: "folders" };
+      this.changedTabs = [];
+    }
+    changeTab(tab, group, options = {}) {
+      this.tabGroups[group] = tab;
+      this.changedTabs.push({ tab, group, options });
+    }
+  }
+  env.context.CONFIG.ui.macroSessionTab = MacroSessionTab;
+
+  const originalTab = new MacroSessionTab({
+    id: "original-macro-session-tab",
+    uniqueId: "macroSessionTab"
+  });
+  originalTab.rendered = true;
+  const originalParent = {
+    id: "existing-tabbed-host",
+    children: new Map([[originalTab.id, originalTab]])
+  };
+  originalTab.parent = originalParent;
+
+  const originalIdentity = env.context.getApplicationIdentity(originalTab);
+  const sessionSnapshot = {
+    version: 1,
+    tree: {
+      type: "split",
+      id: "tabbed-split-macro-test",
+      direction: "horizontal",
+      ratio: 0.42,
+      first: {
+        type: "pane",
+        id: "tabbed-pane-macro-left",
+        tabs: [originalTab.id],
+        activeId: originalTab.id
+      },
+      second: {
+        type: "pane",
+        id: "tabbed-pane-macro-right",
+        tabs: [],
+        activeId: null
+      }
+    },
+    activePaneId: "tabbed-pane-macro-left",
+    apps: [{
+      id: originalTab.id,
+      className: "MacroSessionTab",
+      configId: originalTab.options.id,
+      title: originalTab.title,
+      documentUuid: null,
+      identity: originalIdentity,
+      options: { uniqueId: "macroSessionTab" },
+      tabName: "macroSessionTab",
+      tabGroups: { primary: "entries" }
+    }]
+  };
+
+  // A macro executes JSON embedded in the same browser realm as Foundry.
+  const macroSnapshot = vm.runInNewContext(
+    "JSON.parse(" + JSON.stringify(JSON.stringify(sessionSnapshot)) + ")",
+    env.context
+  );
+  const firstMacroHost = await api.openSession(macroSnapshot, "Sessão de teste");
+  const secondMacroHost = await api.openSession(macroSnapshot, "Sessão de teste");
+  const firstMacroChild = [...firstMacroHost._tabbedApps.values()][0];
+  const secondMacroChild = [...secondMacroHost._tabbedApps.values()][0];
+
+  assert.notEqual(firstMacroHost, secondMacroHost, "opening the same snapshot twice creates two Tabbed hosts");
+  assert.notEqual(firstMacroHost.id, secondMacroHost.id, "macro hosts receive independent ApplicationV2 IDs");
+  assert.notEqual(firstMacroChild, secondMacroChild, "each host gets a new application instance");
+  assert.notEqual(firstMacroChild.id, secondMacroChild.id, "cloned applications receive independent IDs");
+  assert.equal(firstMacroHost._persistLayoutToSettings, false, "macro hosts do not persist over the automatic layout setting");
+  assert.equal(secondMacroHost._persistLayoutToSettings, false, "every macro host has isolated layout persistence");
+  assert.equal(firstMacroHost._layoutTree.type, "split", "the macro host preserves the split node");
+  assert.equal(firstMacroHost._layoutTree.id, macroSnapshot.tree.id);
+  assert.equal(firstMacroHost._layoutTree.ratio, macroSnapshot.tree.ratio);
+  assert.equal(firstMacroHost._layoutTree.first.id, macroSnapshot.tree.first.id);
+  assert.equal(firstMacroHost._layoutTree.first.tabs[0], firstMacroChild.id, "the saved first pane points to its cloned application");
+  assert.equal(firstMacroHost._layoutTree.second.id, macroSnapshot.tree.second.id);
+  assert.equal(firstMacroChild.changedTabs[0].tab, "entries", "the cloned application restores the saved internal tab");
+  assert.equal(firstMacroChild.changedTabs[0].group, "primary");
+  assert.equal(firstMacroChild.changedTabs[0].options.force, true);
+  assert.equal(originalTab.parent, originalParent, "opening macro sessions never moves the original application");
+  assert.deepEqual(env.context.game.settings.get("tabbed-foundry", "layoutState"), originalSavedLayout, "macro sessions do not overwrite the user's ordinary Tabbed layout");
+
+  const frameButtons = firstMacroHost._getFrameButtons({});
+  const macroButton = frameButtons.find(button => button.action === "create-session-macro");
+  assert.ok(macroButton, "the Tabbed frame exposes a button to create a session macro");
+  assert.equal(macroButton.label, "Criar macro desta sessão");
+  assert.equal(typeof macroButton.onClick, "undefined", "frame buttons rely on ApplicationV2 action dispatch");
+  const macroAction = firstMacroHost.constructor.DEFAULT_OPTIONS.actions[macroButton.action];
+  assert.equal(typeof macroAction, "function", "the frame action is registered in ApplicationV2 DEFAULT_OPTIONS");
+  const invokeMacroButton = (event = {}) => macroAction.call(firstMacroHost, event, {
+    dataset: { action: macroButton.action }
+  });
+
+  let buttonDefaultPrevented = false;
+  const createdMacro = await invokeMacroButton({
+    preventDefault() { buttonDefaultPrevented = true; }
+  });
+  assert.equal(buttonDefaultPrevented, true, "the header button prevents the default frame action");
+  assert.ok(createdMacro, "clicking the frame button creates a Macro document");
+  assert.equal(typeof env.context.getDocumentClass, "undefined", "macro creation does not rely on a non-existent global helper");
+  assert.equal(typeof env.context.game.macros.documentClass.createDocuments, "function", "the macro class is resolved from the real world collection");
+  assert.equal(createdMacro.type, "script");
+  assert.equal(createdMacro.scope, "global", "the session macro is explicitly global");
+  assert.equal(createdMacro.name, "Tabbed Foundry - Macro Session Directory");
+  assert.equal(createdMacro.ownership.default, 0, "session macro defaults to private ownership");
+  assert.equal(createdMacro.ownership["test-user"], 3, "the creating user owns the session macro");
+  assert.ok(createdMacro.command.includes("api.openSession(snapshot,"), "the generated macro calls the session-opening API");
+  assert.ok(createdMacro.command.includes("\n"), "the stored macro command uses valid line breaks");
+  assert.doesNotThrow(() => new Function(createdMacro.command), "the generated macro command is valid JavaScript");
+
+  // Clicking the same control again must create another Macro with a unique
+  // name instead of silently colliding with the first document.
+  const secondCreatedMacro = await invokeMacroButton();
+  assert.ok(secondCreatedMacro, "a second click creates another Macro document");
+  assert.equal(env.createdMacros.length, 2, "two clicks create two Macro documents");
+  assert.equal(secondCreatedMacro.name, "Tabbed Foundry - Macro Session Directory (2)");
+  assert.notEqual(secondCreatedMacro.id, createdMacro.id);
+  assert.equal(new Set(env.macroCollection.contents.map(macro => macro.name)).size, 2, "created Macro names are unique");
+  // Failure paths must be contained and must not escape the button handler.
+  const macroDocumentClass = env.macroCollection.documentClass;
+  const originalCanUserCreate = macroDocumentClass.canUserCreate;
+  const originalCreateDocuments = macroDocumentClass.createDocuments;
+
+  macroDocumentClass.canUserCreate = () => false;
+  assert.equal(await invokeMacroButton(), null, "a permission denial is reported without throwing");
+  macroDocumentClass.canUserCreate = originalCanUserCreate;
+
+  macroDocumentClass.createDocuments = async () => {
+    throw new Error("simulated createDocuments failure");
+  };
+  assert.equal(await invokeMacroButton(), null, "a createDocuments rejection is reported without throwing");
+  macroDocumentClass.createDocuments = originalCreateDocuments;
+
+  macroDocumentClass.createDocuments = async () => [
+    { id: "unpersisted-macro", name: "Unpersisted macro" }
+  ];
+  assert.equal(await invokeMacroButton(), null, "a returned Macro absent from game.macros is not reported as saved");
+  macroDocumentClass.createDocuments = originalCreateDocuments;
+
+  const originalSerializeLayout = firstMacroHost._serializeLayout;
+  firstMacroHost._serializeLayout = () => {
+    throw new Error("simulated snapshot failure");
+  };
+  assert.equal(await firstMacroHost._createSessionMacro(), null, "snapshot errors are caught by the creation flow");
+  firstMacroHost._serializeLayout = originalSerializeLayout;
+
+
+  const beforeMacroExecution = api.instances.length;
+  await vm.runInNewContext(createdMacro.command, env.context);
+  await vm.runInNewContext(createdMacro.command, env.context);
+  const afterMacroHosts = api.instances.filter(instance =>
+    instance !== firstMacroHost && instance !== secondMacroHost
+  );
+  assert.equal(api.instances.length, beforeMacroExecution + 2, "running the same macro twice creates two more independent hosts");
+  assert.equal(afterMacroHosts.length, 2);
+  assert.equal(new Set(api.instances.map(instance => instance.id)).size, api.instances.length, "all simultaneously active Tabbed hosts have unique IDs");
+  assert.equal(originalTab.parent, originalParent, "repeated macro execution still leaves the original app in its original host");
+  assert.deepEqual(env.context.game.settings.get("tabbed-foundry", "layoutState"), originalSavedLayout, "running the macro never overwrites the ordinary Tabbed layout");
 
   console.log("Tabbed Foundry smoke tests passed.");
 })().catch(error => {

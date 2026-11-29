@@ -10,6 +10,7 @@ let workspaceAnchor = null;
 let hostCreation = null;
 let detachInterceptorInstalled = false;
 const tabbedHosts = new Set();
+const reservedSessionMacroNames = new Set();
 const pendingCaptures = new WeakMap();
 const detachedFromTabbedApps = new WeakSet();
 const patchedMejCloseRoots = new WeakSet();
@@ -365,6 +366,26 @@ function findSessionApplicationSource(record) {
   return apps.find(app => String(app.id) === String(record.id)) ?? null;
 }
 
+function reserveUniqueSessionMacroName(baseName) {
+  const existingMacros = game.macros?.contents ??
+    (typeof game.macros?.values === "function" ? [...game.macros.values()] : []);
+  const existingNames = new Set(
+    [...existingMacros].map(macro => String(macro?.name ?? "").trim().toLocaleLowerCase())
+  );
+  let candidate = String(baseName || "Tabbed Foundry - Sessão").trim();
+  let suffix = 2;
+
+  while (
+    existingNames.has(candidate.toLocaleLowerCase()) ||
+    reservedSessionMacroNames.has(candidate.toLocaleLowerCase())
+  ) {
+    candidate = String(baseName || "Tabbed Foundry - Sessão").trim() + " (" + suffix++ + ")";
+  }
+
+  reservedSessionMacroNames.add(candidate.toLocaleLowerCase());
+  return candidate;
+}
+
 function buildSessionMacroCommand(snapshot, sessionName = "Sessão") {
   return [
     "// Sessão salva pelo Tabbed Foundry.",
@@ -597,7 +618,8 @@ class TabbedFoundryHost extends HandlebarsApplication {
 
     const activePane = this._findPane(this._layoutTree, this._activePaneId);
     const activeApp = activePane?.activeId ? this._tabbedApps.get(activePane.activeId) : null;
-    const macroName = "Tabbed Foundry - " + (activeApp?.title || "Sessão");
+    const baseMacroName = "Tabbed Foundry - " + (activeApp?.title || "Sessão");
+    const macroName = reserveUniqueSessionMacroName(baseMacroName);
     const command = buildSessionMacroCommand(
       snapshot,
       macroName.replace(/^Tabbed Foundry - /, "")
@@ -617,12 +639,13 @@ class TabbedFoundryHost extends HandlebarsApplication {
         command,
         ownership
       });
-      if (!macro) throw new Error("O Foundry não retornou o macro criado.");
+      if (!macro) throw new Error("O Foundry não criou o macro. A operação pode ter sido recusada pelas permissões ou por uma validação do sistema.");
       ui.notifications?.info("Macro criado: " + macro.name + ". Ele pertence somente ao usuário que o criou.");
       return macro;
     } catch (error) {
+      reservedSessionMacroNames.delete(macroName.toLocaleLowerCase());
       console.error("[" + MODULE_ID + "] Não foi possível criar o macro da sessão.", error);
-      ui.notifications?.error("Não foi possível criar o macro. Verifique se você tem permissão para criar macros.");
+      ui.notifications?.error("Não foi possível criar o macro: " + (error?.message || "verifique suas permissões e o console."));
       return null;
     }
   }

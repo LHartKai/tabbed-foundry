@@ -65,7 +65,11 @@ function consumePopupCapture(capture) {
   // The native click listener and the asynchronous action wrapper can both
   // describe the same interaction. Consume all matching scopes together.
   for (let current = capture; current; current = current.previous) {
-    if (current.host === capture.host && current.sourceApp === capture.sourceApp) {
+    if (
+      current.host === capture.host &&
+      current.sourceApp === capture.sourceApp &&
+      current.event === capture.event
+    ) {
       current.released = true;
     }
   }
@@ -92,17 +96,19 @@ function isCaptureStillValid(capture) {
   return true;
 }
 
-function withPopupCaptureContext(targetHost, callback, sourceApp = null) {
+function withPopupCaptureContext(targetHost, callback, sourceApp = null, event = null) {
   if (!targetHost) return callback();
 
-  // A subclass action can call the base ApplicationV2 action handler. Avoid
-  // stacking identical persistent scopes for the same source application.
+  // A subclass action can call the base ApplicationV2 handler with the same
+  // event. Reuse only that event's scope, not another pending click from the
+  // same application.
   for (let current = activePopupCapture; current; current = current.previous) {
     if (
       !current.released &&
       current.persistent &&
       current.host === targetHost &&
-      current.sourceApp === sourceApp
+      current.sourceApp === sourceApp &&
+      current.event === event
     ) {
       return callback();
     }
@@ -111,6 +117,7 @@ function withPopupCaptureContext(targetHost, callback, sourceApp = null) {
   const capture = {
     host: targetHost,
     sourceApp,
+    event,
     persistent: true,
     previous: activePopupCapture,
     released: false
@@ -164,6 +171,7 @@ function bindHostDocument(targetHost, doc) {
     const capture = {
       host: targetHost,
       sourceApp,
+      event,
       persistent: false,
       previous: activePopupCapture,
       released: false
@@ -322,7 +330,8 @@ function installPopupCapture() {
           return withPopupCaptureContext(
             targetHost,
             () => wrapped(event, actionTarget, ...args),
-            this
+            this,
+            event
           );
         },
         "WRAPPER"
@@ -345,7 +354,7 @@ function installPopupCapture() {
         function (wrapped, event, button, ...args) {
           const doc = this?.element?.ownerDocument ?? button?.ownerDocument ?? event?.currentTarget?.ownerDocument;
           const targetHost = findHostForApplication(this, doc);
-          return withPopupCaptureContext(targetHost, () => wrapped(event, button, ...args), this);
+          return withPopupCaptureContext(targetHost, () => wrapped(event, button, ...args), this, event);
         },
         "WRAPPER"
       );

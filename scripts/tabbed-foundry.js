@@ -365,6 +365,25 @@ function findSessionApplicationSource(record) {
   return apps.find(app => String(app.id) === String(record.id)) ?? null;
 }
 
+function buildSessionMacroCommand(snapshot, sessionName = "Sessão") {
+  return [
+    "// Sessão salva pelo Tabbed Foundry.",
+    "(async () => {",
+    "  const module = game.modules.get(" + JSON.stringify(MODULE_ID) + ");",
+    "  const api = module?.api;",
+    "  if (typeof api?.openSession !== \"function\") {",
+    "    ui.notifications?.error(\"Tabbed Foundry não está disponível para abrir esta sessão.\");",
+    "    return;",
+    "  }",
+    "  const snapshot = " + JSON.stringify(snapshot) + ";",
+    "  await api.openSession(snapshot, " + JSON.stringify(sessionName) + ");",
+    "})().catch(error => {",
+    "  console.error(\"[Tabbed Foundry] Não foi possível abrir a sessão do macro.\", error);",
+    "  ui.notifications?.error(\"Não foi possível recriar esta sessão do Tabbed Foundry. Consulte o console.\");",
+    "});"
+  ].join("\\n");
+}
+
 function createSessionApplicationId(sessionId, record) {
   const base = String(record.className || "application").toLowerCase().replace(/[^a-z0-9_-]/g, "-");
   return "tabbed-session-" + sessionId + "-" + base + "-" + foundry.utils.randomID();

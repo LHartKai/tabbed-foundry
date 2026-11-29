@@ -200,7 +200,13 @@ function renderApplicationInHost(app, targetHost, options, nativeRender) {
   // current Tabbed session. A normal document sheet (for example a Journal
   // entry) is a new application and must become a real Tabbed tab.
   if (!isOverlayApplication(app)) {
-    return targetHost.adopt(app, options);
+    // The host's adoption flow calls the same ApplicationV2#render method
+    // that is wrapped below. Mark this instance before starting that flow so
+    // it cannot be mistaken for another new app while renderChild runs.
+    popupRenderBypass.add(app);
+    return Promise.resolve(targetHost.adopt(app, options)).finally(() => {
+      popupRenderBypass.delete(app);
+    });
   }
 
   return targetHost._enqueueTransition(async () => {

@@ -12,6 +12,7 @@ on:
       - perf/batch-layout-geometry-reads
       - perf/reduce-redundant-layout-writes
       - perf/incremental-tab-activation
+      - perf/smooth-close-and-coalesced-cleanup
 
 permissions:
   contents: read

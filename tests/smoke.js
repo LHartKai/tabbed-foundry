@@ -1426,6 +1426,182 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
   activationHost.persistLayout = activationBackup.persistLayout;
 
 
+
+  // Closing one tab in a pane with remaining tabs should preserve the live
+  // workspace DOM instead of replacing every pane and event handler.
+  const closeHost = firstMacroHost;
+  const closeBackup = {
+    element: closeHost.element,
+    tree: closeHost._layoutTree,
+    activePaneId: closeHost._activePaneId,
+    apps: closeHost._tabbedApps,
+    listeners: closeHost._childListeners,
+    positions: closeHost._originalPositions,
+    detaching: closeHost._detachingApps,
+    observed: closeHost._observedChildren,
+    resizeObserver: closeHost._childResizeObserver,
+    renderWorkspace: closeHost._renderWorkspace,
+    scheduleLayout: closeHost._scheduleLayout,
+    persistLayout: closeHost.persistLayout,
+    closeWhenEmpty: closeHost._closeWhenEmpty
+  };
+  const closingId = "closing-tab-app";
+  const remainingId = "remaining-tab-app";
+  const closePane = {
+    type: "pane",
+    id: "close-pane",
+    tabs: [closingId, remainingId],
+    activeId: closingId
+  };
+  const closingTabElement = createTabElement(closingId, true);
+  const remainingTabElement = createTabElement(remainingId, false);
+  const renderedCloseTabs = [closingTabElement, remainingTabElement];
+  closingTabElement.remove = () => {
+    const index = renderedCloseTabs.indexOf(closingTabElement);
+    if (index >= 0) renderedCloseTabs.splice(index, 1);
+  };
+  const closePaneElement = {
+    dataset: { paneId: closePane.id },
+    classList: createClassList(["active"]),
+    querySelectorAll(selector) {
+      return selector === ".tabbed-foundry-tab" ? renderedCloseTabs : [];
+    }
+  };
+  const closeWorkspace = {
+    querySelectorAll(selector) {
+      return selector === ".tabbed-foundry-pane" ? [closePaneElement] : [];
+    }
+  };
+  const makeChildElement = hidden => {
+    const attributes = new Map();
+    const classes = createClassList();
+    return {
+      classList: {
+        contains: name => classes.contains(name),
+        add: name => classes.add(name),
+        remove: name => classes.remove(name)
+      },
+      style: { removeProperty() {} },
+      hidden,
+      getAttribute(name) { return attributes.get(name) ?? null; },
+      setAttribute(name, value) { attributes.set(name, value); },
+      removeAttribute(name) { attributes.delete(name); }
+    };
+  };
+  const closingApp = { id: closingId, rendered: false, element: makeChildElement(false) };
+  const remainingApp = { id: remainingId, rendered: true, element: makeChildElement(true) };
+  closeHost.element = {
+    querySelector(selector) {
+      return selector === "[data-tabbed-workspace]" ? closeWorkspace : null;
+    }
+  };
+  closeHost._layoutTree = closePane;
+  closeHost._activePaneId = closePane.id;
+  closeHost._tabbedApps = new Map([[closingId, closingApp], [remainingId, remainingApp]]);
+  closeHost._childListeners = new Map();
+  closeHost._originalPositions = new Map();
+  closeHost._detachingApps = new Set();
+  closeHost._observedChildren = new Map();
+  closeHost._childResizeObserver = null;
+  let closeWorkspaceRenders = 0;
+  let closeLayoutSchedules = 0;
+  closeHost._renderWorkspace = () => { closeWorkspaceRenders += 1; };
+  closeHost._scheduleLayout = () => { closeLayoutSchedules += 1; };
+  closeHost.persistLayout = () => Promise.resolve();
+  closeHost._closeWhenEmpty = () => {};
+  closeHost.release(closingId, { closeWhenEmpty: false });
+  assert.equal(closeWorkspaceRenders, 0, "closing one of multiple tabs does not rebuild the workspace");
+  assert.equal(closeLayoutSchedules, 1, "the remaining child layout is scheduled once");
+  assert.deepEqual(closePane.tabs, [remainingId], "the closed application is removed from the pane model");
+  assert.equal(closePane.activeId, remainingId, "closing the active tab selects the remaining tab");
+  assert.deepEqual(renderedCloseTabs, [remainingTabElement], "only the closed tab element is removed");
+  assert.equal(remainingTabElement.classList.contains("active"), true, "the remaining tab becomes active immediately");
+  assert.equal(remainingTabElement.button.getAttribute("aria-pressed"), "true");
+  assert.equal(remainingApp.element.hidden, false, "the remaining application becomes visible immediately");
+
+  closeHost.element = closeBackup.element;
+  closeHost._layoutTree = closeBackup.tree;
+  closeHost._activePaneId = closeBackup.activePaneId;
+  closeHost._tabbedApps = closeBackup.apps;
+  closeHost._childListeners = closeBackup.listeners;
+  closeHost._originalPositions = closeBackup.positions;
+  closeHost._detachingApps = closeBackup.detaching;
+  closeHost._observedChildren = closeBackup.observed;
+  closeHost._childResizeObserver = closeBackup.resizeObserver;
+  closeHost._renderWorkspace = closeBackup.renderWorkspace;
+  closeHost._scheduleLayout = closeBackup.scheduleLayout;
+  closeHost.persistLayout = closeBackup.persistLayout;
+  closeHost._closeWhenEmpty = closeBackup.closeWhenEmpty;
+
+  // Rapid layout updates are coalesced to the newest snapshot. A forced flush
+  // (used by the host close lifecycle) writes immediately and resolves waiters.
+  const persistHost = activationHost;
+  const persistBackup = {
+    persistEnabled: persistHost._persistLayoutToSettings,
+    restoring: persistHost._restoringLayout,
+    serialize: persistHost._serializeLayout,
+    queue: persistHost._persistQueue,
+    pending: persistHost._pendingPersistSnapshot,
+    timer: persistHost._persistTimer,
+    waiters: persistHost._persistWaiters
+  };
+  const originalSettingsSet = env.context.game.settings.set;
+  const persistedSnapshots = [];
+  env.context.game.settings.set = async (namespace, key, value) => {
+    if (namespace === "tabbed-foundry" && key === "layoutState") persistedSnapshots.push(value);
+    return originalSettingsSet(namespace, key, value);
+  };
+  let snapshotSequence = 0;
+  persistHost._persistLayoutToSettings = true;
+  persistHost._restoringLayout = false;
+  persistHost._persistQueue = Promise.resolve();
+  persistHost._pendingPersistSnapshot = null;
+  persistHost._persistTimer = null;
+  persistHost._persistWaiters = [];
+  persistHost._serializeLayout = () => ({ version: 1, sequence: ++snapshotSequence });
+  const firstPersist = persistHost.persistLayout();
+  const secondPersist = persistHost.persistLayout();
+  const thirdPersist = persistHost.persistLayout();
+  await Promise.all([firstPersist, secondPersist, thirdPersist]);
+  assert.equal(persistedSnapshots.length, 1, "three rapid persistence requests write only once");
+  assert.equal(persistedSnapshots[0].sequence, 3, "the coalesced write keeps the latest layout snapshot");
+
+  const queuedPersist = persistHost.persistLayout();
+  const flushedPersist = persistHost.persistLayout({ flush: true });
+  await Promise.all([queuedPersist, flushedPersist]);
+  assert.equal(persistedSnapshots.length, 2, "a forced flush writes the pending snapshot immediately");
+  assert.equal(persistedSnapshots[1].sequence, 5, "the forced flush persists the newest snapshot");
+  persistHost._persistLayoutToSettings = false;
+  await persistHost.persistLayout({ flush: true });
+  assert.equal(persistedSnapshots.length, 2, "disabled persistence does not write settings");
+  env.context.game.settings.set = originalSettingsSet;
+  persistHost._persistLayoutToSettings = persistBackup.persistEnabled;
+  persistHost._restoringLayout = persistBackup.restoring;
+  persistHost._serializeLayout = persistBackup.serialize;
+  persistHost._persistQueue = persistBackup.queue;
+  persistHost._pendingPersistSnapshot = persistBackup.pending;
+  persistHost._persistTimer = persistBackup.timer;
+  persistHost._persistWaiters = persistBackup.waiters;
+
+  // A DataTransfer object is enumerated only once during dragover. Drop-time
+  // validation is fresh, so cached candidates cannot become stale approvals.
+  const dragHost = firstMacroHost;
+  const dragCandidate = new env.ApplicationV2();
+  dragCandidate.id = "drag-cache-candidate";
+  let dragLookups = 0;
+  const originalFindApplicationById = env.context.findApplicationById;
+  env.context.findApplicationById = id => {
+    dragLookups += 1;
+    return id === dragCandidate.id ? dragCandidate : null;
+  };
+  const dragEvent = { dataTransfer: {} };
+  assert.equal(dragHost._canAcceptDraggedApplication(dragCandidate.id, dragEvent), true);
+  assert.equal(dragHost._canAcceptDraggedApplication(dragCandidate.id, dragEvent), true);
+  assert.equal(dragLookups, 1, "repeated dragover checks reuse the lookup for one drag");
+  assert.equal(dragHost._canAcceptDraggedApplication(dragCandidate.id, dragEvent, { fresh: true }), true);
+  assert.equal(dragLookups, 2, "drop validation performs a fresh application lookup");
+  env.context.findApplicationById = originalFindApplicationById;
+
   console.log("Tabbed Foundry smoke tests passed.");
 })().catch(error => {
   console.error(error);

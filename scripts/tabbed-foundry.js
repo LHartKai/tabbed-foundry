@@ -720,18 +720,22 @@ class TabbedFoundryHost extends HandlebarsApplication {
     this._transitionQueue = Promise.resolve();
     this._detachingHostPromise = null;
     this._persistQueue = Promise.resolve();
+    this._pendingPersistSnapshot = null;
+    this._persistTimer = null;
+    this._persistWaiters = [];
+    this._dragApplicationCache = new WeakMap();
     this._pendingRestore = null;
     this._pendingApplicationRestores = new WeakMap();
     this._restoreStarted = false;
     this._restoringLayout = false;
     this.addEventListener("close", () => {
-      if (this._persistLayoutToSettings) this.persistLayout();
       tabbedHosts.delete(this);
       this._removeLayoutObservers();
       this._closeTabContextMenu();
       this._finishDragSession(false);
-      this._stopDividerResize();
+      this._stopDividerResize({ persist: false });
       if (host === this) host = null;
+      if (this._persistLayoutToSettings) this.persistLayout({ flush: true });
     });
     this.addEventListener("position", this._boundLayout);
   }
@@ -1081,14 +1085,47 @@ class TabbedFoundryHost extends HandlebarsApplication {
     };
   }
 
-  persistLayout() {
+  persistLayout({ flush = false } = {}) {
     if (!this._persistLayoutToSettings || this._restoringLayout) return this._persistQueue;
     const snapshot = this._serializeLayout();
     if (!snapshot) return this._persistQueue;
+
+    // Keep only the newest snapshot while layout changes are arriving in a
+    // short burst (for example, several split/activation updates in one drag).
+    this._pendingPersistSnapshot = snapshot;
+    const completion = new Promise(resolve => this._persistWaiters.push(resolve));
+
+    if (this._persistTimer !== null) {
+      clearTimeout(this._persistTimer);
+      this._persistTimer = null;
+    }
+
+    if (flush) return this._flushPendingLayout();
+    this._persistTimer = setTimeout(() => this._flushPendingLayout(), 100);
+    return completion;
+  }
+
+  _flushPendingLayout() {
+    if (this._persistTimer !== null) {
+      clearTimeout(this._persistTimer);
+      this._persistTimer = null;
+    }
+
+    const snapshot = this._pendingPersistSnapshot;
+    this._pendingPersistSnapshot = null;
+    const waiters = this._persistWaiters.splice(0);
+    if (!snapshot) {
+      for (const resolve of waiters) resolve();
+      return this._persistQueue;
+    }
+
     this._persistQueue = this._persistQueue
       .then(() => game.settings.set(MODULE_ID, SETTING_LAYOUT_STATE, snapshot))
       .catch(error => {
         console.error("[" + MODULE_ID + "] Não foi possível salvar a organização das guias.", error);
+      })
+      .then(() => {
+        for (const resolve of waiters) resolve();
       });
     return this._persistQueue;
   }
@@ -1547,7 +1584,7 @@ class TabbedFoundryHost extends HandlebarsApplication {
       tabs.addEventListener("dragover", (event) => {
         const draggedId = this._draggedAppId(event);
         if (!this._hasTabbedFoundryDrag(event) ||
-            (draggedId && !this._canAcceptDraggedApplication(draggedId)) ||
+            (draggedId && !this._canAcceptDraggedApplication(draggedId, event)) ||
             event.target?.closest?.(".tabbed-foundry-tab")) return;
         event.preventDefault();
         if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
@@ -1558,7 +1595,7 @@ class TabbedFoundryHost extends HandlebarsApplication {
       });
       tabs.addEventListener("drop", (event) => {
         const draggedId = this._draggedAppId(event);
-        if (!draggedId || !this._canAcceptDraggedApplication(draggedId) || event.target?.closest?.(".tabbed-foundry-tab")) return;
+        if (!draggedId || !this._canAcceptDraggedApplication(draggedId, event, { fresh: true }) || event.target?.closest?.(".tabbed-foundry-tab")) return;
         event.preventDefault();
         event.stopPropagation();
         tabs.classList.remove("drag-over");
@@ -1594,7 +1631,7 @@ class TabbedFoundryHost extends HandlebarsApplication {
           const draggedId = this._draggedAppId(event);
           if (!this._hasTabbedFoundryDrag(event) ||
               draggedId === appId ||
-              (draggedId && !this._canAcceptDraggedApplication(draggedId))) return;
+              (draggedId && !this._canAcceptDraggedApplication(draggedId, event))) return;
           event.preventDefault();
           if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
           const dropZone = this._tabDropZone(event, tab);
@@ -1608,7 +1645,7 @@ class TabbedFoundryHost extends HandlebarsApplication {
           event.stopPropagation();
           delete tab.dataset.dropPreview;
           const draggedId = this._draggedAppId(event);
-          if (!draggedId || draggedId === appId || !this._canAcceptDraggedApplication(draggedId)) return;
+          if (!draggedId || draggedId === appId || !this._canAcceptDraggedApplication(draggedId, event, { fresh: true })) return;
           const dropZone = this._tabDropZone(event, tab);
           if (!this._tabbedApps.has(draggedId)) {
             this._adoptDraggedApplication(draggedId, node.id, appId);
@@ -1788,11 +1825,11 @@ class TabbedFoundryHost extends HandlebarsApplication {
     };
   }
 
-  _stopDividerResize() {
+  _stopDividerResize({ persist = true } = {}) {
     const wasResizing = Boolean(this._dividerCleanup);
     this._dividerCleanup?.();
     this._dividerCleanup = null;
-    if (wasResizing) this.persistLayout();
+    if (wasResizing && persist) this.persistLayout();
   }
 
   _startTabDrag(event, app, doc) {
@@ -1822,9 +1859,27 @@ class TabbedFoundryHost extends HandlebarsApplication {
     return Array.from(event.dataTransfer?.types ?? []).includes("application/x-tabbed-foundry-app");
   }
 
-  _canAcceptDraggedApplication(appId) {
+  _canAcceptDraggedApplication(appId, event = null, { fresh = false } = {}) {
     if (this._tabbedApps.has(appId)) return true;
-    const app = findApplicationById(appId);
+
+    const transfer = event?.dataTransfer;
+    let app = null;
+    if (!fresh && transfer && typeof transfer === "object") {
+      let cachedApplications = this._dragApplicationCache.get(transfer);
+      if (!cachedApplications) {
+        cachedApplications = new Map();
+        this._dragApplicationCache.set(transfer, cachedApplications);
+      }
+      if (cachedApplications.has(appId)) {
+        app = cachedApplications.get(appId);
+      } else {
+        app = findApplicationById(appId);
+        cachedApplications.set(appId, app ?? null);
+      }
+    } else {
+      app = findApplicationById(appId);
+    }
+
     return app instanceof ApplicationV2 &&
       app !== this &&
       !(app.parent instanceof TabbedFoundryHost) &&
@@ -2099,9 +2154,36 @@ class TabbedFoundryHost extends HandlebarsApplication {
     schedule(() => check(0), 0);
   }
 
+  _removeTabFromRenderedPane(pane, appId) {
+    const workspace = this.element?.querySelector("[data-tabbed-workspace]");
+    if (!workspace) return false;
+
+    const paneElement = [...workspace.querySelectorAll(".tabbed-foundry-pane")]
+      .find(element => element.dataset.paneId === pane.id);
+    if (!paneElement) return false;
+
+    const tabElement = [...paneElement.querySelectorAll(".tabbed-foundry-tab")]
+      .find(element => element.dataset.appId === appId);
+    if (!tabElement || typeof tabElement.remove !== "function") return false;
+
+    tabElement.remove();
+    if (!this._updateWorkspaceActivation(pane)) return false;
+
+    // The tab strip still occupies the same fixed-height row. Preserve the
+    // remaining child elements and synchronize visibility without rebuilding
+    // the workspace or moving live ApplicationV2 DOM nodes.
+    for (const remainingId of pane.tabs) {
+      const remainingApp = this._tabbedApps.get(remainingId);
+      if (remainingApp) this._decorateChild(remainingApp);
+    }
+    return true;
+  }
+
   release(id, { restorePosition = true, closeWhenEmpty = true } = {}) {
     const app = this._tabbedApps.get(id);
     if (!app) return;
+    const paneBeforeRemoval = this._findPaneForApp(id);
+    const canRemoveTabInPlace = Boolean(paneBeforeRemoval && paneBeforeRemoval.tabs.length > 1);
 
     const listeners = this._childListeners.get(id);
     if (listeners) {
@@ -2124,8 +2206,12 @@ class TabbedFoundryHost extends HandlebarsApplication {
     this._removeFromLayout(id);
 
     if (restorePosition && originalPosition && app.rendered) app.setPosition(originalPosition);
-    this._renderWorkspace();
-    this._scheduleLayout();
+
+    const updatedInPlace = canRemoveTabInPlace &&
+      this._removeTabFromRenderedPane(paneBeforeRemoval, id);
+    if (updatedInPlace) this._scheduleLayout();
+    else this._renderWorkspace();
+
     this.persistLayout();
     if (closeWhenEmpty) this._closeWhenEmpty();
   }

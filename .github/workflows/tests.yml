@@ -4,6 +4,7 @@ on:
   pull_request:
     branches:
       - main
+  # Validate the rebased optimization branch on each push.
   push:
     branches:
       - feature/session-macro-instances

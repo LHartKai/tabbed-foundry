@@ -329,9 +329,9 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
   assert.equal(actionPanel.rendered, false, "the temporary OP2 action source is closed after resolving its class");
 
   class EnhancedJournal extends env.ApplicationV2 {
-    constructor(document) {
-      super();
-      this.document = document;
+    constructor(options = {}) {
+      super(options);
+      this.document = this.options.document;
     }
     async close() {
       this.rendered = false;

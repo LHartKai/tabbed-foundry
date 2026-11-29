@@ -62,10 +62,13 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
 
   function makeDocument() {
     const listeners = new Map();
+    let focused = true;
     return {
       listeners,
+      setFocused(value) { focused = value; },
       document: {
         defaultView: { setTimeout(callback) { timers.push(callback); } },
+        hasFocus() { return focused; },
         addEventListener(type, callback, capture) { listeners.set(type, { callback, capture }); },
         removeEventListener(type) { listeners.delete(type); }
       }
@@ -367,6 +370,21 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
   );
 
   await Promise.resolve();
+
+  // If focus moves to the main Foundry window while the directory operation
+  // is waiting, unrelated renders there must not be stolen by this Tabbed host.
+  firstDocument.setFocused(false);
+  const outsideWindowApp = new JournalEntrySheet();
+  outsideWindowApp.id = "outside-window-sheet";
+  let outsideNativeCalls = 0;
+  await applicationRegistration.fn.call(outsideWindowApp, async function () {
+    outsideNativeCalls += 1;
+    return this;
+  }, {});
+  assert.equal(outsideNativeCalls, 1, "an app opened in another focused window keeps its native rendering");
+  assert.equal(host._tabbedApps.has(outsideWindowApp.id), false);
+
+  firstDocument.setFocused(true);
   resolveDirectoryOperation();
   const delayedResult = await directoryOperation;
   assert.equal(delayedResult, delayedJournalSheet);

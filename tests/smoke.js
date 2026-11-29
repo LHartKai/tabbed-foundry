@@ -333,6 +333,11 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
       super();
       this.document = document;
     }
+    async close() {
+      this.rendered = false;
+      if (mej.journal === this) mej.journal = null;
+      return this;
+    }
   }
   const persistedMejTabs = [
     { id: "mej-tab-1", entityId: "JournalEntry.one", active: false, history: ["JournalEntry.one"] },
@@ -365,6 +370,49 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
   assert.deepEqual(mej.openArguments, [], "MEJ is reopened without a document argument so its own persisted active tab is preserved");
   assert.equal(mej.journal.document, undefined, "Tabbed does not inject a document into the MEJ singleton during restoration");
   assert.equal(mej.journal.tabs, persistedMejTabs, "MEJ retains ownership of its persisted internal tab list");
+
+  // Session macros must clone the outer EnhancedJournal app, not its internal
+  // JournalEntrySheet. MEJ's saved document UUID identifies the active inner
+  // page, so the clone path must resolve the outer class through the public API.
+  const originalMejSingleton = mej.journal;
+  mej.journal = null;
+  env.ApplicationV2._instances.delete(originalMejSingleton);
+  const cloneDocumentLookups = [];
+  env.context.fromUuid = async uuid => {
+    cloneDocumentLookups.push(uuid);
+    throw new Error("MEJ macro cloning must not resolve its internal document UUID");
+  };
+  const clonedMej = await env.context.reopenSessionApplication({
+    id: "MonksEnhancedJournal",
+    className: "EnhancedJournal",
+    title: "Monk's Enhanced Journal",
+    documentUuid: "JournalEntry.two",
+    identity: {
+      key: "module:monks-enhanced-journal:EnhancedJournal:MonksEnhancedJournal:",
+      moduleId: "monks-enhanced-journal",
+      className: "EnhancedJournal",
+      configuredId: "MonksEnhancedJournal",
+      uniqueId: null,
+      documentUuid: "JournalEntry.two"
+    },
+    options: { id: "MonksEnhancedJournal" }
+  }, "macro-mej");
+  assert.ok(clonedMej instanceof EnhancedJournal, "a session macro recreates the outer EnhancedJournal application");
+  assert.match(clonedMej.id, /^tabbed-session-macro-mej-enhancedjournal-/);
+  assert.equal(clonedMej.document, undefined, "a session clone does not turn the internal page into its document");
+  assert.deepEqual(cloneDocumentLookups, [], "MEJ macro cloning never resolves the saved internal JournalEntry UUID");
+  assert.equal(mej.openArguments.length, 0, "MEJ class resolution reopens its singleton without navigating to an inner document");
+  assert.equal(mej.journal, null, "the temporary singleton used to resolve MEJ's class is closed again");
+
+  const replacementMejSingleton = new EnhancedJournal(undefined);
+  replacementMejSingleton.rendered = true;
+  mej.journal = replacementMejSingleton;
+  await clonedMej.close();
+  assert.equal(
+    mej.journal,
+    replacementMejSingleton,
+    "closing an independent MEJ session clone does not clear another live MEJ singleton"
+  );
 
   class ActorDirectory extends env.ApplicationV2 {
     constructor() {

@@ -326,12 +326,13 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
   outsideDialog.id = "outside-foundry-dialog";
   outsideDialog.element = makeElement(detachedMacroDocument.document);
   let outsideNativeCalls = 0;
-  const outsideResult = await renderRegistration.fn.call(outsideDialog, async function (options) {
+  const outsideNativeRender = async function (options) {
     outsideNativeCalls += 1;
     this.rendered = true;
     this.renderOptions = options;
     return this;
-  }, {});
+  }.bind(outsideDialog);
+  const outsideResult = await renderRegistration.fn.call(outsideDialog, outsideNativeRender, {});
   assert.equal(outsideResult, outsideDialog);
   assert.equal(outsideNativeCalls, 1, "renders after window blur remain native");
   assert.equal(outsideDialog.parent, null);

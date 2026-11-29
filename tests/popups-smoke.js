@@ -178,8 +178,8 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
   // Generic ApplicationV2 pop-ups (for example FilePicker or ImagePopout)
   // must be captured just like DialogV2 instead of remaining behind the host.
   click.callback({ target });
-  class FilePickerPopup extends ApplicationV2 {}
-  const filePicker = new FilePickerPopup();
+  class FilePicker extends ApplicationV2 {}
+  const filePicker = new FilePicker();
   filePicker.id = "file-picker-popup";
   filePicker.element.ownerDocument = doc;
   const filePickerResult = await applicationRegistration.fn.call(
@@ -243,7 +243,7 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
   // A pre-existing ApplicationV2 instance is not re-parented just because its
   // render method is called from a click inside a Tabbed child.
   click.callback({ target });
-  const existingPopup = new FilePickerPopup();
+  const existingPopup = new FilePicker();
   existingPopup.id = "existing-file-picker";
   existingPopup.rendered = true;
   existingPopup.element.ownerDocument = doc;

@@ -153,16 +153,37 @@ function normalizeRenderOptions(options, legacyOptions) {
   return { ...(options ?? {}), ...(legacyOptions ?? {}) };
 }
 
+const OVERLAY_APPLICATIONS = new Set([
+  "FilePicker",
+  "ImagePopout",
+  "FormulaEditor",
+  "DocumentSheetConfig",
+  "PermissionConfig",
+  "ShapeConfig",
+  "CombatTrackerConfig",
+  "CompendiumArtConfig",
+  "RollResolver"
+]);
+
+function isOverlayApplication(app) {
+  return app instanceof DialogV2 || OVERLAY_APPLICATIONS.has(app?.constructor?.name);
+}
+
 function renderApplicationInHost(app, targetHost, options, nativeRender) {
   if (!(app instanceof ApplicationV2) || popupRenderBypass.has(app) || !targetHost?.rendered) {
     return nativeRender();
   }
 
-  // DialogV2 is intentionally not re-rendered after its initial display.
-  // Other ApplicationV2 instances may be refreshed while already open; keep
-  // those native updates instead of attempting to adopt them a second time.
-  if (app instanceof DialogV2 && (app.parent || app.rendered)) return app;
+  // An ApplicationV2 already owned by another parent or already rendered is
+  // not a new window. Preserve its native refresh/ownership behavior.
   if (app.parent || app.rendered) return nativeRender();
+
+  // Dialogs, pickers, and small configuration windows should overlay the
+  // current Tabbed session. A normal document sheet (for example a Journal
+  // entry) is a new application and must become a real Tabbed tab.
+  if (!isOverlayApplication(app)) {
+    return targetHost.adopt(app, options);
+  }
 
   return targetHost._enqueueTransition(async () => {
     if (app.parent || app.rendered) return app;

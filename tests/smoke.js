@@ -164,12 +164,12 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
   assert.equal(sheetIdentity.uniqueId, "primary");
   assert.equal(env.context.applicationMatchesIdentity(persistentSheet, sheetIdentity), true);
 
-  class EnhancedJournal extends env.ApplicationV2 {}
-  const mejIdentityApp = new EnhancedJournal();
+  class EnhancedJournalIdentityApp extends env.ApplicationV2 {}
+  const mejIdentityApp = new EnhancedJournalIdentityApp();
   mejIdentityApp.id = "MonksEnhancedJournal";
   const mejIdentity = env.context.getApplicationIdentity(mejIdentityApp);
   assert.equal(mejIdentity.moduleId, "monks-enhanced-journal");
-  assert.equal(mejIdentity.key, "module:monks-enhanced-journal:EnhancedJournal::");
+  assert.equal(mejIdentity.key, "module:monks-enhanced-journal:EnhancedJournalIdentityApp::");
   assert.equal(env.context.applicationMatchesIdentity(mejIdentityApp, mejIdentity), true);
 
   const legacyIdentity = env.context.getRecordIdentity({

@@ -857,7 +857,7 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
   assert.equal(firstMacroChild.changedTabs[0].group, "primary");
   assert.equal(firstMacroChild.changedTabs[0].options.force, true);
   assert.equal(originalTab.parent, originalParent, "opening macro sessions never moves the original application");
-  assert.deepEqual(env.settings.get("tabbed-foundry", "layoutState"), originalSavedLayout, "macro sessions do not overwrite the user's ordinary Tabbed layout");
+  assert.deepEqual(env.context.game.settings.get("tabbed-foundry", "layoutState"), originalSavedLayout, "macro sessions do not overwrite the user's ordinary Tabbed layout");
 
   const frameButtons = firstMacroHost._getFrameButtons({});
   const macroButton = frameButtons.find(button => button.action === "create-session-macro");
@@ -885,7 +885,7 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
   assert.equal(afterMacroHosts.length, 2);
   assert.equal(new Set(api.instances.map(instance => instance.id)).size, api.instances.length, "all simultaneously active Tabbed hosts have unique IDs");
   assert.equal(originalTab.parent, originalParent, "repeated macro execution still leaves the original app in its original host");
-  assert.deepEqual(env.settings.get("tabbed-foundry", "layoutState"), originalSavedLayout, "running the macro never overwrites the ordinary Tabbed layout");
+  assert.deepEqual(env.context.game.settings.get("tabbed-foundry", "layoutState"), originalSavedLayout, "running the macro never overwrites the ordinary Tabbed layout");
 
   console.log("Tabbed Foundry smoke tests passed.");
 })().catch(error => {

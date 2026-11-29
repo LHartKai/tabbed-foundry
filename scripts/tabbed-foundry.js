@@ -626,8 +626,15 @@ class TabbedFoundryHost extends HandlebarsApplication {
     );
 
     try {
-      const MacroClass = getDocumentClass("Macro");
-      if (typeof MacroClass?.create !== "function") throw new Error("A classe de documentos Macro não está disponível.");
+      // Resolve the document class through Foundry's world Macro collection.
+      // In v14, getDocumentClass is namespaced under foundry.utils; it is not
+      // assumed to exist as a free global function.
+      const MacroClass = game.macros?.documentClass ??
+        foundry.utils.getDocumentClass?.("Macro") ??
+        CONFIG.Macro?.documentClass;
+      if (typeof MacroClass?.create !== "function") {
+        throw new Error("A classe de documentos Macro não está disponível em game.macros.documentClass.");
+      }
       const ownership = {
         default: CONST.DOCUMENT_OWNERSHIP_LEVELS.NONE,
         [game.user.id]: CONST.DOCUMENT_OWNERSHIP_LEVELS.OWNER

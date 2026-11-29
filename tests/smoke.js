@@ -273,11 +273,6 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
       super();
       this.id = "actors";
       this.tabName = "actors";
-    }
-    constructor() {
-      super();
-      this.id = "actors";
-      this.tabName = "actors";
       this.isPopout = false;
     }
     async renderPopout() {

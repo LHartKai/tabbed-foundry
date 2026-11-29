@@ -21,31 +21,73 @@ function getTabbedHosts() {
   return [...candidates].filter(candidate => candidate?.rendered);
 }
 
+function getManagedApplications(targetHost) {
+  const applications = new Set();
+  const pending = [
+    ...(targetHost?._tabbedApps?.values?.() ?? []),
+    ...(targetHost?.children?.values?.() ?? [])
+  ];
+
+  while (pending.length) {
+    const app = pending.pop();
+    if (!app || app === targetHost || applications.has(app)) continue;
+    applications.add(app);
+    for (const child of app.children?.values?.() ?? []) pending.push(child);
+  }
+
+  return applications;
+}
+
 function findHostForApplication(app, doc) {
   if (!app || !doc) return null;
 
-  // More than one Tabbed host can be open at once. Resolve the exact owner
-  // through the child application, not through the legacy singleton host.
-  return getTabbedHosts().find(candidate => {
-    if (candidate.element?.ownerDocument !== doc) return false;
-    return app.parent === candidate ||
-      (candidate._tabbedApps instanceof Map && [...candidate._tabbedApps.values()].includes(app));
-  }) ?? null;
+  // Pop-ups rendered through renderChild are managed children too. Walk the
+  // complete child tree so a pop-up can open a second pop-up inside Tabbed.
+  return getTabbedHosts().find(candidate =>
+    candidate.element?.ownerDocument === doc &&
+    getManagedApplications(candidate).has(app)
+  ) ?? null;
 }
 
-function withPopupCaptureContext(targetHost, callback) {
-  if (!targetHost) return callback();
-  const previous = activePopupCapture;
-  const capture = { host: targetHost, previous };
-  activePopupCapture = capture;
-  try {
-    // Keep the context only for the synchronous call that originated in the
-    // Tabbed child. Holding this module-global state until an async operation
-    // settles can capture unrelated dialogs opened elsewhere in Foundry.
-    return callback();
-  } finally {
-    if (activePopupCapture === capture) activePopupCapture = previous;
+function releasePopupCapture(capture) {
+  if (!capture || capture.released) return;
+  capture.released = true;
+
+  // Async capture scopes may finish out of order. Pop all completed scopes
+  // once they reach the top instead of leaving a stale context behind.
+  while (activePopupCapture?.released) {
+    activePopupCapture = activePopupCapture.previous;
   }
+}
+
+function withPopupCaptureContext(targetHost, callback, sourceApp = null) {
+  if (!targetHost) return callback();
+
+  const capture = {
+    host: targetHost,
+    sourceApp,
+    previous: activePopupCapture,
+    released: false
+  };
+  activePopupCapture = capture;
+
+  let result;
+  try {
+    result = callback();
+  } catch (error) {
+    releasePopupCapture(capture);
+    throw error;
+  }
+
+  // Directory actions and other Foundry actions often await document creation
+  // before rendering the resulting sheet. Keep the origin context until that
+  // action settles so its first new ApplicationV2 can still be routed.
+  if (result && typeof result.then === "function") {
+    return Promise.resolve(result).finally(() => releasePopupCapture(capture));
+  }
+
+  releasePopupCapture(capture);
+  return result;
 }
 
 function unbindDocument(doc) {
@@ -69,18 +111,20 @@ function bindHostDocument(targetHost, doc) {
   if (boundDocuments.has(doc)) return;
 
   const listener = (event) => {
-    const sourceApp = [...targetHost._tabbedApps.values()].find(
+    const sourceApp = [...getManagedApplications(targetHost)].find(
       app => app?.rendered && app.element?.ownerDocument === doc && app.element?.contains?.(event.target)
     );
     if (!sourceApp) return;
-    const previous = activePopupCapture;
-    const capture = { host: targetHost, previous };
-    activePopupCapture = capture;
-    // Keep the marker through the current task and its promise microtasks,
-    // then clear it before a later unrelated UI interaction can reuse it.
-    const clearCapture = () => {
-      if (activePopupCapture === capture) activePopupCapture = previous;
+    const capture = {
+      host: targetHost,
+      sourceApp,
+      previous: activePopupCapture,
+      released: false
     };
+    activePopupCapture = capture;
+    // Keep generic DOM actions scoped to the current task. Foundry methods
+    // which return a Promise get a longer, promise-bound scope below.
+    const clearCapture = () => releasePopupCapture(capture);
     if (typeof doc.defaultView?.setTimeout === "function") {
       doc.defaultView.setTimeout(clearCapture, 0);
     } else {
@@ -151,18 +195,25 @@ function installPopupCapture() {
       MODULE_ID,
       "foundry.applications.api.ApplicationV2.prototype.render",
       function (wrapped, options = {}, legacyOptions = {}) {
-        const capture = activePopupCapture;
+        let capture = activePopupCapture;
+        while (capture?.released) capture = capture.previous;
+        activePopupCapture = capture;
+
         if (
           !capture ||
           !capture.host?.rendered ||
           !getTabbedHosts().includes(capture.host) ||
-          this === capture.host
+          this === capture.host ||
+          this.parent ||
+          this.rendered
         ) {
           return wrapped(options, legacyOptions);
         }
-        // Consume the current call context on its first new application.
-        // Later applications must not inherit it from this interaction.
-        if (activePopupCapture === capture) activePopupCapture = capture.previous;
+
+        // Do not consume context for an existing or already-parented app. Only
+        // a genuinely new, standalone ApplicationV2 counts as the pop-up
+        // created by this interaction.
+        releasePopupCapture(capture);
         const renderOptions = normalizeRenderOptions(options, legacyOptions);
         return renderApplicationInHost(this, capture.host, renderOptions, () => wrapped(options, legacyOptions));
       },
@@ -176,7 +227,8 @@ function installPopupCapture() {
 
   const directoryTargets = [
     "foundry.applications.sidebar.DocumentDirectory.prototype._onCreateEntry",
-    "foundry.applications.sidebar.DocumentDirectory.prototype._onCreateFolder"
+    "foundry.applications.sidebar.DocumentDirectory.prototype._onCreateFolder",
+    "foundry.applications.sidebar.DocumentDirectory.prototype._onClickEntry"
   ];
   for (const target of directoryTargets) {
     try {
@@ -186,7 +238,7 @@ function installPopupCapture() {
         function (wrapped, event, button, ...args) {
           const doc = this?.element?.ownerDocument ?? button?.ownerDocument ?? event?.currentTarget?.ownerDocument;
           const targetHost = findHostForApplication(this, doc);
-          return withPopupCaptureContext(targetHost, () => wrapped(event, button, ...args));
+          return withPopupCaptureContext(targetHost, () => wrapped(event, button, ...args), this);
         },
         "WRAPPER"
       );

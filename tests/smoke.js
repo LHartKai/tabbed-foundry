@@ -875,7 +875,7 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
   assert.equal(createdMacro.name, "Tabbed Foundry - Inventory");
   assert.equal(createdMacro.ownership.default, 0, "session macro defaults to private ownership");
   assert.equal(createdMacro.ownership["test-user"], 3, "the creating user owns the session macro");
-  assert.match(createdMacro.command, /api\\.openSession\\(snapshot,/);
+  assert.ok(createdMacro.command.includes("api.openSession(snapshot,"), "the generated macro calls the session-opening API");
   assert.ok(createdMacro.command.includes("\\n"), "the stored macro command uses valid line breaks");
   assert.doesNotThrow(() => new Function(createdMacro.command), "the generated macro command is valid JavaScript");
 

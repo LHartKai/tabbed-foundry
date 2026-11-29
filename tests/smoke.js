@@ -831,8 +831,13 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
     }]
   };
 
-  const firstMacroHost = await api.openSession(sessionSnapshot, "Sessão de teste");
-  const secondMacroHost = await api.openSession(sessionSnapshot, "Sessão de teste");
+  // A macro executes JSON embedded in the same browser realm as Foundry.
+  const macroSnapshot = vm.runInNewContext(
+    "JSON.parse(" + JSON.stringify(JSON.stringify(sessionSnapshot)) + ")",
+    env.context
+  );
+  const firstMacroHost = await api.openSession(macroSnapshot, "Sessão de teste");
+  const secondMacroHost = await api.openSession(macroSnapshot, "Sessão de teste");
   const firstMacroChild = [...firstMacroHost._tabbedApps.values()][0];
   const secondMacroChild = [...secondMacroHost._tabbedApps.values()][0];
 
@@ -843,11 +848,11 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
   assert.equal(firstMacroHost._persistLayoutToSettings, false, "macro hosts do not persist over the automatic layout setting");
   assert.equal(secondMacroHost._persistLayoutToSettings, false, "every macro host has isolated layout persistence");
   assert.equal(firstMacroHost._layoutTree.type, "split", "the macro host preserves the split node");
-  assert.equal(firstMacroHost._layoutTree.id, sessionSnapshot.tree.id);
-  assert.equal(firstMacroHost._layoutTree.ratio, sessionSnapshot.tree.ratio);
-  assert.equal(firstMacroHost._layoutTree.first.id, sessionSnapshot.tree.first.id);
+  assert.equal(firstMacroHost._layoutTree.id, macroSnapshot.tree.id);
+  assert.equal(firstMacroHost._layoutTree.ratio, macroSnapshot.tree.ratio);
+  assert.equal(firstMacroHost._layoutTree.first.id, macroSnapshot.tree.first.id);
   assert.deepEqual(firstMacroHost._layoutTree.first.tabs, [firstMacroChild.id], "the saved first pane points to its cloned application");
-  assert.equal(firstMacroHost._layoutTree.second.id, sessionSnapshot.tree.second.id);
+  assert.equal(firstMacroHost._layoutTree.second.id, macroSnapshot.tree.second.id);
   assert.equal(firstMacroChild.changedTabs[0].tab, "entries", "the cloned application restores the saved internal tab");
   assert.equal(firstMacroChild.changedTabs[0].group, "primary");
   assert.equal(firstMacroChild.changedTabs[0].options.force, true);

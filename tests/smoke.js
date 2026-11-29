@@ -872,7 +872,7 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
   const createdMacro = await macroButton.onClick();
   assert.ok(createdMacro, "clicking the frame button creates a Macro document");
   assert.equal(createdMacro.type, "script");
-  assert.equal(createdMacro.name, "Tabbed Foundry - Inventory");
+  assert.equal(createdMacro.name, "Tabbed Foundry - Macro Session Directory");
   assert.equal(createdMacro.ownership.default, 0, "session macro defaults to private ownership");
   assert.equal(createdMacro.ownership["test-user"], 3, "the creating user owns the session macro");
   assert.ok(createdMacro.command.includes("api.openSession(snapshot,"), "the generated macro calls the session-opening API");
@@ -884,7 +884,7 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
   const secondCreatedMacro = await macroButton.onClick();
   assert.ok(secondCreatedMacro, "a second click creates another Macro document");
   assert.equal(createdMacros.length, 2, "two clicks create two Macro documents");
-  assert.equal(secondCreatedMacro.name, "Tabbed Foundry - Inventory (2)");
+  assert.equal(secondCreatedMacro.name, "Tabbed Foundry - Macro Session Directory (2)");
   assert.notEqual(secondCreatedMacro.id, createdMacro.id);
   assert.equal(new Set(macroCollection.contents.map(macro => macro.name)).size, 2, "created Macro names are unique");
 

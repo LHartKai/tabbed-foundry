@@ -178,6 +178,7 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
     hooks,
     moduleObjects,
     createdMacros,
+    macroCollection,
     setAutoGrouping(value) {
       settings.set("tabbed-foundry.autoGrouping.value", value);
     }
@@ -883,10 +884,10 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
   // name instead of silently colliding with the first document.
   const secondCreatedMacro = await macroButton.onClick();
   assert.ok(secondCreatedMacro, "a second click creates another Macro document");
-  assert.equal(createdMacros.length, 2, "two clicks create two Macro documents");
+  assert.equal(env.createdMacros.length, 2, "two clicks create two Macro documents");
   assert.equal(secondCreatedMacro.name, "Tabbed Foundry - Macro Session Directory (2)");
   assert.notEqual(secondCreatedMacro.id, createdMacro.id);
-  assert.equal(new Set(macroCollection.contents.map(macro => macro.name)).size, 2, "created Macro names are unique");
+  assert.equal(new Set(env.macroCollection.contents.map(macro => macro.name)).size, 2, "created Macro names are unique");
 
   const beforeMacroExecution = api.instances.length;
   await vm.runInNewContext(createdMacro.command, env.context);

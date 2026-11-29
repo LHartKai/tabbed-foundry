@@ -410,7 +410,82 @@ function createSessionApplicationId(sessionId, record) {
   return "tabbed-session-" + sessionId + "-" + base + "-" + foundry.utils.randomID();
 }
 
+function isMonksEnhancedJournalRecord(record) {
+  return record?.className === "EnhancedJournal" ||
+    String(record?.id ?? "") === "MonksEnhancedJournal" ||
+    record?.identity?.moduleId === "monks-enhanced-journal";
+}
+
+function preserveMejSingletonOnSessionClone(app) {
+  const mej = game.MonksEnhancedJournal;
+  if (!mej || typeof app?.close !== "function") return;
+
+  const originalClose = app.close;
+  app.close = async function (...args) {
+    const existingSingleton = mej.journal;
+    const result = await originalClose.apply(this, args);
+
+    // EnhancedJournal.close() always clears the module-wide singleton. A
+    // macro clone is not that singleton, so keep an already-open native MEJ
+    // instance registered when the clone is closed.
+    if (
+      existingSingleton &&
+      existingSingleton !== this &&
+      (!mej.journal || mej.journal === this)
+    ) {
+      mej.journal = existingSingleton;
+    }
+    return result;
+  };
+}
+
 async function resolveKnownSessionApplicationClass(record) {
+  if (isMonksEnhancedJournalRecord(record)) {
+    const mej = game.MonksEnhancedJournal;
+    if (typeof mej?.openJournalEntry !== "function") return null;
+
+    let referenceApp = mej.journal;
+    let openedForResolution = false;
+    try {
+      // MEJ exposes its EnhancedJournal constructor through its singleton.
+      // Do not infer this class from record.documentUuid: that UUID belongs
+      // to the internal JournalEntrySheet, not to the outer MEJ application.
+      if (!(referenceApp instanceof ApplicationV2)) {
+        const opened = await mej.openJournalEntry();
+        if (!opened) return null;
+        referenceApp = mej.journal;
+        openedForResolution = true;
+      }
+      if (!(referenceApp instanceof ApplicationV2)) return null;
+      return referenceApp.constructor;
+    } catch (error) {
+      console.warn(
+        "[" + MODULE_ID + "] Não foi possível resolver a classe do Monk's Enhanced Journal pela API do módulo.",
+        error
+      );
+      return null;
+    } finally {
+      // If the singleton had to be opened only to discover its constructor,
+      // close that temporary source again. Never close an instance that was
+      // already open before this resolution attempt.
+      if (
+        openedForResolution &&
+        referenceApp instanceof ApplicationV2 &&
+        referenceApp.rendered &&
+        !referenceApp.parent
+      ) {
+        try {
+          const result = await referenceApp.close();
+          if (result === false) {
+            console.warn("[" + MODULE_ID + "] A instância temporária do Monk's Enhanced Journal recusou o fechamento.");
+          }
+        } catch (error) {
+          console.warn("[" + MODULE_ID + "] Não foi possível fechar a instância temporária do Monk's Enhanced Journal.", error);
+        }
+      }
+    }
+  }
+
   // Ordem Paranormal 2 keeps these ApplicationV2 classes module-scoped and
   // exposes only singleton openers through game.op2. Ask the public API for
   // an instance when no live source exists, then use its constructor to make
@@ -458,7 +533,12 @@ async function resolveKnownSessionApplicationClass(record) {
 async function reopenSessionApplication(record, sessionId) {
   if (!record || !record.className) return null;
   const source = findSessionApplicationSource(record);
-  const documentUuid = record.documentUuid ?? record.identity?.documentUuid ?? null;
+  const isMejRecord = isMonksEnhancedJournalRecord(record);
+  // EnhancedJournal is the outer application; its saved document UUID points
+  // to its internal JournalEntrySheet and must never be used to clone the tab.
+  const documentUuid = isMejRecord
+    ? null
+    : record.documentUuid ?? record.identity?.documentUuid ?? null;
   let document = null;
   if (documentUuid && typeof fromUuid === "function") {
     try {
@@ -517,6 +597,7 @@ async function reopenSessionApplication(record, sessionId) {
       );
       return null;
     }
+    if (isMejRecord) preserveMejSingletonOnSessionClone(app);
     if (record.tabGroups && typeof record.tabGroups === "object") {
       app._tabbedRestoredTabGroups = { ...record.tabGroups };
     }

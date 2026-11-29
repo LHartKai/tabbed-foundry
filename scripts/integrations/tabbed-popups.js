@@ -250,7 +250,9 @@ function installPopupCapture() {
         }
 
         if (!isCaptureStillValid(capture)) {
-          releasePopupCapture(capture);
+          // Keep an async action's scope alive until its own Promise settles.
+          // It may still create the intended app after the user returns focus
+          // to the originating Tabbed window.
           return wrapped(options, legacyOptions);
         }
 

@@ -531,6 +531,12 @@ class TabbedFoundryHost extends HandlebarsApplication {
   static DEFAULT_OPTIONS = {
     id: "tabbed-foundry-host",
     classes: ["tabbed-foundry-host"],
+    actions: {
+      "create-session-macro": function (event) {
+        event?.preventDefault?.();
+        return this._createSessionMacro();
+      }
+    },
     window: {
       title: "Tabbed Foundry",
       icon: "fas fa-layer-group",
@@ -606,15 +612,6 @@ class TabbedFoundryHost extends HandlebarsApplication {
       icon: "fas fa-file-code"
     });
     return buttons;
-  }
-
-  _onClickAction(event, target) {
-    const action = target?.dataset?.action ?? target?.getAttribute?.("data-action");
-    if (action === "create-session-macro") {
-      event?.preventDefault?.();
-      return this._createSessionMacro();
-    }
-    return super._onClickAction(event, target);
   }
 
   async _createSessionMacro() {

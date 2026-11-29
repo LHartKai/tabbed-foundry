@@ -9,6 +9,7 @@ let host = null;
 let workspaceAnchor = null;
 let hostCreation = null;
 let detachInterceptorInstalled = false;
+const tabbedHosts = new Set();
 const pendingCaptures = new WeakMap();
 const detachedFromTabbedApps = new WeakSet();
 const patchedMejCloseRoots = new WeakSet();
@@ -327,6 +328,103 @@ async function reopenDocumentSheet(record) {
   }
 }
 
+function cloneSerializableValue(value, depth = 0) {
+  if (depth > 8 || value === undefined || typeof value === "function" || typeof value === "symbol") return undefined;
+  if (value === null || ["string", "number", "boolean"].includes(typeof value)) return value;
+  if (Array.isArray(value)) {
+    return value.map(item => cloneSerializableValue(item, depth + 1)).filter(item => item !== undefined);
+  }
+  if (typeof value !== "object") return undefined;
+  const prototype = Object.getPrototypeOf(value);
+  if (prototype !== Object.prototype && prototype !== null) return undefined;
+  const result = {};
+  for (const [key, nested] of Object.entries(value)) {
+    if (["document", "object", "parent", "element", "window", "children"].includes(key)) continue;
+    const cloned = cloneSerializableValue(nested, depth + 1);
+    if (cloned !== undefined) result[key] = cloned;
+  }
+  return result;
+}
+
+function getSerializableApplicationOptions(app) {
+  const options = cloneSerializableValue(app?.options ?? {}) ?? {};
+  delete options.id;
+  return options;
+}
+
+function findSessionApplicationSource(record) {
+  const apps = getOpenApplications().filter(app =>
+    app instanceof ApplicationV2 && app.constructor?.name === record.className
+  );
+  if (record.documentUuid) {
+    const documentMatches = apps.filter(app => getApplicationDocumentUuid(app) === record.documentUuid);
+    if (documentMatches.length) return documentMatches.find(app => app.parent instanceof TabbedFoundryHost) ?? documentMatches[0];
+  }
+  const identityMatches = apps.filter(app => applicationMatchesIdentity(app, getRecordIdentity(record)));
+  if (identityMatches.length) return identityMatches.find(app => app.parent instanceof TabbedFoundryHost) ?? identityMatches[0];
+  return apps.find(app => String(app.id) === String(record.id)) ?? null;
+}
+
+function createSessionApplicationId(sessionId, record) {
+  const base = String(record.className || "application").toLowerCase().replace(/[^a-z0-9_-]/g, "-");
+  return "tabbed-session-" + sessionId + "-" + base + "-" + String(record.id).replace(/[^a-zA-Z0-9_-]/g, "-");
+}
+
+async function reopenSessionApplication(record, sessionId) {
+  if (!record || !record.className) return null;
+  const source = findSessionApplicationSource(record);
+  const documentUuid = record.documentUuid ?? record.identity?.documentUuid ?? null;
+  let document = null;
+  if (documentUuid && typeof fromUuid === "function") {
+    try {
+      document = await fromUuid(documentUuid);
+    } catch (error) {
+      console.warn("[" + MODULE_ID + "] Não foi possível localizar o documento da macro " + record.title + ".", error);
+    }
+  }
+
+  let ApplicationClass = source?.constructor ?? null;
+  let options = {
+    ...(record.options ?? {}),
+    id: createSessionApplicationId(sessionId, record)
+  };
+  if (document) options.document = document;
+
+  // Core sidebar tabs can be created from CONFIG.ui even after their original
+  // pop-out has been moved into another Tabbed instance.
+  const tabName = record.tabName || getSidebarTabName(record);
+  const TabClass = tabName ? CONFIG.ui?.[tabName] : null;
+  if (typeof TabClass === "function" && TabClass.name === record.className) {
+    ApplicationClass = TabClass;
+    options.uniqueId = record.identity?.uniqueId ?? tabName;
+  }
+
+  if (!ApplicationClass && document?.sheet instanceof ApplicationV2) {
+    ApplicationClass = document.sheet.constructor;
+  }
+
+  if (typeof ApplicationClass !== "function") {
+    console.warn("[" + MODULE_ID + "] Não há uma classe disponível para recriar a guia " + record.title + ".");
+    return null;
+  }
+
+  try {
+    const app = new ApplicationClass(options);
+    if (!(app instanceof ApplicationV2) || app === source) return null;
+    if (app.id === source?.id) {
+      console.warn("[" + MODULE_ID + "] A aplicação " + record.title + " não aceitou um identificador independente.");
+      return null;
+    }
+    if (record.tabGroups && typeof record.tabGroups === "object") {
+      app._tabbedRestoredTabGroups = { ...record.tabGroups };
+    }
+    return app;
+  } catch (error) {
+    console.warn("[" + MODULE_ID + "] Não foi possível instanciar uma cópia independente de " + record.title + ".", error);
+    return null;
+  }
+}
+
 function findApplicationById(appId) {
   const windows = ui?.windows;
   const direct = windows?.get?.(appId) ?? windows?.[appId];
@@ -339,7 +437,8 @@ function installExternalDragSources() {
 }
 
 function installExternalApplicationDrag(app) {
-  if (!(app instanceof ApplicationV2) || app instanceof TabbedFoundryHost || !host?.rendered) return false;
+  if (!(app instanceof ApplicationV2) || app instanceof TabbedFoundryHost ||
+      ![...tabbedHosts].some(instance => instance.rendered)) return false;
   if (!app.window?.windowId || app.parent instanceof TabbedFoundryHost) return false;
   if (app.parent && app.parent !== workspaceAnchor) return false;
   if (externalDragApplications.has(app)) return true;

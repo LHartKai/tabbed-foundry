@@ -23,6 +23,7 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
       return macro;
     }
   }
+  macroCollection.documentClass = MacroDocument;
   const moduleObjects = new Map([
     ["lib-wrapper", { active: libWrapperActive }],
     ["tabbed-foundry", { active: true, api: null }]
@@ -152,9 +153,6 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
     },
     libWrapper,
     CONST: { DOCUMENT_OWNERSHIP_LEVELS: { NONE: 0, OWNER: 3 } },
-    getDocumentClass(name) {
-      return name === "Macro" ? MacroDocument : null;
-    },
     ui: { sidebar: null, notifications: { warn() {}, error() {}, info() {} } },
     console,
     setTimeout,
@@ -872,6 +870,8 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
 
   const createdMacro = await macroButton.onClick();
   assert.ok(createdMacro, "clicking the frame button creates a Macro document");
+  assert.equal(typeof env.context.getDocumentClass, "undefined", "macro creation does not rely on a non-existent global helper");
+  assert.equal(env.context.game.macros.documentClass, MacroDocument, "the macro class is resolved from the real world collection");
   assert.equal(createdMacro.type, "script");
   assert.equal(createdMacro.name, "Tabbed Foundry - Macro Session Directory");
   assert.equal(createdMacro.ownership.default, 0, "session macro defaults to private ownership");

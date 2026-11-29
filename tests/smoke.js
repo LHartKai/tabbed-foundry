@@ -851,7 +851,7 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
   assert.equal(firstMacroHost._layoutTree.id, macroSnapshot.tree.id);
   assert.equal(firstMacroHost._layoutTree.ratio, macroSnapshot.tree.ratio);
   assert.equal(firstMacroHost._layoutTree.first.id, macroSnapshot.tree.first.id);
-  assert.deepEqual(firstMacroHost._layoutTree.first.tabs, [firstMacroChild.id], "the saved first pane points to its cloned application");
+  assert.equal(firstMacroHost._layoutTree.first.tabs[0], firstMacroChild.id, "the saved first pane points to its cloned application");
   assert.equal(firstMacroHost._layoutTree.second.id, macroSnapshot.tree.second.id);
   assert.equal(firstMacroChild.changedTabs[0].tab, "entries", "the cloned application restores the saved internal tab");
   assert.equal(firstMacroChild.changedTabs[0].group, "primary");

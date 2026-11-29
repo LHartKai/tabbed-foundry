@@ -30,20 +30,14 @@ function withPopupCaptureContext(targetHost, callback) {
   const previous = activePopupCapture;
   const capture = { host: targetHost, previous };
   activePopupCapture = capture;
-  let result;
   try {
-    result = callback();
-  } catch (error) {
+    // Keep the context only for the synchronous call that originated in the
+    // Tabbed child. Holding this module-global state until an async operation
+    // settles can capture unrelated dialogs opened elsewhere in Foundry.
+    return callback();
+  } finally {
     if (activePopupCapture === capture) activePopupCapture = previous;
-    throw error;
   }
-  if (result && typeof result.then === "function") {
-    return Promise.resolve(result).finally(() => {
-      if (activePopupCapture === capture) activePopupCapture = previous;
-    });
-  }
-  if (activePopupCapture === capture) activePopupCapture = previous;
-  return result;
 }
 
 function unbindDocument(doc) {
@@ -74,9 +68,12 @@ function bindHostDocument(targetHost, doc) {
     const previous = activePopupCapture;
     const capture = { host: targetHost, previous };
     activePopupCapture = capture;
-    doc.defaultView?.setTimeout(() => {
+    // DialogV2 is normally rendered synchronously by the click handler.
+    // Clear the global marker at the next microtask so it cannot leak into
+    // unrelated tasks or dialogs elsewhere in Foundry.
+    Promise.resolve().then(() => {
       if (activePopupCapture === capture) activePopupCapture = previous;
-    }, 0);
+    });
   };
 
   doc.addEventListener("click", listener, true);

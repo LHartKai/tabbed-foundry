@@ -8,7 +8,6 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
 (async () => {
   const hooks = new Map();
   const registrations = [];
-  const microtasks = [];
   const documentListeners = new Map();
 
   class DialogV2 {
@@ -36,7 +35,6 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
     rendered: true,
     window: { windowId: "tabbed-window" },
     _tabbedApps: new Map(),
-    element: { ownerDocument: doc },
     _enqueueTransition: operation => operation(),
     async ensureDetachedWindow() { this.ensureCalls = (this.ensureCalls ?? 0) + 1; },
     async renderChild(app, options) {
@@ -50,10 +48,11 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
   };
 
   const doc = {
-    defaultView: { queueMicrotask(callback) { microtasks.push(callback); } },
+    defaultView: {},
     addEventListener(type, callback, capture) { documentListeners.set(type, { callback, capture }); },
     removeEventListener(type) { documentListeners.delete(type); }
   };
+  host.element = { ownerDocument: doc };
   const target = {};
   const child = {
     rendered: true,
@@ -150,7 +149,6 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
   resolveDirectoryOperation();
   await directoryOperation;
 
-  for (const task of microtasks) task();
   console.log("Tabbed Foundry popup smoke tests passed.");
 })().catch(error => {
   console.error(error);

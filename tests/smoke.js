@@ -283,10 +283,60 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
   );
   assert.equal(actionPanel.rendered, true);
 
+  // A session macro must still clone OP2 panels when their source windows are
+  // closed. The system exposes singleton openers, not the module-scoped classes.
+  await investigationPanel.close();
+  await actionPanel.close();
+  env.ApplicationV2._instances.delete(investigationPanel);
+  env.ApplicationV2._instances.delete(actionPanel);
+
+  const investigationClone = await env.context.reopenSessionApplication({
+    id: "op2-painel-investigacao",
+    className: "PainelInvestigacao",
+    title: "Painel de investigação",
+    identity: {
+      key: "module:ordem-paranormal:PainelInvestigacao:op2-painel-investigacao:50",
+      moduleId: "ordem-paranormal",
+      className: "PainelInvestigacao",
+      configuredId: "op2-painel-investigacao",
+      uniqueId: "50",
+      documentUuid: null
+    },
+    options: { uniqueId: "50" }
+  }, "macro-op2");
+  assert.ok(investigationClone instanceof PainelInvestigacao);
+  assert.match(investigationClone.id, /^tabbed-session-macro-op2-painelinvestigacao-/);
+  assert.notEqual(investigationClone, investigationPanel, "OP2 investigation macros clone instead of reusing the singleton source");
+  assert.equal(investigationPanel.rendered, false, "the temporary OP2 investigation source is closed after resolving its class");
+
+  const actionClone = await env.context.reopenSessionApplication({
+    id: "op2-painel-acao",
+    className: "PainelAcaoApp",
+    title: "Cena de ação",
+    identity: {
+      key: "module:ordem-paranormal:PainelAcaoApp:op2-painel-acao:51",
+      moduleId: "ordem-paranormal",
+      className: "PainelAcaoApp",
+      configuredId: "op2-painel-acao",
+      uniqueId: "51",
+      documentUuid: null
+    },
+    options: { uniqueId: "51" }
+  }, "macro-op2");
+  assert.ok(actionClone instanceof PainelAcaoApp);
+  assert.match(actionClone.id, /^tabbed-session-macro-op2-painelacaoapp-/);
+  assert.notEqual(actionClone, actionPanel, "OP2 action macros clone instead of reusing the singleton source");
+  assert.equal(actionPanel.rendered, false, "the temporary OP2 action source is closed after resolving its class");
+
   class EnhancedJournal extends env.ApplicationV2 {
-    constructor(document) {
-      super();
-      this.document = document;
+    constructor(options = {}) {
+      super(options);
+      this.document = this.options.document;
+    }
+    async close() {
+      this.rendered = false;
+      mej.journal = null;
+      return this;
     }
   }
   const persistedMejTabs = [
@@ -320,6 +370,49 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
   assert.deepEqual(mej.openArguments, [], "MEJ is reopened without a document argument so its own persisted active tab is preserved");
   assert.equal(mej.journal.document, undefined, "Tabbed does not inject a document into the MEJ singleton during restoration");
   assert.equal(mej.journal.tabs, persistedMejTabs, "MEJ retains ownership of its persisted internal tab list");
+
+  // Session macros must clone the outer EnhancedJournal app, not its internal
+  // JournalEntrySheet. MEJ's saved document UUID identifies the active inner
+  // page, so the clone path must resolve the outer class through the public API.
+  const originalMejSingleton = mej.journal;
+  mej.journal = null;
+  env.ApplicationV2._instances.delete(originalMejSingleton);
+  const cloneDocumentLookups = [];
+  env.context.fromUuid = async uuid => {
+    cloneDocumentLookups.push(uuid);
+    throw new Error("MEJ macro cloning must not resolve its internal document UUID");
+  };
+  const clonedMej = await env.context.reopenSessionApplication({
+    id: "MonksEnhancedJournal",
+    className: "EnhancedJournal",
+    title: "Monk's Enhanced Journal",
+    documentUuid: "JournalEntry.two",
+    identity: {
+      key: "module:monks-enhanced-journal:EnhancedJournal:MonksEnhancedJournal:",
+      moduleId: "monks-enhanced-journal",
+      className: "EnhancedJournal",
+      configuredId: "MonksEnhancedJournal",
+      uniqueId: null,
+      documentUuid: "JournalEntry.two"
+    },
+    options: { id: "MonksEnhancedJournal" }
+  }, "macro-mej");
+  assert.ok(clonedMej instanceof EnhancedJournal, "a session macro recreates the outer EnhancedJournal application");
+  assert.match(clonedMej.id, /^tabbed-session-macro-mej-enhancedjournal-/);
+  assert.equal(clonedMej.document, undefined, "a session clone does not turn the internal page into its document");
+  assert.deepEqual(cloneDocumentLookups, [], "MEJ macro cloning never resolves the saved internal JournalEntry UUID");
+  assert.equal(mej.openArguments.length, 0, "MEJ class resolution reopens its singleton without navigating to an inner document");
+  assert.equal(mej.journal, null, "the temporary singleton used to resolve MEJ's class is closed again");
+
+  const replacementMejSingleton = new EnhancedJournal(undefined);
+  replacementMejSingleton.rendered = true;
+  mej.journal = replacementMejSingleton;
+  await clonedMej.close();
+  assert.equal(
+    mej.journal,
+    replacementMejSingleton,
+    "closing an independent MEJ session clone does not clear another live MEJ singleton"
+  );
 
   class ActorDirectory extends env.ApplicationV2 {
     constructor() {
@@ -847,6 +940,49 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
   );
   const firstMacroHost = await api.openSession(macroSnapshot, "Sessão de teste");
   const secondMacroHost = await api.openSession(macroSnapshot, "Sessão de teste");
+  // Divider resize should measure the split once at pointerdown, then reuse
+  // that measurement for every pointermove in the same resize interaction.
+  const previousHostElement = firstMacroHost.element;
+  const pointerListeners = new Map();
+  const fakeView = {
+    addEventListener(type, callback) {
+      pointerListeners.set(type, callback);
+    },
+    removeEventListener(type, callback) {
+      if (pointerListeners.get(type) === callback) pointerListeners.delete(type);
+    },
+    requestAnimationFrame() {
+      return 101;
+    },
+    cancelAnimationFrame() {}
+  };
+  firstMacroHost.element = { ownerDocument: { defaultView: fakeView } };
+  let splitGeometryReads = 0;
+  const resizeSplit = {
+    getBoundingClientRect() {
+      splitGeometryReads += 1;
+      return { left: 10, top: 20, width: 1000, height: 500 };
+    }
+  };
+  const resizeFirst = { style: {} };
+  const resizeSecond = { style: {} };
+  const resizeNode = { direction: "horizontal", ratio: 0.5 };
+  firstMacroHost._startDividerResize({
+    button: 0,
+    pointerId: 7,
+    currentTarget: {},
+    clientX: 260,
+    preventDefault() {}
+  }, resizeNode, resizeSplit, resizeFirst, resizeSecond);
+  assert.equal(splitGeometryReads, 1, "divider bounds are measured once when resizing starts");
+  pointerListeners.get("pointermove")({ clientX: 610, clientY: 20 });
+  assert.equal(splitGeometryReads, 1, "pointermove reuses the initial divider measurement");
+  assert.equal(resizeNode.ratio, 0.6, "divider resizing preserves the expected horizontal ratio");
+  assert.equal(resizeFirst.style.flex, "0.6 1 0px");
+  assert.equal(resizeSecond.style.flex, "0.4 1 0px");
+  firstMacroHost._stopDividerResize();
+  firstMacroHost._removeLayoutObservers();
+  firstMacroHost.element = previousHostElement;
   const firstMacroChild = [...firstMacroHost._tabbedApps.values()][0];
   const secondMacroChild = [...secondMacroHost._tabbedApps.values()][0];
 

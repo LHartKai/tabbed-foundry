@@ -410,10 +410,136 @@ function createSessionApplicationId(sessionId, record) {
   return "tabbed-session-" + sessionId + "-" + base + "-" + foundry.utils.randomID();
 }
 
+function isMonksEnhancedJournalRecord(record) {
+  return record?.className === "EnhancedJournal" ||
+    String(record?.id ?? "") === "MonksEnhancedJournal" ||
+    record?.identity?.moduleId === "monks-enhanced-journal";
+}
+
+function preserveMejSingletonOnSessionClone(app) {
+  const mej = game.MonksEnhancedJournal;
+  if (!mej || typeof app?.close !== "function") return;
+
+  const originalClose = app.close;
+  app.close = async function (...args) {
+    const existingSingleton = mej.journal;
+    try {
+      return await originalClose.apply(this, args);
+    } finally {
+      // EnhancedJournal.close() always clears the module-wide singleton. A
+      // macro clone is not that singleton, so keep an already-open native MEJ
+      // instance registered when the clone is closed, even if close rejects.
+      if (
+        existingSingleton &&
+        existingSingleton !== this &&
+        (!mej.journal || mej.journal === this)
+      ) {
+        mej.journal = existingSingleton;
+      }
+    }
+  };
+}
+
+async function resolveKnownSessionApplicationClass(record) {
+  if (isMonksEnhancedJournalRecord(record)) {
+    const mej = game.MonksEnhancedJournal;
+    if (typeof mej?.openJournalEntry !== "function") return null;
+
+    let referenceApp = mej.journal;
+    let openedForResolution = false;
+    try {
+      // MEJ exposes its EnhancedJournal constructor through its singleton.
+      // Do not infer this class from record.documentUuid: that UUID belongs
+      // to the internal JournalEntrySheet, not to the outer MEJ application.
+      if (!(referenceApp instanceof ApplicationV2)) {
+        const opened = await mej.openJournalEntry();
+        if (!opened) return null;
+        referenceApp = mej.journal;
+        openedForResolution = true;
+      }
+      if (!(referenceApp instanceof ApplicationV2)) return null;
+      return referenceApp.constructor;
+    } catch (error) {
+      console.warn(
+        "[" + MODULE_ID + "] Não foi possível resolver a classe do Monk's Enhanced Journal pela API do módulo.",
+        error
+      );
+      return null;
+    } finally {
+      // If the singleton had to be opened only to discover its constructor,
+      // close that temporary source again. Never close an instance that was
+      // already open before this resolution attempt.
+      if (
+        openedForResolution &&
+        referenceApp instanceof ApplicationV2 &&
+        referenceApp.rendered &&
+        !referenceApp.parent
+      ) {
+        try {
+          const result = await referenceApp.close();
+          if (result === false) {
+            console.warn("[" + MODULE_ID + "] A instância temporária do Monk's Enhanced Journal recusou o fechamento.");
+          }
+        } catch (error) {
+          console.warn("[" + MODULE_ID + "] Não foi possível fechar a instância temporária do Monk's Enhanced Journal.", error);
+        }
+      }
+    }
+  }
+
+  // Ordem Paranormal 2 keeps these ApplicationV2 classes module-scoped and
+  // exposes only singleton openers through game.op2. Ask the public API for
+  // an instance when no live source exists, then use its constructor to make
+  // the independent copy required by a session macro.
+  const op2Openers = {
+    PainelInvestigacao: game.op2?.painelInvestigacao,
+    PainelAcaoApp: game.op2?.painelAcao
+  };
+  const opener = op2Openers[record?.className];
+  if (typeof opener !== "function") return null;
+
+  let referenceApp = null;
+  try {
+    referenceApp = await opener.call(game.op2);
+    if (!(referenceApp instanceof ApplicationV2)) return null;
+
+    // The public opener starts rendering without awaiting it. Await a render
+    // request here before closing this temporary source instance.
+    await referenceApp.render({ force: true });
+    return referenceApp.constructor;
+  } catch (error) {
+    console.warn(
+      "[" + MODULE_ID + "] Não foi possível resolver a classe da aplicação " +
+      record.title + " pela API do Ordem Paranormal 2.",
+      error
+    );
+    return null;
+  } finally {
+    // Never close an instance that the system (or another Tabbed host) has
+    // already attached to a parent. A temporary standalone source can close.
+    if (referenceApp instanceof ApplicationV2 && referenceApp.rendered && !referenceApp.parent) {
+      try {
+        await referenceApp.close();
+      } catch (error) {
+        console.warn(
+          "[" + MODULE_ID + "] Não foi possível fechar a instância temporária usada para resolver " +
+          record.title + ".",
+          error
+        );
+      }
+    }
+  }
+}
+
 async function reopenSessionApplication(record, sessionId) {
   if (!record || !record.className) return null;
   const source = findSessionApplicationSource(record);
-  const documentUuid = record.documentUuid ?? record.identity?.documentUuid ?? null;
+  const isMejRecord = isMonksEnhancedJournalRecord(record);
+  // EnhancedJournal is the outer application; its saved document UUID points
+  // to its internal JournalEntrySheet and must never be used to clone the tab.
+  const documentUuid = isMejRecord
+    ? null
+    : record.documentUuid ?? record.identity?.documentUuid ?? null;
   let document = null;
   if (documentUuid && typeof fromUuid === "function") {
     try {
@@ -443,6 +569,10 @@ async function reopenSessionApplication(record, sessionId) {
     ApplicationClass = document.sheet.constructor;
   }
 
+  if (!ApplicationClass) {
+    ApplicationClass = await resolveKnownSessionApplicationClass(record);
+  }
+
   if (typeof ApplicationClass !== "function") {
     console.warn("[" + MODULE_ID + "] Não há uma classe disponível para recriar a guia " + record.title + ".");
     return null;
@@ -468,6 +598,7 @@ async function reopenSessionApplication(record, sessionId) {
       );
       return null;
     }
+    if (isMejRecord) preserveMejSingletonOnSessionClone(app);
     if (record.tabGroups && typeof record.tabGroups === "object") {
       app._tabbedRestoredTabGroups = { ...record.tabGroups };
     }
@@ -1576,9 +1707,15 @@ class TabbedFoundryHost extends HandlebarsApplication {
     parentElement.append(split);
   }
 
-  _applySplitRatio(node, split, first, second) {
-    const bounds = split.getBoundingClientRect();
-    const size = node.direction === "horizontal" ? bounds.width : bounds.height;
+  _applySplitRatio(node, split, first, second, measuredSize = null) {
+    // During pointer-driven resizing, reuse the dimensions captured at pointerdown.
+    // This avoids forcing a layout read on every pointermove event.
+    const size = Number.isFinite(measuredSize)
+      ? measuredSize
+      : (() => {
+          const bounds = split.getBoundingClientRect();
+          return node.direction === "horizontal" ? bounds.width : bounds.height;
+        })();
     const minRatio = size > 0 ? Math.min(0.5, 180 / size) : 0.18;
     const ratio = Math.max(minRatio, Math.min(1 - minRatio, node.ratio));
     node.ratio = ratio;
@@ -1605,7 +1742,7 @@ class TabbedFoundryHost extends HandlebarsApplication {
       const rawRatio = coordinate / size;
       const minRatio = Math.min(0.5, 180 / size);
       node.ratio = Math.max(minRatio, Math.min(1 - minRatio, rawRatio));
-      this._applySplitRatio(node, split, first, second);
+      this._applySplitRatio(node, split, first, second, size);
       this._scheduleLayout();
     };
     const onEnd = () => this._stopDividerResize();

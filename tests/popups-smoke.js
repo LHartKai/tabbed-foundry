@@ -11,7 +11,7 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
   const timers = [];
   const documentListeners = new Map();
 
-  class DialogV2 {
+  class ApplicationV2 {
     constructor() {
       this.rendered = false;
       this.parent = null;
@@ -28,9 +28,11 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
     async render(options = {}) {
       this.rendered = true;
       this.renderOptions = options;
+      this.nativeRenderCalls = (this.nativeRenderCalls ?? 0) + 1;
       return this;
     }
   }
+  class DialogV2 extends ApplicationV2 {}
 
   const host = {
     rendered: true,
@@ -102,7 +104,7 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
     }
   };
   const context = {
-    foundry: { applications: { api: { DialogV2 } } },
+    foundry: { applications: { api: { ApplicationV2, DialogV2 } } },
     game: { modules: { get(id) { return id === "tabbed-foundry" ? module : id === "lib-wrapper" ? { active: true } : null; } } },
     Hooks: {
       once(name, callback) { const list = hooks.get(name) ?? []; list.push(callback); hooks.set(name, list); },
@@ -122,9 +124,9 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
   vm.runInNewContext(source, context, { filename: "tabbed-popups.js" });
   for (const callback of hooks.get("init") ?? []) callback();
 
-  const dialogRegistration = registrations.find(entry => entry.target === "foundry.applications.api.DialogV2.prototype.render");
-  assert.ok(dialogRegistration, "DialogV2 render is intercepted");
-  assert.ok(!registrations.some(entry => entry.target === "foundry.applications.api.ApplicationV2.prototype.render"), "ApplicationV2 render is not globally intercepted");
+  const applicationRegistration = registrations.find(entry => entry.target === "foundry.applications.api.ApplicationV2.prototype.render");
+  assert.ok(applicationRegistration, "ApplicationV2 render is intercepted for contextual pop-up capture");
+  assert.ok(!registrations.some(entry => entry.target === "foundry.applications.api.DialogV2.prototype.render"), "the inherited DialogV2 render is not wrapped twice");
   assert.ok(registrations.some(entry => entry.target.endsWith("DocumentDirectory.prototype._onCreateEntry")), "directory create actions receive a scoped context");
   assert.ok(registrations.some(entry => entry.target.endsWith("DocumentDirectory.prototype._onCreateFolder")), "directory folder actions receive a scoped context");
 
@@ -143,13 +145,52 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
     return DialogV2.prototype.render.call(this, options);
   };
 
-  const result = await dialogRegistration.fn.call(dialog, nativeRender, { force: true });
+  const result = await applicationRegistration.fn.call(dialog, nativeRender, { force: true });
   assert.equal(result, dialog);
   assert.equal(dialog.parent, host, "the dialog is registered as a managed child of Tabbed");
   assert.equal(host.children.get(dialog.id), dialog);
   assert.equal(dialog.element.classList.contains("tabbed-foundry-popup"), true, "the dialog receives popup overlay styling");
   assert.equal(dialog.renderOptions.force, true, "render options are preserved");
   assert.equal(host.frontCalls, 1, "the host is brought to front after the popup opens");
+
+
+  // Generic ApplicationV2 pop-ups (for example FilePicker or ImagePopout)
+  // must be captured just like DialogV2 instead of remaining behind the host.
+  click.callback({ target });
+  class FilePickerPopup extends ApplicationV2 {}
+  const filePicker = new FilePickerPopup();
+  filePicker.id = "file-picker-popup";
+  filePicker.element.ownerDocument = doc;
+  const filePickerResult = await applicationRegistration.fn.call(
+    filePicker,
+    async function (options) {
+      this.rendered = true;
+      this.renderOptions = options;
+      return this;
+    },
+    { force: true }
+  );
+  assert.equal(filePickerResult, filePicker);
+  assert.equal(filePicker.parent, host, "generic ApplicationV2 pop-ups are managed by Tabbed");
+  assert.equal(host.children.get(filePicker.id), filePicker);
+  assert.equal(filePicker.element.classList.contains("tabbed-foundry-popup"), true);
+  assert.equal(filePicker.renderOptions.force, true);
+  assert.equal(host.frontCalls, 2, "the host is raised after each captured pop-up");
+
+  // A pre-existing ApplicationV2 instance is not re-parented just because its
+  // render method is called from a click inside a Tabbed child.
+  click.callback({ target });
+  const existingPopup = new FilePickerPopup();
+  existingPopup.id = "existing-file-picker";
+  existingPopup.rendered = true;
+  existingPopup.element.ownerDocument = doc;
+  let existingNativeCalls = 0;
+  await applicationRegistration.fn.call(existingPopup, async function () {
+    existingNativeCalls += 1;
+    return this;
+  }, { force: true });
+  assert.equal(existingNativeCalls, 1, "already-rendered ApplicationV2 instances keep native refresh behavior");
+  assert.equal(existingPopup.parent, null, "an existing application is not adopted a second time");
 
   // A second macro-created host in a different Electron document must capture
   // its own dialogs, independently of the first host.
@@ -158,7 +199,7 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
   click2.callback({ target: target2 });
   const secondHostDialog = new DialogV2();
   secondHostDialog.id = "macro-session-dialog";
-  const secondHostResult = await dialogRegistration.fn.call(
+  const secondHostResult = await applicationRegistration.fn.call(
     secondHostDialog,
     async function (options) {
       this.rendered = true;
@@ -177,7 +218,7 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
 
   const standalone = new DialogV2();
   let standaloneNativeCalls = 0;
-  await dialogRegistration.fn.call(standalone, async function () {
+  await applicationRegistration.fn.call(standalone, async function () {
     standaloneNativeCalls += 1;
     return this;
   }, {});
@@ -195,7 +236,7 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
   let nativeDirectoryCalls = 0;
   await directoryEntryRegistration.fn.call(
     nativeDirectory,
-    () => dialogRegistration.fn.call(nativeDirectoryDialog, async function () {
+    () => applicationRegistration.fn.call(nativeDirectoryDialog, async function () {
       nativeDirectoryCalls += 1;
       return this;
     }, {}),
@@ -215,7 +256,7 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
   let childDirectoryCalls = 0;
   await directoryEntryRegistration.fn.call(
     child,
-    () => dialogRegistration.fn.call(childDirectoryDialog, async function () {
+    () => applicationRegistration.fn.call(childDirectoryDialog, async function () {
       childDirectoryCalls += 1;
       return this;
     }, {}),
@@ -241,7 +282,7 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
 
   const unrelatedDialog = new DialogV2();
   let unrelatedNativeCalls = 0;
-  await dialogRegistration.fn.call(unrelatedDialog, async function () {
+  await applicationRegistration.fn.call(unrelatedDialog, async function () {
     unrelatedNativeCalls += 1;
     return this;
   }, {});

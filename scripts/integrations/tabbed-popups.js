@@ -1,11 +1,11 @@
 /**
- * Keep DialogV2 pop-ups opened from a Tabbed child inside the detached Tabbed
- * window. This intentionally does not intercept ApplicationV2#render globally.
+ * Keep newly opened ApplicationV2 pop-ups from Tabbed children inside the
+ * detached host. Existing or already-managed applications keep native renders.
  */
 const MODULE_ID = "tabbed-foundry";
 const POPUP_CLASS = "tabbed-foundry-popup";
 
-const DialogV2 = foundry.applications.api.DialogV2;
+const { ApplicationV2, DialogV2 } = foundry.applications.api;
 const popupRenderBypass = new WeakSet();
 const boundDocuments = new WeakMap();
 const documentBindings = new Set();
@@ -109,9 +109,16 @@ function normalizeRenderOptions(options, legacyOptions) {
   return { ...(options ?? {}), ...(legacyOptions ?? {}) };
 }
 
-function renderPopupInHost(app, targetHost, options, nativeRender) {
-  if (!(app instanceof DialogV2) || popupRenderBypass.has(app) || !targetHost?.rendered) return nativeRender();
-  if (app.parent || app.rendered) return app;
+function renderApplicationInHost(app, targetHost, options, nativeRender) {
+  if (!(app instanceof ApplicationV2) || popupRenderBypass.has(app) || !targetHost?.rendered) {
+    return nativeRender();
+  }
+
+  // DialogV2 is intentionally not re-rendered after its initial display.
+  // Other ApplicationV2 instances may be refreshed while already open; keep
+  // those native updates instead of attempting to adopt them a second time.
+  if (app instanceof DialogV2 && (app.parent || app.rendered)) return app;
+  if (app.parent || app.rendered) return nativeRender();
 
   return targetHost._enqueueTransition(async () => {
     if (app.parent || app.rendered) return app;
@@ -134,15 +141,15 @@ function renderPopupInHost(app, targetHost, options, nativeRender) {
 }
 
 function installPopupCapture() {
-  if (!DialogV2 || !game.modules.get("lib-wrapper")?.active || typeof libWrapper === "undefined") {
-    console.warn("[" + MODULE_ID + "] DialogV2 ou libWrapper indisponível; pop-ups manterão o comportamento nativo.");
+  if (!ApplicationV2 || !DialogV2 || !game.modules.get("lib-wrapper")?.active || typeof libWrapper === "undefined") {
+    console.warn("[" + MODULE_ID + "] ApplicationV2, DialogV2 ou libWrapper indisponível; pop-ups manterão o comportamento nativo.");
     return false;
   }
 
   try {
     libWrapper.register(
       MODULE_ID,
-      "foundry.applications.api.DialogV2.prototype.render",
+      "foundry.applications.api.ApplicationV2.prototype.render",
       function (wrapped, options = {}, legacyOptions = {}) {
         const capture = activePopupCapture;
         if (
@@ -153,11 +160,11 @@ function installPopupCapture() {
         ) {
           return wrapped(options, legacyOptions);
         }
-        // Consume the current call context on its first dialog. Later dialogs
-        // must not inherit it from this interaction.
+        // Consume the current call context on its first new application.
+        // Later applications must not inherit it from this interaction.
         if (activePopupCapture === capture) activePopupCapture = capture.previous;
         const renderOptions = normalizeRenderOptions(options, legacyOptions);
-        return renderPopupInHost(this, capture.host, renderOptions, () => wrapped(options, legacyOptions));
+        return renderApplicationInHost(this, capture.host, renderOptions, () => wrapped(options, legacyOptions));
       },
       "MIXED"
     );
@@ -188,7 +195,7 @@ function installPopupCapture() {
     }
   }
 
-  console.info("[" + MODULE_ID + "] Captura contextual de DialogV2 instalada.");
+  console.info("[" + MODULE_ID + "] Captura contextual de pop-ups ApplicationV2 instalada.");
   return true;
 }
 

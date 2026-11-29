@@ -12,6 +12,7 @@ on:
       - perf/batch-layout-geometry-reads
       - perf/reduce-redundant-layout-writes
       - perf/incremental-tab-activation
+      - fix/applicationv2-popups-in-tabbed
 
 permissions:
   contents: read

@@ -613,40 +613,86 @@ class TabbedFoundryHost extends HandlebarsApplication {
   }
 
   async _createSessionMacro() {
-    const snapshot = this._serializeLayout();
-    if (!snapshot?.apps?.length) {
-      ui.notifications?.warn("Adicione pelo menos uma guia antes de criar um macro desta sessão.");
-      return null;
-    }
-
-    const activePane = this._findPane(this._layoutTree, this._activePaneId);
-    const activeApp = activePane?.activeId ? this._tabbedApps.get(activePane.activeId) : null;
-    const baseMacroName = "Tabbed Foundry - " + (activeApp?.title || "Sessão");
-    const macroName = reserveUniqueSessionMacroName(baseMacroName);
-    const command = buildSessionMacroCommand(
-      snapshot,
-      macroName.replace(/^Tabbed Foundry - /, "")
-    );
-
-    ui.notifications?.info("Criando macro da sessão...");
+    let stage = "snapshot";
+    let macroName = null;
+    let MacroClass = null;
+    const collection = game.macros;
 
     try {
-      // Use the active world's Macro document class. createDocuments is the
-      // explicit collection-backed API and returns the saved Macro documents.
-      const MacroClass = game.macros?.documentClass ??
+      console.info("[" + MODULE_ID + "][MACRO] Iniciando criação.", {
+        hostId: this.id,
+        rendered: this.rendered,
+        tabCount: this._tabbedApps?.size ?? null
+      });
+
+      const snapshot = this._serializeLayout();
+      if (!snapshot?.apps?.length) {
+        console.warn("[" + MODULE_ID + "][MACRO] Nenhuma guia foi encontrada na sessão.", {
+          hostId: this.id,
+          snapshotAvailable: Boolean(snapshot),
+          appCount: snapshot?.apps?.length ?? 0
+        });
+        ui.notifications?.warn("Adicione pelo menos uma guia antes de criar um macro desta sessão.");
+        return null;
+      }
+      console.info("[" + MODULE_ID + "][MACRO] Snapshot gerado.", {
+        appCount: snapshot.apps.length,
+        version: snapshot.version
+      });
+
+      stage = "macro-name";
+      const activePane = this._findPane(this._layoutTree, this._activePaneId);
+      const activeApp = activePane?.activeId ? this._tabbedApps.get(activePane.activeId) : null;
+      const baseMacroName = "Tabbed Foundry - " + (activeApp?.title || "Sessão");
+      macroName = reserveUniqueSessionMacroName(baseMacroName);
+      const command = buildSessionMacroCommand(
+        snapshot,
+        macroName.replace(/^Tabbed Foundry - /, "")
+      );
+
+      ui.notifications?.info("Criando macro da sessão...");
+
+      stage = "resolve-document-class";
+      MacroClass = collection?.documentClass ??
         foundry.utils.getDocumentClass?.("Macro") ??
         CONFIG.Macro?.documentClass;
+      console.info("[" + MODULE_ID + "][MACRO] Classe Macro resolvida.", {
+        collectionAvailable: Boolean(collection),
+        collectionName: collection?.constructor?.name ?? null,
+        documentClassName: MacroClass?.name ?? null,
+        createDocumentsAvailable: typeof MacroClass?.createDocuments === "function"
+      });
       if (!MacroClass || typeof MacroClass.createDocuments !== "function") {
-        throw new Error("A API game.macros.documentClass.createDocuments não está disponível.");
+        throw new Error("A classe Macro ou seu método createDocuments não está disponível.");
       }
-      if (typeof MacroClass.canUserCreate === "function" && !MacroClass.canUserCreate(game.user)) {
+
+      stage = "permission-check";
+      const canCreate = typeof MacroClass.canUserCreate === "function"
+        ? MacroClass.canUserCreate(game.user)
+        : null;
+      console.info("[" + MODULE_ID + "][MACRO] Permissão de criação verificada.", {
+        userId: game.user?.id ?? null,
+        isGM: game.user?.isGM ?? null,
+        canCreate
+      });
+      if (canCreate === false) {
         throw new Error("O usuário atual não tem permissão para criar documentos Macro neste mundo.");
       }
 
+      stage = "create-document";
+      const ownershipLevels = CONST.DOCUMENT_OWNERSHIP_LEVELS;
+      if (!ownershipLevels || ownershipLevels.NONE === undefined || ownershipLevels.OWNER === undefined) {
+        throw new Error("Os níveis de propriedade de documentos não estão disponíveis em CONST.DOCUMENT_OWNERSHIP_LEVELS.");
+      }
       const ownership = {
-        default: CONST.DOCUMENT_OWNERSHIP_LEVELS.NONE,
-        [game.user.id]: CONST.DOCUMENT_OWNERSHIP_LEVELS.OWNER
+        default: ownershipLevels.NONE,
+        [game.user.id]: ownershipLevels.OWNER
       };
+      console.info("[" + MODULE_ID + "][MACRO] Chamando createDocuments.", {
+        macroName,
+        commandLength: command.length,
+        ownership
+      });
       const created = await MacroClass.createDocuments([{
         name: macroName,
         type: "script",
@@ -657,24 +703,58 @@ class TabbedFoundryHost extends HandlebarsApplication {
       }]);
       const macro = Array.isArray(created) ? created[0] : created;
       if (!macro?.id) {
-        throw new Error("O Foundry não retornou um Macro salvo. Verifique as permissões do usuário e o console do servidor.");
+        throw new Error("createDocuments não retornou um documento Macro com ID.");
       }
+      console.info("[" + MODULE_ID + "][MACRO] Documento retornado pela criação.", {
+        id: macro.id,
+        name: macro.name ?? macroName
+      });
 
-      // Confirm it reached the active world's collection before reporting success.
-      const savedMacro = game.macros.get(macro.id) ?? macro;
+      stage = "verify-collection";
+      const savedMacro = collection?.get?.(macro.id) ??
+        collection?.contents?.find?.(entry => entry?.id === macro.id) ??
+        null;
+      if (!savedMacro) {
+        throw new Error(
+          "O Macro foi retornado com ID " + macro.id +
+          ", mas não foi encontrado na coleção game.macros após createDocuments."
+        );
+      }
+      console.info("[" + MODULE_ID + "][MACRO] Documento confirmado na coleção mundial.", {
+        id: savedMacro.id,
+        name: savedMacro.name
+      });
+
+      reservedSessionMacroNames.delete(macroName.toLocaleLowerCase());
       ui.notifications?.info("Macro criado com sucesso: " + savedMacro.name + ".");
       return savedMacro;
     } catch (error) {
-      reservedSessionMacroNames.delete(macroName.toLocaleLowerCase());
-      console.error("[" + MODULE_ID + "] Falha ao criar Macro da sessão.", {
+      if (macroName) reservedSessionMacroNames.delete(macroName.toLocaleLowerCase());
+      console.error("[" + MODULE_ID + "][MACRO] Falha durante a criação.", {
+        stage,
         error,
-        userId: game.user?.id,
-        canCreate: game.macros?.documentClass?.canUserCreate?.(game.user),
-        collectionAvailable: Boolean(game.macros),
-        documentClassAvailable: Boolean(game.macros?.documentClass),
-        createDocumentsAvailable: typeof game.macros?.documentClass?.createDocuments === "function"
+        errorName: error?.name ?? null,
+        errorMessage: error?.message ?? String(error),
+        stack: error?.stack ?? null,
+        hostId: this.id,
+        userId: game.user?.id ?? null,
+        isGM: game.user?.isGM ?? null,
+        collectionAvailable: Boolean(collection),
+        collectionClass: collection?.constructor?.name ?? null,
+        documentClassName: MacroClass?.name ?? null,
+        createDocumentsAvailable: typeof MacroClass?.createDocuments === "function",
+        canCreate: typeof MacroClass?.canUserCreate === "function"
+          ? (() => {
+              try { return MacroClass.canUserCreate(game.user); }
+              catch (permissionError) { return "permission check threw: " + (permissionError?.message ?? permissionError); }
+            })()
+          : null,
+        returnedCollectionSize: collection?.contents?.length ?? null
       });
-      ui.notifications?.error("Falha ao criar macro: " + (error?.message || "consulte o console para detalhes."));
+      ui.notifications?.error(
+        "Falha ao criar macro na etapa '" + stage + "': " +
+        (error?.message || "consulte o console para detalhes.")
+      );
       return null;
     }
   }

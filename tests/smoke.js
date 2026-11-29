@@ -12,20 +12,53 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
   const hooks = new Map();
   const settings = new Map();
   const registrations = [];
+  const createdMacros = [];
+  let randomIdSequence = 0;
+  class MacroDocument {
+    static async create(data) {
+      createdMacros.push(data);
+      return { ...data, id: "created-macro-" + createdMacros.length };
+    }
+  }
   const moduleObjects = new Map([
     ["lib-wrapper", { active: libWrapperActive }],
     ["tabbed-foundry", { active: true, api: null }]
   ]);
 
+  let applicationIdSequence = 0;
   class ApplicationV2 {
     static _instances = new Set();
     static instances() {
       return this._instances.values();
     }
-    constructor() {
+    constructor(options = {}) {
+      this.options = { ...options };
+      this.id = options.id ?? "test-application-" + (++applicationIdSequence);
+      this.title = options.title ?? "";
+      this.position = {};
+      this.parent = null;
       this.children = new Map();
       this.rendered = false;
+      this.window = { windowId: "test-window-" + (++applicationIdSequence) };
+      this._eventListeners = new Map();
+      this.tabGroups = {};
       ApplicationV2._instances.add(this);
+    }
+    addEventListener(type, callback) {
+      const listeners = this._eventListeners.get(type) ?? new Set();
+      listeners.add(callback);
+      this._eventListeners.set(type, listeners);
+    }
+    removeEventListener(type, callback) {
+      this._eventListeners.get(type)?.delete(callback);
+    }
+    _getFrameButtons() {
+      return [];
+    }
+    async close() {
+      this.rendered = false;
+      for (const callback of this._eventListeners.get("close") ?? []) callback();
+      return this;
     }
     async render(options = {}) {
       this.rendered = true;
@@ -66,6 +99,12 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
 
   const context = {
     foundry: {
+      utils: {
+        randomID() {
+          randomIdSequence += 1;
+          return "random-" + randomIdSequence;
+        }
+      },
       applications: {
         api: {
           ApplicationV2,
@@ -105,10 +144,14 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
           return moduleObjects.get(id) ?? null;
         }
       },
-      user: { isGM: true }
+      user: { isGM: true, id: "test-user" }
     },
     libWrapper,
-    ui: { sidebar: null, notifications: { warn() {}, error() {} } },
+    CONST: { DOCUMENT_OWNERSHIP_LEVELS: { NONE: 0, OWNER: 3 } },
+    getDocumentClass(name) {
+      return name === "Macro" ? MacroDocument : null;
+    },
+    ui: { sidebar: null, notifications: { warn() {}, error() {}, info() {} } },
     console,
     setTimeout,
     clearTimeout,
@@ -130,6 +173,7 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
     registrations,
     hooks,
     moduleObjects,
+    createdMacros,
     setAutoGrouping(value) {
       settings.set("tabbed-foundry.autoGrouping.value", value);
     }

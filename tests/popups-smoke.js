@@ -47,6 +47,16 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
       await app.render(options);
       return app;
     },
+    async adopt(app, options) {
+      this._tabbedApps.set(app.id, app);
+      this.children.set(app.id, app);
+      app.parent = this;
+      await app.render(options);
+      this.adoptedApps ??= [];
+      this.adoptedApps.push(app);
+      this.frontCalls = (this.frontCalls ?? 0) + 1;
+      return app;
+    },
     bringToFront() { this.frontCalls = (this.frontCalls ?? 0) + 1; }
   };
 
@@ -82,6 +92,16 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
       this.children.set(app.id, app);
       app.parent = this;
       await app.render(options);
+      return app;
+    },
+    async adopt(app, options) {
+      this._tabbedApps.set(app.id, app);
+      this.children.set(app.id, app);
+      app.parent = this;
+      await app.render(options);
+      this.adoptedApps ??= [];
+      this.adoptedApps.push(app);
+      this.frontCalls = (this.frontCalls ?? 0) + 1;
       return app;
     },
     bringToFront() { this.frontCalls = (this.frontCalls ?? 0) + 1; }
@@ -199,6 +219,27 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
   assert.equal(host.children.get(nestedDialog.id), nestedDialog);
   assert.equal(host.frontCalls, 3);
 
+  // A normal document sheet opened from the directory must become a
+  // first-class Tabbed tab, rather than an invisible child outside the tab tree.
+  class JournalEntrySheet extends ApplicationV2 {}
+  const journalSheet = new JournalEntrySheet();
+  journalSheet.id = "journal-entry-sheet";
+  journalSheet.element.ownerDocument = doc;
+  const journalResult = await applicationRegistration.fn.call(
+    journalSheet,
+    async function (options) {
+      this.rendered = true;
+      this.renderOptions = options;
+      return this;
+    },
+    { force: true }
+  );
+  assert.equal(journalResult, journalSheet);
+  assert.equal(journalSheet.parent, host, "a Journal sheet is owned by the Tabbed host");
+  assert.equal(host._tabbedApps.get(journalSheet.id), journalSheet, "a Journal sheet is registered in the Tabbed tab collection");
+  assert.ok(host.adoptedApps.includes(journalSheet), "a normal document sheet uses the adoption flow");
+  assert.equal(journalSheet.element.classList.contains("tabbed-foundry-popup"), false, "a Journal sheet is not styled as a modal overlay");
+
   // A pre-existing ApplicationV2 instance is not re-parented just because its
   // render method is called from a click inside a Tabbed child.
   click.callback({ target });
@@ -305,7 +346,7 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
   const pendingDirectoryOperation = new Promise(resolve => {
     resolveDirectoryOperation = resolve;
   });
-  const delayedJournalSheet = new DialogV2();
+  const delayedJournalSheet = new JournalEntrySheet();
   delayedJournalSheet.id = "delayed-journal-sheet";
   const directoryOperation = directoryEntryRegistration.fn.call(
     child,
@@ -331,6 +372,7 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
   assert.equal(delayedResult, delayedJournalSheet);
   assert.equal(delayedJournalSheet.parent, host, "a sheet rendered after async directory work is captured");
   assert.equal(host.children.get(delayedJournalSheet.id), delayedJournalSheet);
+  assert.equal(host._tabbedApps.get(delayedJournalSheet.id), delayedJournalSheet, "a delayed Journal sheet becomes a tab after async directory work");
 
   // Once the action and its capture scope have completed, standalone Foundry
   // applications must keep their native rendering behavior.

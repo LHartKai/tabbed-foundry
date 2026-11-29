@@ -13,11 +13,14 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
   const settings = new Map();
   const registrations = [];
   const createdMacros = [];
+  const macroCollection = { contents: [] };
   let randomIdSequence = 0;
   class MacroDocument {
     static async create(data) {
       createdMacros.push(data);
-      return { ...data, id: "created-macro-" + createdMacros.length };
+      const macro = { ...data, id: "created-macro-" + createdMacros.length };
+      macroCollection.contents.push(macro);
+      return macro;
     }
   }
   const moduleObjects = new Map([
@@ -144,6 +147,7 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
           return moduleObjects.get(id) ?? null;
         }
       },
+      macros: macroCollection,
       user: { isGM: true, id: "test-user" }
     },
     libWrapper,
@@ -868,12 +872,21 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
   const createdMacro = await macroButton.onClick();
   assert.ok(createdMacro, "clicking the frame button creates a Macro document");
   assert.equal(createdMacro.type, "script");
-  assert.match(createdMacro.name, /^Tabbed Foundry - /);
+  assert.equal(createdMacro.name, "Tabbed Foundry - Inventory");
   assert.equal(createdMacro.ownership.default, 0, "session macro defaults to private ownership");
   assert.equal(createdMacro.ownership["test-user"], 3, "the creating user owns the session macro");
-  assert.match(createdMacro.command, /api\.openSession\(snapshot,/);
-  assert.ok(createdMacro.command.includes("\n"), "the stored macro command uses valid line breaks");
+  assert.match(createdMacro.command, /api\\.openSession\\(snapshot,/);
+  assert.ok(createdMacro.command.includes("\\n"), "the stored macro command uses valid line breaks");
   assert.doesNotThrow(() => new Function(createdMacro.command), "the generated macro command is valid JavaScript");
+
+  // Clicking the same control again must create another Macro with a unique
+  // name instead of silently colliding with the first document.
+  const secondCreatedMacro = await macroButton.onClick();
+  assert.ok(secondCreatedMacro, "a second click creates another Macro document");
+  assert.equal(createdMacros.length, 2, "two clicks create two Macro documents");
+  assert.equal(secondCreatedMacro.name, "Tabbed Foundry - Inventory (2)");
+  assert.notEqual(secondCreatedMacro.id, createdMacro.id);
+  assert.equal(new Set(macroCollection.contents.map(macro => macro.name)).size, 2, "created Macro names are unique");
 
   const beforeMacroExecution = api.instances.length;
   await vm.runInNewContext(createdMacro.command, env.context);

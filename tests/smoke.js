@@ -1602,6 +1602,71 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
   assert.equal(dragLookups, 2, "drop validation performs a fresh application lookup");
   env.context.findApplicationById = originalFindApplicationById;
 
+  // When closing the only tab in a pane, the tree must be rebuilt. In that
+  // structural path, request an immediate child layout so no stale geometry
+  // is visible until the next animation frame.
+  const structuralCloseHost = firstMacroHost;
+  const structuralBackup = {
+    element: structuralCloseHost.element,
+    tree: structuralCloseHost._layoutTree,
+    activePaneId: structuralCloseHost._activePaneId,
+    apps: structuralCloseHost._tabbedApps,
+    listeners: structuralCloseHost._childListeners,
+    positions: structuralCloseHost._originalPositions,
+    detaching: structuralCloseHost._detachingApps,
+    observed: structuralCloseHost._observedChildren,
+    resizeObserver: structuralCloseHost._childResizeObserver,
+    renderWorkspace: structuralCloseHost._renderWorkspace,
+    scheduleLayout: structuralCloseHost._scheduleLayout,
+    persistLayout: structuralCloseHost.persistLayout,
+    closeWhenEmpty: structuralCloseHost._closeWhenEmpty
+  };
+  const singleCloseId = "single-tab-to-close";
+  const singleClosePane = {
+    type: "pane",
+    id: "single-close-pane",
+    tabs: [singleCloseId],
+    activeId: singleCloseId
+  };
+  const singleCloseApp = {
+    id: singleCloseId,
+    rendered: false,
+    element: makeChildElement(false)
+  };
+  structuralCloseHost.element = {};
+  structuralCloseHost._layoutTree = singleClosePane;
+  structuralCloseHost._activePaneId = singleClosePane.id;
+  structuralCloseHost._tabbedApps = new Map([[singleCloseId, singleCloseApp]]);
+  structuralCloseHost._childListeners = new Map();
+  structuralCloseHost._originalPositions = new Map();
+  structuralCloseHost._detachingApps = new Set();
+  structuralCloseHost._observedChildren = new Map();
+  structuralCloseHost._childResizeObserver = null;
+  let structuralRenderOptions = null;
+  structuralCloseHost._renderWorkspace = options => { structuralRenderOptions = options; };
+  structuralCloseHost._scheduleLayout = () => {};
+  structuralCloseHost.persistLayout = () => Promise.resolve();
+  structuralCloseHost._closeWhenEmpty = () => {};
+  structuralCloseHost.release(singleCloseId, { closeWhenEmpty: false });
+  assert.deepEqual(
+    structuralRenderOptions,
+    { immediateLayout: true },
+    "removing the only tab in a pane immediately remeasures the changed workspace"
+  );
+  structuralCloseHost.element = structuralBackup.element;
+  structuralCloseHost._layoutTree = structuralBackup.tree;
+  structuralCloseHost._activePaneId = structuralBackup.activePaneId;
+  structuralCloseHost._tabbedApps = structuralBackup.apps;
+  structuralCloseHost._childListeners = structuralBackup.listeners;
+  structuralCloseHost._originalPositions = structuralBackup.positions;
+  structuralCloseHost._detachingApps = structuralBackup.detaching;
+  structuralCloseHost._observedChildren = structuralBackup.observed;
+  structuralCloseHost._childResizeObserver = structuralBackup.resizeObserver;
+  structuralCloseHost._renderWorkspace = structuralBackup.renderWorkspace;
+  structuralCloseHost._scheduleLayout = structuralBackup.scheduleLayout;
+  structuralCloseHost.persistLayout = structuralBackup.persistLayout;
+  structuralCloseHost._closeWhenEmpty = structuralBackup.closeWhenEmpty;
+
   console.log("Tabbed Foundry smoke tests passed.");
 })().catch(error => {
   console.error(error);

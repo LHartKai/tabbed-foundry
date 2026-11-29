@@ -1561,13 +1561,14 @@ class TabbedFoundryHost extends HandlebarsApplication {
     }
   }
 
-  _renderWorkspace() {
+  _renderWorkspace({ immediateLayout = false } = {}) {
     const workspace = this.element?.querySelector("[data-tabbed-workspace]");
     if (!workspace) return;
     workspace.replaceChildren();
     this._paneContentElements.clear();
     this._renderLayoutNode(this._layoutTree, workspace);
-    this._scheduleLayout();
+    if (immediateLayout) this._layoutChildren();
+    else this._scheduleLayout();
   }
 
   _renderLayoutNode(node, parentElement) {
@@ -2210,7 +2211,7 @@ class TabbedFoundryHost extends HandlebarsApplication {
     const updatedInPlace = canRemoveTabInPlace &&
       this._removeTabFromRenderedPane(paneBeforeRemoval, id);
     if (updatedInPlace) this._scheduleLayout();
-    else this._renderWorkspace();
+    else this._renderWorkspace({ immediateLayout: true });
 
     this.persistLayout();
     if (closeWhenEmpty) this._closeWhenEmpty();

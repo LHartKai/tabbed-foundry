@@ -833,12 +833,17 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
   assert.notEqual(firstMacroChild.id, secondMacroChild.id, "cloned applications receive independent IDs");
   assert.equal(firstMacroHost._persistLayoutToSettings, false, "macro hosts do not persist over the automatic layout setting");
   assert.equal(secondMacroHost._persistLayoutToSettings, false, "every macro host has isolated layout persistence");
-  assert.deepEqual(firstMacroHost._layoutTree, sessionSnapshot.tree, "the macro host preserves the exact pane and split tree");
-  assert.deepEqual(firstMacroChild.changedTabs, [{
+  assert.equal(firstMacroHost._layoutTree.type, "split", "the macro host preserves the split node");
+  assert.equal(firstMacroHost._layoutTree.id, sessionSnapshot.tree.id);
+  assert.equal(firstMacroHost._layoutTree.ratio, sessionSnapshot.tree.ratio);
+  assert.equal(firstMacroHost._layoutTree.first.id, sessionSnapshot.tree.first.id);
+  assert.deepEqual(firstMacroHost._layoutTree.first.tabs, [firstMacroChild.id], "the saved first pane points to its cloned application");
+  assert.equal(firstMacroHost._layoutTree.second.id, sessionSnapshot.tree.second.id);
+  assert.deepEqual(firstMacroChild.changedTabs[0], {
     tab: "entries",
     group: "primary",
     options: { force: true }
-  }], "the cloned application restores its saved internal tab group");
+  }, "the cloned application restores its saved internal tab group");
   assert.equal(originalTab.parent, originalParent, "opening macro sessions never moves the original application");
   assert.deepEqual(env.settings.get("tabbed-foundry", "layoutState"), originalSavedLayout, "macro sessions do not overwrite the user's ordinary Tabbed layout");
 

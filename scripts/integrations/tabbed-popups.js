@@ -19,10 +19,17 @@ function getTabbedHost() {
   return candidate?.rendered ? candidate : null;
 }
 
-function findHostForDocument(doc) {
+function findHostForApplication(app, doc) {
   const candidate = getTabbedHost();
-  if (!candidate || !doc || candidate.element?.ownerDocument !== doc) return null;
-  return candidate;
+  if (!candidate || !app || !doc || candidate.element?.ownerDocument !== doc) return null;
+
+  // The main Foundry window and the detached host can share the same
+  // ownerDocument. Document equality alone does not prove that this directory
+  // belongs to Tabbed; require the exact application instance to be managed
+  // as one of the host's children.
+  const isTabbedChild = app.parent === candidate ||
+    (candidate._tabbedApps instanceof Map && [...candidate._tabbedApps.values()].includes(app));
+  return isTabbedChild ? candidate : null;
 }
 
 function withPopupCaptureContext(targetHost, callback) {
@@ -68,12 +75,16 @@ function bindHostDocument(targetHost, doc) {
     const previous = activePopupCapture;
     const capture = { host: targetHost, previous };
     activePopupCapture = capture;
-    // DialogV2 is normally rendered synchronously by the click handler.
-    // Clear the global marker at the next microtask so it cannot leak into
-    // unrelated tasks or dialogs elsewhere in Foundry.
-    Promise.resolve().then(() => {
+    // Keep the marker through the current task and its promise microtasks,
+    // then clear it before a later unrelated UI interaction can reuse it.
+    const clearCapture = () => {
       if (activePopupCapture === capture) activePopupCapture = previous;
-    });
+    };
+    if (typeof doc.defaultView?.setTimeout === "function") {
+      doc.defaultView.setTimeout(clearCapture, 0);
+    } else {
+      Promise.resolve().then(clearCapture);
+    }
   };
 
   doc.addEventListener("click", listener, true);
@@ -161,7 +172,7 @@ function installPopupCapture() {
         target,
         function (wrapped, event, button, ...args) {
           const doc = this?.element?.ownerDocument ?? button?.ownerDocument ?? event?.currentTarget?.ownerDocument;
-          const targetHost = findHostForDocument(doc);
+          const targetHost = findHostForApplication(this, doc);
           return withPopupCaptureContext(targetHost, () => wrapped(event, button, ...args));
         },
         "WRAPPER"

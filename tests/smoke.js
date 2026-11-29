@@ -899,6 +899,34 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
   assert.equal(secondCreatedMacro.name, "Tabbed Foundry - Macro Session Directory (2)");
   assert.notEqual(secondCreatedMacro.id, createdMacro.id);
   assert.equal(new Set(env.macroCollection.contents.map(macro => macro.name)).size, 2, "created Macro names are unique");
+  // Failure paths must be contained and must not escape the button handler.
+  const macroDocumentClass = env.macroCollection.documentClass;
+  const originalCanUserCreate = macroDocumentClass.canUserCreate;
+  const originalCreateDocuments = macroDocumentClass.createDocuments;
+
+  macroDocumentClass.canUserCreate = () => false;
+  assert.equal(await macroButton.onClick(), null, "a permission denial is reported without throwing");
+  macroDocumentClass.canUserCreate = originalCanUserCreate;
+
+  macroDocumentClass.createDocuments = async () => {
+    throw new Error("simulated createDocuments failure");
+  };
+  assert.equal(await macroButton.onClick(), null, "a createDocuments rejection is reported without throwing");
+  macroDocumentClass.createDocuments = originalCreateDocuments;
+
+  macroDocumentClass.createDocuments = async () => [
+    { id: "unpersisted-macro", name: "Unpersisted macro" }
+  ];
+  assert.equal(await macroButton.onClick(), null, "a returned Macro absent from game.macros is not reported as saved");
+  macroDocumentClass.createDocuments = originalCreateDocuments;
+
+  const originalSerializeLayout = firstMacroHost._serializeLayout;
+  firstMacroHost._serializeLayout = () => {
+    throw new Error("simulated snapshot failure");
+  };
+  assert.equal(await firstMacroHost._createSessionMacro(), null, "snapshot errors are caught by the creation flow");
+  firstMacroHost._serializeLayout = originalSerializeLayout;
+
 
   const beforeMacroExecution = api.instances.length;
   await vm.runInNewContext(createdMacro.command, env.context);

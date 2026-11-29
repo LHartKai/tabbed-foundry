@@ -367,7 +367,7 @@ function findSessionApplicationSource(record) {
 
 function createSessionApplicationId(sessionId, record) {
   const base = String(record.className || "application").toLowerCase().replace(/[^a-z0-9_-]/g, "-");
-  return "tabbed-session-" + sessionId + "-" + base + "-" + String(record.id).replace(/[^a-zA-Z0-9_-]/g, "-");
+  return "tabbed-session-" + sessionId + "-" + base + "-" + foundry.utils.randomID();
 }
 
 async function reopenSessionApplication(record, sessionId) {
@@ -411,8 +411,21 @@ async function reopenSessionApplication(record, sessionId) {
   try {
     const app = new ApplicationClass(options);
     if (!(app instanceof ApplicationV2) || app === source) return null;
-    if (app.id === source?.id) {
-      console.warn("[" + MODULE_ID + "] A aplicação " + record.title + " não aceitou um identificador independente.");
+    if (app.rendered || app.parent) {
+      console.warn(
+        "[" + MODULE_ID + "] A aplicação " + record.title +
+        " retornou uma instância já aberta; ela não será movida da sessão original."
+      );
+      return null;
+    }
+    const duplicateId = getOpenApplications().find(candidate =>
+      candidate !== app && String(candidate.id) === String(app.id)
+    );
+    if (duplicateId) {
+      console.warn(
+        "[" + MODULE_ID + "] A aplicação " + record.title +
+        " não aceitou um identificador independente; a sessão original foi preservada."
+      );
       return null;
     }
     if (record.tabGroups && typeof record.tabGroups === "object") {
@@ -566,22 +579,10 @@ class TabbedFoundryHost extends HandlebarsApplication {
     const activePane = this._findPane(this._layoutTree, this._activePaneId);
     const activeApp = activePane?.activeId ? this._tabbedApps.get(activePane.activeId) : null;
     const macroName = "Tabbed Foundry - " + (activeApp?.title || "Sessão");
-    const command = [
-      "// Sessão salva pelo Tabbed Foundry.",
-      "(async () => {",
-      "  const module = game.modules.get(" + JSON.stringify(MODULE_ID) + ");",
-      "  const api = module?.api;",
-      "  if (typeof api?.openSession !== \"function\") {",
-      "    ui.notifications?.error(\"Tabbed Foundry não está disponível para abrir esta sessão.\");",
-      "    return;",
-      "  }",
-      "  const snapshot = " + JSON.stringify(snapshot) + ";",
-      "  await api.openSession(snapshot, " + JSON.stringify(macroName.replace(/^Tabbed Foundry - /, "")) + ");",
-      "})().catch(error => {",
-      "  console.error(\"[Tabbed Foundry] Não foi possível abrir a sessão do macro.\", error);",
-      "  ui.notifications?.error(\"Não foi possível recriar esta sessão do Tabbed Foundry. Consulte o console.\");",
-      "});"
-    ].join("\n");
+    const command = buildSessionMacroCommand(
+      snapshot,
+      macroName.replace(/^Tabbed Foundry - /, "")
+    );
 
     try {
       const MacroClass = getDocumentClass("Macro");

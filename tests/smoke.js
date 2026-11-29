@@ -625,6 +625,15 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
   assert.match(source, /matchingSidebarPopout/, "sidebar popouts can match stable tab identity when options.id differs");
   assert.match(source, /isRegisteredSidebarPopout/, "registered sidebar popouts are distinguished from their native in-sidebar tabs");
   assert.match(source, /async openHost\(\)/, "the public API can reopen a closed Tabbed host");
+  assert.match(source, /function buildSessionMacroCommand\(/, "session macro commands are built from a serialized snapshot");
+  assert.match(source, /function createSessionApplicationId\(/, "each macro session assigns fresh IDs to cloned applications");
+  assert.match(source, /async function openSessionSnapshot\(/, "macros open a dedicated session host");
+  assert.match(source, /id: "tabbed-foundry-session-" \+ sessionId/, "each macro host receives a unique ApplicationV2 ID");
+  assert.match(source, /persistLayout: false/, "macro hosts are isolated from the automatic layout setting");
+  assert.match(source, /tabbedHosts\.add\(this\)/, "all simultaneous hosts are registered independently");
+  assert.match(source, /async openSession\(snapshot, sessionName = ""\)/, "the module API can open a captured macro session");
+  assert.match(source, /const duplicateId = getOpenApplications\(\)\.find/, "cloning refuses IDs already owned by another application");
+  assert.match(source, /app\.changeTab\(tab, group, \{ force: true \}\)/, "application tab groups are restored from the snapshot");
   assert.match(source, /target\.restorePendingApplication\(app\)/, "intercepted popouts retain their original saved pane");
   assert.match(source, /isDirectoryPopout[\s\S]*?app\.isPopout === true/, "native directory tabs are not mistaken for saved popout windows");
   assert.match(source, /directoryMatches\.length === 1/, "a recreated directory popout is mapped to its unique saved pane by class");
@@ -839,11 +848,9 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
   assert.equal(firstMacroHost._layoutTree.first.id, sessionSnapshot.tree.first.id);
   assert.deepEqual(firstMacroHost._layoutTree.first.tabs, [firstMacroChild.id], "the saved first pane points to its cloned application");
   assert.equal(firstMacroHost._layoutTree.second.id, sessionSnapshot.tree.second.id);
-  assert.deepEqual(firstMacroChild.changedTabs[0], {
-    tab: "entries",
-    group: "primary",
-    options: { force: true }
-  }, "the cloned application restores its saved internal tab group");
+  assert.equal(firstMacroChild.changedTabs[0].tab, "entries", "the cloned application restores the saved internal tab");
+  assert.equal(firstMacroChild.changedTabs[0].group, "primary");
+  assert.equal(firstMacroChild.changedTabs[0].options.force, true);
   assert.equal(originalTab.parent, originalParent, "opening macro sessions never moves the original application");
   assert.deepEqual(env.settings.get("tabbed-foundry", "layoutState"), originalSavedLayout, "macro sessions do not overwrite the user's ordinary Tabbed layout");
 

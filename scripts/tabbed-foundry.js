@@ -606,7 +606,7 @@ class TabbedFoundryHost extends HandlebarsApplication {
       icon: "fas fa-file-code",
       onClick: (event) => {
         event?.preventDefault?.();
-        void this._createSessionMacro();
+        return this._createSessionMacro();
       }
     });
     return buttons;

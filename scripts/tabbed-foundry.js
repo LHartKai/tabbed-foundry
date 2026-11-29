@@ -730,6 +730,7 @@ class TabbedFoundryHost extends HandlebarsApplication {
       this._pendingRestore = null;
       await this.persistLayout();
     }
+    this._renderWorkspace();
   }
 
   _collectLayoutIds(node, prefix, ids = []) {
@@ -1140,7 +1141,7 @@ class TabbedFoundryHost extends HandlebarsApplication {
         } else {
           const pendingIds = new Set((this._pendingRestore?.apps ?? []).map(record => record.id));
           const pendingCount = node.tabs.filter(appId => pendingIds.has(appId)).length;
-          empty.textContent = pendingCount
+          empty.textContent = pendingCount && this._restoringLayout
             ? "Recuperando " + pendingCount + " aplicação(ões) salva(s)..."
             : "As aplicações salvas deste painel não foram recuperadas. Consulte o console.";
         }

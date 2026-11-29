@@ -1,6 +1,7 @@
 /**
- * Keep newly opened ApplicationV2 pop-ups from Tabbed children inside the
- * detached host. Existing or already-managed applications keep native renders.
+ * Route new ApplicationV2 instances opened from any Tabbed child into the
+ * owning detached host. The origin is tracked globally from user interaction
+ * in each host document, not from module-specific action handlers.
  */
 const MODULE_ID = "tabbed-foundry";
 const POPUP_CLASS = "tabbed-foundry-popup";
@@ -9,7 +10,9 @@ const { ApplicationV2, DialogV2 } = foundry.applications.api;
 const popupRenderBypass = new WeakSet();
 const boundDocuments = new WeakMap();
 const documentBindings = new Set();
-let activePopupCapture = null;
+const INTERACTION_EVENTS = ["pointerdown", "click", "contextmenu", "keydown", "focusin", "submit", "change"];
+
+let activeInteractionContext = null;
 let popupCaptureInstalled = false;
 
 function getTabbedHosts() {
@@ -38,134 +41,114 @@ function getManagedApplications(targetHost) {
   return applications;
 }
 
-function findHostForApplication(app, doc) {
-  if (!app || !doc) return null;
+function findSourceApplication(targetHost, doc, event) {
+  const applications = [...getManagedApplications(targetHost)].filter(app => {
+    const element = app?.element;
+    return app?.rendered &&
+      element &&
+      element.ownerDocument === doc &&
+      !element.hidden;
+  });
+  if (applications.length === 0) return null;
 
-  // Pop-ups rendered through renderChild are managed children too. Walk the
-  // complete child tree so a pop-up can open a second pop-up inside Tabbed.
-  return getTabbedHosts().find(candidate =>
-    candidate.element?.ownerDocument === doc &&
-    getManagedApplications(candidate).has(app)
-  ) ?? null;
-}
+  const path = typeof event?.composedPath === "function" ? event.composedPath() : [];
+  const targets = [...path];
+  if (event?.target) targets.push(event.target);
+  if (event?.type === "keydown" && doc.activeElement) targets.push(doc.activeElement);
 
-function findHostForCombat(combat) {
-  const matches = [];
-  for (const candidate of getTabbedHosts()) {
-    const tracker = [...getManagedApplications(candidate)].find(app =>
-      app?.rendered &&
-      app?.constructor?.name === "CombatTracker" &&
-      app.viewed === combat
-    );
-    if (tracker) matches.push({ host: candidate, sourceApp: tracker });
+  for (const node of targets) {
+    const match = applications.find(app => app.element === node);
+    if (match) return match;
   }
 
-  // Prefer the Tabbed document which currently owns focus when multiple hosts
-  // display the same encounter.
-  return matches.find(match => {
-    const doc = match.sourceApp.element?.ownerDocument;
-    return typeof doc?.hasFocus !== "function" || doc.hasFocus();
-  }) ?? matches[0] ?? null;
+  const target = event?.target;
+  const containing = applications.filter(app => app.element.contains?.(target));
+  if (containing.length <= 1) return containing[0] ?? null;
+
+  // If nested applications share a DOM subtree, choose the most specific one
+  // containing the event target rather than the outer application.
+  return containing.find(candidate =>
+    !containing.some(other =>
+      other !== candidate && candidate.element.contains?.(other.element)
+    )
+  ) ?? containing[0];
 }
 
-function releasePopupCapture(capture) {
-  if (!capture || capture.released) return;
-  capture.released = true;
-
-  // Async capture scopes may finish out of order. Pop all completed scopes
-  // once they reach the top instead of leaving a stale context behind.
-  while (activePopupCapture?.released) {
-    activePopupCapture = activePopupCapture.previous;
-  }
-}
-
-function consumePopupCapture(capture) {
-  if (!capture) return;
-  // The native click listener and the asynchronous action wrapper can both
-  // describe the same interaction. Consume all matching scopes together.
-  for (let current = capture; current; current = current.previous) {
-    if (
-      current.host === capture.host &&
-      current.sourceApp === capture.sourceApp &&
-      current.event === capture.event
-    ) {
-      current.released = true;
-    }
-  }
-  while (activePopupCapture?.released) {
-    activePopupCapture = activePopupCapture.previous;
-  }
-}
-
-function isCaptureStillValid(capture) {
-  const sourceApp = capture?.sourceApp;
-  if (!sourceApp) return true;
-
-  const sourceElement = sourceApp.element;
-  const doc = sourceElement?.ownerDocument;
-  if (!sourceElement || !doc) return false;
-  if (sourceElement.hidden) return false;
-  if (doc !== capture.host?.element?.ownerDocument) return false;
-  if (!getManagedApplications(capture.host).has(sourceApp)) return false;
-
-  // Detached Foundry windows have their own Document. If focus moved to the
-  // main workspace while an async action was pending, do not steal its next
-  // unrelated ApplicationV2 render into this Tabbed host.
-  if (typeof doc.hasFocus === "function" && !doc.hasFocus()) return false;
-  return true;
-}
-
-function withPopupCaptureContext(targetHost, callback, sourceApp = null, event = null) {
-  if (!targetHost) return callback();
-
-  // A subclass action can call the base ApplicationV2 handler with the same
-  // event. Reuse only that event's scope, not another pending click from the
-  // same application.
-  for (let current = activePopupCapture; current; current = current.previous) {
-    if (
-      !current.released &&
-      current.persistent &&
-      current.host === targetHost &&
-      current.sourceApp === sourceApp &&
-      current.event === event
-    ) {
-      return callback();
-    }
-  }
-
-  const capture = {
+function setInteractionContext(targetHost, sourceApp, doc) {
+  if (!targetHost || !sourceApp || !doc) return;
+  activeInteractionContext = {
     host: targetHost,
-    sourceApp,
-    event,
-    persistent: true,
-    previous: activePopupCapture,
-    released: false
+    document: doc,
+    sourceApps: [sourceApp]
   };
-  activePopupCapture = capture;
-
-  let result;
-  try {
-    result = callback();
-  } catch (error) {
-    releasePopupCapture(capture);
-    throw error;
-  }
-
-  // Directory actions and other Foundry actions often await document creation
-  // before rendering the resulting sheet. Keep the origin context until that
-  // action settles so its first new ApplicationV2 can still be routed.
-  if (result && typeof result.then === "function") {
-    return Promise.resolve(result).finally(() => releasePopupCapture(capture));
-  }
-
-  releasePopupCapture(capture);
-  return result;
 }
 
-function unbindDocument(doc) {
+function clearInteractionContext(doc = null) {
+  if (!doc || activeInteractionContext?.document === doc) {
+    activeInteractionContext = null;
+  }
+}
+
+function getActiveInteractionContext() {
+  const context = activeInteractionContext;
+  if (!context) return null;
+
+  const { host, document: doc } = context;
+  if (!host?.rendered || !getTabbedHosts().includes(host)) {
+    clearInteractionContext(doc);
+    return null;
+  }
+  if (!doc || host.element?.ownerDocument !== doc) {
+    clearInteractionContext(doc);
+    return null;
+  }
+  if (typeof doc.hasFocus === "function" && !doc.hasFocus()) {
+    clearInteractionContext(doc);
+    return null;
+  }
+
+  const managed = getManagedApplications(host);
+  context.sourceApps = (context.sourceApps ?? []).filter(app =>
+    app?.rendered &&
+    app.element?.ownerDocument === doc &&
+    !app.element?.hidden &&
+    managed.has(app)
+  );
+  if (context.sourceApps.length === 0) {
+    clearInteractionContext(doc);
+    return null;
+  }
+  return context;
+}
+
+function rememberRoutedApplication(targetHost, app) {
+  const context = activeInteractionContext;
+  if (
+    !context ||
+    context.host !== targetHost ||
+    context.document !== app?.element?.ownerDocument
+  ) return;
+
+  context.sourceApps = [
+    app,
+    ...(context.sourceApps ?? []).filter(source => source !== app)
+  ];
+}
+
+function unbindHostFromDocument(targetHost, doc) {
   const binding = boundDocuments.get(doc);
-  if (!binding) return;
-  doc.removeEventListener("click", binding.listener, true);
+  if (!binding || !binding.hosts.has(targetHost)) return;
+
+  binding.hosts.delete(targetHost);
+  if (activeInteractionContext?.host === targetHost && activeInteractionContext.document === doc) {
+    clearInteractionContext(doc);
+  }
+  if (binding.hosts.size > 0) return;
+
+  for (const type of INTERACTION_EVENTS) {
+    doc.removeEventListener(type, binding.listener, true);
+  }
+  binding.view?.removeEventListener?.("blur", binding.onBlur);
   boundDocuments.delete(doc);
   for (const entry of documentBindings) {
     if (entry.doc === doc) {
@@ -175,39 +158,61 @@ function unbindDocument(doc) {
   }
 }
 
+function unbindDocument(doc) {
+  const binding = boundDocuments.get(doc);
+  if (!binding) return;
+  for (const targetHost of [...binding.hosts]) {
+    unbindHostFromDocument(targetHost, doc);
+  }
+}
+
 function bindHostDocument(targetHost, doc) {
   if (!targetHost || !doc) return;
-  for (const entry of [...documentBindings]) {
-    if (entry.binding.host === targetHost && entry.doc !== doc) unbindDocument(entry.doc);
-  }
-  if (boundDocuments.has(doc)) return;
 
+  // A detached host moves from the main workspace Document to its own
+  // Electron Document. Remove only this host from its former document; another
+  // Tabbed session may still be using that same document.
+  for (const entry of [...documentBindings]) {
+    if (entry.binding.hosts.has(targetHost) && entry.doc !== doc) {
+      unbindHostFromDocument(targetHost, entry.doc);
+    }
+  }
+
+  let binding = boundDocuments.get(doc);
+  if (binding) {
+    binding.hosts.add(targetHost);
+    return;
+  }
+
+  const hosts = new Set([targetHost]);
   const listener = (event) => {
-    const sourceApp = [...getManagedApplications(targetHost)].find(
-      app => app?.rendered && app.element?.ownerDocument === doc && app.element?.contains?.(event.target)
-    );
-    if (!sourceApp) return;
-    const capture = {
-      host: targetHost,
-      sourceApp,
-      event,
-      persistent: false,
-      previous: activePopupCapture,
-      released: false
-    };
-    activePopupCapture = capture;
-    // Keep generic DOM actions scoped to the current task. Foundry methods
-    // which return a Promise get a longer, promise-bound scope below.
-    const clearCapture = () => releasePopupCapture(capture);
-    if (typeof doc.defaultView?.setTimeout === "function") {
-      doc.defaultView.setTimeout(clearCapture, 0);
+    let origin = null;
+    for (const candidate of hosts) {
+      if (!candidate?.rendered || candidate.element?.ownerDocument !== doc) continue;
+      const sourceApp = findSourceApplication(candidate, doc, event);
+      if (sourceApp) {
+        origin = { host: candidate, sourceApp };
+        break;
+      }
+    }
+
+    if (origin) {
+      setInteractionContext(origin.host, origin.sourceApp, doc);
     } else {
-      Promise.resolve().then(clearCapture);
+      // Clicking the Tabbed titlebar/tab strip or another native element in the
+      // same window changes the interaction origin away from an application.
+      clearInteractionContext(doc);
     }
   };
 
-  doc.addEventListener("click", listener, true);
-  const binding = { host: targetHost, listener };
+  const view = doc.defaultView;
+  const onBlur = () => clearInteractionContext(doc);
+  for (const type of INTERACTION_EVENTS) {
+    doc.addEventListener(type, listener, true);
+  }
+  view?.addEventListener?.("blur", onBlur);
+
+  binding = { hosts, listener, view, onBlur };
   boundDocuments.set(doc, binding);
   documentBindings.add({ doc, binding });
 }
@@ -248,21 +253,21 @@ function renderApplicationInHost(app, targetHost, options, nativeRender) {
     return nativeRender();
   }
 
-  // An ApplicationV2 already owned by another parent or already rendered is
-  // not a new window. Preserve its native refresh/ownership behavior.
+  // Already-open applications and applications owned by another parent are
+  // refreshes/transfers, not new windows originating from this interaction.
   if (app.parent || app.rendered) return nativeRender();
 
-  // Dialogs, pickers, and small configuration windows should overlay the
-  // current Tabbed session. A normal document sheet (for example a Journal
-  // entry) is a new application and must become a real Tabbed tab.
+  // Document sheets and other ordinary applications become first-class tabs.
+  // Dialogs and known transient utility windows remain overlays in the same
+  // host, above the currently active tab.
   if (!isOverlayApplication(app)) {
-    // The host's adoption flow calls the same ApplicationV2#render method
-    // that is wrapped below. Mark this instance before starting that flow so
-    // it cannot be mistaken for another new app while renderChild runs.
     popupRenderBypass.add(app);
-    return Promise.resolve(targetHost.adopt(app, options)).finally(() => {
-      popupRenderBypass.delete(app);
-    });
+    return Promise.resolve(targetHost.adopt(app, options))
+      .then(result => {
+        rememberRoutedApplication(targetHost, app);
+        return result;
+      })
+      .finally(() => popupRenderBypass.delete(app));
   }
 
   return targetHost._enqueueTransition(async () => {
@@ -274,6 +279,7 @@ function renderApplicationInHost(app, targetHost, options, nativeRender) {
     try {
       await targetHost.renderChild(app, options);
       app.element?.classList.add(POPUP_CLASS);
+      rememberRoutedApplication(targetHost, app);
       targetHost.bringToFront();
       return app;
     } catch (error) {
@@ -292,135 +298,42 @@ function installPopupCapture() {
   }
 
   try {
+    // This is the single global routing point. The origin comes from document
+    // input/focus events, so it survives arbitrary Promise chains and does not
+    // depend on whether the source is CombatTracker, a directory, a system UI,
+    // or a third-party ApplicationV2.
     libWrapper.register(
       MODULE_ID,
       "foundry.applications.api.ApplicationV2.prototype.render",
       function (wrapped, options = {}, legacyOptions = {}) {
-        let capture = activePopupCapture;
-        while (capture?.released) capture = capture.previous;
-        activePopupCapture = capture;
-
+        const origin = getActiveInteractionContext();
         if (
-          !capture ||
-          !capture.host?.rendered ||
-          !getTabbedHosts().includes(capture.host) ||
-          this === capture.host ||
+          !origin ||
+          this === origin.host ||
           this.parent ||
-          this.rendered
+          this.rendered ||
+          popupRenderBypass.has(this)
         ) {
           return wrapped(options, legacyOptions);
         }
 
-        if (!isCaptureStillValid(capture)) {
-          // Keep an async action's scope alive until its own Promise settles.
-          // It may still create the intended app after the user returns focus
-          // to the originating Tabbed window.
-          return wrapped(options, legacyOptions);
-        }
-
-        // Do not consume context for an existing or already-parented app. Only
-        // a genuinely new, standalone ApplicationV2 counts as the pop-up
-        // created by this interaction.
-        consumePopupCapture(capture);
         const renderOptions = normalizeRenderOptions(options, legacyOptions);
-        return renderApplicationInHost(this, capture.host, renderOptions, () => wrapped(options, legacyOptions));
+        return renderApplicationInHost(
+          this,
+          origin.host,
+          renderOptions,
+          () => wrapped(options, legacyOptions)
+        );
       },
       "MIXED"
     );
     popupCaptureInstalled = true;
   } catch (error) {
-    console.error("[" + MODULE_ID + "] Não foi possível instalar a captura de DialogV2; o comportamento nativo foi preservado.", error);
+    console.error("[" + MODULE_ID + "] Não foi possível instalar a captura global de ApplicationV2; o comportamento nativo foi preservado.", error);
     return false;
   }
 
-  const actionTargets = [
-    "foundry.applications.api.ApplicationV2.prototype._onClickAction",
-    "foundry.applications.sidebar.tabs.CombatTracker.prototype._onClickAction",
-    "foundry.applications.sidebar.DocumentDirectory.prototype._onClickAction"
-  ];
-  for (const target of actionTargets) {
-    try {
-      libWrapper.register(
-        MODULE_ID,
-        target,
-        function (wrapped, event, actionTarget, ...args) {
-          const doc = this?.element?.ownerDocument ?? event?.target?.ownerDocument;
-          const targetHost = findHostForApplication(this, doc);
-          return withPopupCaptureContext(
-            targetHost,
-            () => wrapped(event, actionTarget, ...args),
-            this,
-            event
-          );
-        },
-        "WRAPPER"
-      );
-    } catch (error) {
-      console.warn("[" + MODULE_ID + "] Não foi possível adicionar captura assíncrona ao método " + target + "; a captura por clique continua ativa.", error);
-    }
-  }
-
-  const directoryTargets = [
-    "foundry.applications.sidebar.DocumentDirectory.prototype._onCreateEntry",
-    "foundry.applications.sidebar.DocumentDirectory.prototype._onCreateFolder",
-    "foundry.applications.sidebar.DocumentDirectory.prototype._onClickEntry"
-  ];
-  for (const target of directoryTargets) {
-    try {
-      libWrapper.register(
-        MODULE_ID,
-        target,
-        function (wrapped, event, button, ...args) {
-          const doc = this?.element?.ownerDocument ?? button?.ownerDocument ?? event?.currentTarget?.ownerDocument;
-          const targetHost = findHostForApplication(this, doc);
-          return withPopupCaptureContext(targetHost, () => wrapped(event, button, ...args), this, event);
-        },
-        "WRAPPER"
-      );
-    } catch (error) {
-      console.warn("[" + MODULE_ID + "] Não foi possível adicionar contexto ao método " + target + "; a captura por clique continua ativa.", error);
-    }
-  }
-
-  const Combat = foundry.documents?.Combat;
-  if (typeof Combat?.prototype?.endCombat === "function") {
-    try {
-      libWrapper.register(
-        MODULE_ID,
-        "foundry.documents.Combat.prototype.endCombat",
-        function (wrapped, ...args) {
-          const origin = findHostForCombat(this);
-          if (!origin) return wrapped(...args);
-
-          // Reuse an already-persistent scope from this same tracker action.
-          // Otherwise create a promise-bound scope directly around endCombat,
-          // which also covers confirmations opened through context menus.
-          for (let current = activePopupCapture; current; current = current.previous) {
-            if (
-              !current.released &&
-              current.persistent &&
-              current.host === origin.host &&
-              current.sourceApp === origin.sourceApp
-            ) {
-              return wrapped(...args);
-            }
-          }
-
-          return withPopupCaptureContext(
-            origin.host,
-            () => wrapped(...args),
-            origin.sourceApp,
-            null
-          );
-        },
-        "WRAPPER"
-      );
-    } catch (error) {
-      console.warn("[" + MODULE_ID + "] Não foi possível adicionar captura direta ao método Combat.endCombat().", error);
-    }
-  }
-
-  console.info("[" + MODULE_ID + "] Captura contextual de pop-ups ApplicationV2 instalada.");
+  console.info("[" + MODULE_ID + "] Captura global de novas aplicações ApplicationV2 instalada.");
   return true;
 }
 

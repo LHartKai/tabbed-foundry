@@ -847,6 +847,49 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
   );
   const firstMacroHost = await api.openSession(macroSnapshot, "Sessão de teste");
   const secondMacroHost = await api.openSession(macroSnapshot, "Sessão de teste");
+  // Divider resize should measure the split once at pointerdown, then reuse
+  // that measurement for every pointermove in the same resize interaction.
+  const previousHostElement = firstMacroHost.element;
+  const pointerListeners = new Map();
+  const fakeView = {
+    addEventListener(type, callback) {
+      pointerListeners.set(type, callback);
+    },
+    removeEventListener(type, callback) {
+      if (pointerListeners.get(type) === callback) pointerListeners.delete(type);
+    },
+    requestAnimationFrame() {
+      return 101;
+    },
+    cancelAnimationFrame() {}
+  };
+  firstMacroHost.element = { ownerDocument: { defaultView: fakeView } };
+  let splitGeometryReads = 0;
+  const resizeSplit = {
+    getBoundingClientRect() {
+      splitGeometryReads += 1;
+      return { left: 10, top: 20, width: 1000, height: 500 };
+    }
+  };
+  const resizeFirst = { style: {} };
+  const resizeSecond = { style: {} };
+  const resizeNode = { direction: "horizontal", ratio: 0.5 };
+  firstMacroHost._startDividerResize({
+    button: 0,
+    pointerId: 7,
+    currentTarget: {},
+    clientX: 260,
+    preventDefault() {}
+  }, resizeNode, resizeSplit, resizeFirst, resizeSecond);
+  assert.equal(splitGeometryReads, 1, "divider bounds are measured once when resizing starts");
+  pointerListeners.get("pointermove")({ clientX: 610, clientY: 20 });
+  assert.equal(splitGeometryReads, 1, "pointermove reuses the initial divider measurement");
+  assert.equal(resizeNode.ratio, 0.6, "divider resizing preserves the expected horizontal ratio");
+  assert.equal(resizeFirst.style.flex, "0.6 1 0px");
+  assert.equal(resizeSecond.style.flex, "0.4 1 0px");
+  firstMacroHost._stopDividerResize();
+  firstMacroHost._removeLayoutObservers();
+  firstMacroHost.element = previousHostElement;
   const firstMacroChild = [...firstMacroHost._tabbedApps.values()][0];
   const secondMacroChild = [...secondMacroHost._tabbedApps.values()][0];
 

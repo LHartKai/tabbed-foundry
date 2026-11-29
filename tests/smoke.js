@@ -873,7 +873,9 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
   assert.ok(macroButton, "the Tabbed frame exposes a button to create a session macro");
   assert.equal(macroButton.label, "Criar macro desta sessão");
   assert.equal(typeof macroButton.onClick, "undefined", "frame buttons rely on ApplicationV2 action dispatch");
-  const invokeMacroButton = (event = {}) => firstMacroHost._onClickAction(event, {
+  const macroAction = firstMacroHost.constructor.DEFAULT_OPTIONS.actions[macroButton.action];
+  assert.equal(typeof macroAction, "function", "the frame action is registered in ApplicationV2 DEFAULT_OPTIONS");
+  const invokeMacroButton = (event = {}) => macroAction.call(firstMacroHost, event, {
     dataset: { action: macroButton.action }
   });
 

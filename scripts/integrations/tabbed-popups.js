@@ -136,8 +136,8 @@ function installPopupCapture() {
         if (!capture || !capture.host?.rendered || !getTabbedHost() || this === capture.host) {
           return wrapped(options, legacyOptions);
         }
-        // Consume the context on the first dialog only. This prevents a long
-        // async create flow from capturing unrelated dialogs opened afterward.
+        // Consume the current call context on its first dialog. Later dialogs
+        // must not inherit it from this interaction.
         if (activePopupCapture === capture) activePopupCapture = capture.previous;
         const renderOptions = normalizeRenderOptions(options, legacyOptions);
         return renderPopupInHost(this, capture.host, renderOptions, () => wrapped(options, legacyOptions));

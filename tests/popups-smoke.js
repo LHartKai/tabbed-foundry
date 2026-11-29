@@ -204,7 +204,7 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
     callback(secondHost, { ownerDocument: doc });
   }
 
-  for (const type of ["pointerdown", "click", "contextmenu", "keydown", "focusin", "submit", "change"]) {
+  for (const type of ["pointerdown", "pointerup", "click", "dblclick", "contextmenu", "keydown", "keyup", "focusin", "submit", "change", "dragstart", "drop"]) {
     assert.ok(firstDocument.listeners.has(type), "the global interaction listener observes " + type);
   }
 

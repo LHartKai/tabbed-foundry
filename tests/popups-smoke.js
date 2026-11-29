@@ -129,6 +129,7 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
   assert.ok(!registrations.some(entry => entry.target === "foundry.applications.api.DialogV2.prototype.render"), "the inherited DialogV2 render is not wrapped twice");
   assert.ok(registrations.some(entry => entry.target.endsWith("DocumentDirectory.prototype._onCreateEntry")), "directory create actions receive a scoped context");
   assert.ok(registrations.some(entry => entry.target.endsWith("DocumentDirectory.prototype._onCreateFolder")), "directory folder actions receive a scoped context");
+  assert.ok(registrations.some(entry => entry.target.endsWith("DocumentDirectory.prototype._onClickEntry")), "opening an existing directory entry receives a scoped context");
 
   for (const callback of hooks.get("renderApplicationV2") ?? []) {
     callback(host, { ownerDocument: doc });
@@ -176,6 +177,27 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
   assert.equal(filePicker.element.classList.contains("tabbed-foundry-popup"), true);
   assert.equal(filePicker.renderOptions.force, true);
   assert.equal(host.frontCalls, 2, "the host is raised after each captured pop-up");
+
+  // A pop-up already adopted by the host must itself be recognized as the
+  // source of a later interaction, so second-level pop-ups stay in Tabbed too.
+  const nestedTarget = {};
+  filePicker.element.contains = value => value === nestedTarget;
+  click.callback({ target: nestedTarget });
+  const nestedDialog = new DialogV2();
+  nestedDialog.id = "nested-popup-dialog";
+  const nestedResult = await applicationRegistration.fn.call(
+    nestedDialog,
+    async function (options) {
+      this.rendered = true;
+      this.renderOptions = options;
+      return this;
+    },
+    { force: true }
+  );
+  assert.equal(nestedResult, nestedDialog);
+  assert.equal(nestedDialog.parent, host, "a pop-up opened from another managed pop-up stays in Tabbed");
+  assert.equal(host.children.get(nestedDialog.id), nestedDialog);
+  assert.equal(host.frontCalls, 3);
 
   // A pre-existing ApplicationV2 instance is not re-parented just because its
   // render method is called from a click inside a Tabbed child.
@@ -276,34 +298,49 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
   assert.equal(childDirectoryCalls, 0, "the native render is bypassed for a managed Tabbed child");
   assert.equal(childDirectoryDialog.parent, host, "dialogs from managed directory children are captured");
 
-  // A directory action may return a promise that remains pending. Its global
-  // capture context must still be released synchronously, otherwise dialogs
-  // from unrelated Foundry UI can be moved into Tabbed while it is pending.
+  // Directory actions can finish asynchronous document work before they
+  // create the new sheet. The host context must survive that await and route
+  // the first new ApplicationV2 into the same Tabbed window.
   let resolveDirectoryOperation;
   const pendingDirectoryOperation = new Promise(resolve => {
     resolveDirectoryOperation = resolve;
   });
+  const delayedJournalSheet = new DialogV2();
+  delayedJournalSheet.id = "delayed-journal-sheet";
   const directoryOperation = directoryEntryRegistration.fn.call(
     child,
-    () => pendingDirectoryOperation,
+    async () => {
+      await pendingDirectoryOperation;
+      return applicationRegistration.fn.call(
+        delayedJournalSheet,
+        async function (options) {
+          this.rendered = true;
+          this.renderOptions = options;
+          return this;
+        },
+        { force: true }
+      );
+    },
     { type: "click" },
     { ownerDocument: doc }
   );
 
-  const unrelatedDialog = new DialogV2();
-  let unrelatedNativeCalls = 0;
-  await applicationRegistration.fn.call(unrelatedDialog, async function () {
-    unrelatedNativeCalls += 1;
+  await Promise.resolve();
+  resolveDirectoryOperation();
+  const delayedResult = await directoryOperation;
+  assert.equal(delayedResult, delayedJournalSheet);
+  assert.equal(delayedJournalSheet.parent, host, "a sheet rendered after async directory work is captured");
+  assert.equal(host.children.get(delayedJournalSheet.id), delayedJournalSheet);
+
+  // Once the action and its capture scope have completed, standalone Foundry
+  // applications must keep their native rendering behavior.
+  const standalone = new DialogV2();
+  let standaloneNativeCalls = 0;
+  await applicationRegistration.fn.call(standalone, async function () {
+    standaloneNativeCalls += 1;
     return this;
   }, {});
-  assert.equal(
-    unrelatedNativeCalls,
-    1,
-    "an unrelated dialog stays in the native Foundry window while an async directory operation is pending"
-  );
-
-  resolveDirectoryOperation();
-  await directoryOperation;
+  assert.equal(standaloneNativeCalls, 1, "applications outside an active Tabbed action remain native");
 
   console.log("Tabbed Foundry popup smoke tests passed.");
 })().catch(error => {

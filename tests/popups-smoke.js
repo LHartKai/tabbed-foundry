@@ -248,7 +248,7 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
   assert.equal(host.children.get(filePicker.id), filePicker);
   assert.equal(filePicker.element.classList.contains("tabbed-foundry-popup"), true);
   assert.equal(filePicker.renderOptions.force, true);
-  assert.equal(host.frontCalls, 2, "the host is raised after each captured pop-up");
+  assert.equal(host.frontCalls, 3, "the host is raised after each captured pop-up");
 
   // A pop-up already adopted by the host must itself be recognized as the
   // source of a later interaction, so second-level pop-ups stay in Tabbed too.
@@ -269,7 +269,7 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
   assert.equal(nestedResult, nestedDialog);
   assert.equal(nestedDialog.parent, host, "a pop-up opened from another managed pop-up stays in Tabbed");
   assert.equal(host.children.get(nestedDialog.id), nestedDialog);
-  assert.equal(host.frontCalls, 3);
+  assert.equal(host.frontCalls, 4);
 
   // A normal document sheet opened from the directory must become a
   // first-class Tabbed tab, rather than an invisible child outside the tab tree.

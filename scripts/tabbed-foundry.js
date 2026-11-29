@@ -1469,11 +1469,21 @@ class TabbedFoundryHost extends HandlebarsApplication {
     const root = this.element;
     if (!root) return;
 
+    // Read every pane's geometry before writing styles to any child. Mixing
+    // getBoundingClientRect() calls with style updates across panes can force
+    // the browser to synchronously recalculate layout more than once.
+    const paneLayouts = [];
     this._forEachPane(this._layoutTree, (pane) => {
       const content = this._paneContentElements.get(pane.id);
       if (!content) return;
-      const bounds = content.getBoundingClientRect();
+      paneLayouts.push({
+        pane,
+        bounds: content.getBoundingClientRect()
+      });
+    });
 
+    // Geometry reads are complete; apply the measured bounds in a write phase.
+    for (const { pane, bounds } of paneLayouts) {
       for (const appId of pane.tabs) {
         if (this._detachingApps.has(appId)) continue;
         const app = this._tabbedApps.get(appId);
@@ -1490,7 +1500,7 @@ class TabbedFoundryHost extends HandlebarsApplication {
         child.style.setProperty("height", bounds.height + "px", "important");
         child.style.setProperty("z-index", "99999", "important");
       }
-    });
+    }
   }
 
   _renderWorkspace() {

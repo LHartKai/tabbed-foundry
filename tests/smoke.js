@@ -18,9 +18,14 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
   ]);
 
   class ApplicationV2 {
+    static _instances = new Set();
+    static instances() {
+      return this._instances.values();
+    }
     constructor() {
       this.children = new Map();
       this.rendered = false;
+      ApplicationV2._instances.add(this);
     }
     async render(options = {}) {
       this.rendered = true;
@@ -68,6 +73,7 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
         }
       }
     },
+    CONFIG: { ui: {} },
     Hooks: {
       once(name, callback) {
         if (!hooks.has(name)) hooks.set(name, []);
@@ -134,6 +140,358 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
   // The wrapper must be registered through libWrapper without replacing the
   // ApplicationV2 prototype method directly.
   const env = await boot();
+
+  const enumeratedApp = new env.ApplicationV2();
+  assert.ok(
+    env.context.getOpenApplications().includes(enumeratedApp),
+    "open applications are discovered through ApplicationV2.instances()"
+  );
+  assert.equal(
+    env.context.getApplicationDocumentUuid({ document: { uuid: "Actor.restore-test" } }),
+    "Actor.restore-test",
+    "document-backed applications expose a stable document UUID"
+  );
+
+  class PersistentSheet extends env.ApplicationV2 {}
+  const persistentSheet = new PersistentSheet();
+  persistentSheet.id = "runtime-sheet-42";
+  persistentSheet.options = { id: "ActorSheet", uniqueId: "primary" };
+  persistentSheet.document = { uuid: "Actor.persistent-test" };
+  const sheetIdentity = env.context.getApplicationIdentity(persistentSheet);
+  assert.equal(sheetIdentity.key, "document:Actor.persistent-test:PersistentSheet:");
+  assert.equal(sheetIdentity.documentUuid, "Actor.persistent-test");
+  assert.equal(sheetIdentity.configuredId, "ActorSheet");
+  assert.equal(sheetIdentity.uniqueId, "primary");
+  assert.equal(env.context.applicationMatchesIdentity(persistentSheet, sheetIdentity), true);
+
+  class EnhancedJournalIdentityApp extends env.ApplicationV2 {}
+  const mejIdentityApp = new EnhancedJournalIdentityApp();
+  mejIdentityApp.id = "MonksEnhancedJournal";
+  const mejIdentity = env.context.getApplicationIdentity(mejIdentityApp);
+  assert.equal(mejIdentity.moduleId, "monks-enhanced-journal");
+  assert.equal(mejIdentity.key, "module:monks-enhanced-journal:EnhancedJournalIdentityApp::");
+  assert.equal(env.context.applicationMatchesIdentity(mejIdentityApp, mejIdentity), true);
+
+  const legacyIdentity = env.context.getRecordIdentity({
+    id: "old-runtime-id",
+    className: "PersistentSheet",
+    configId: "ActorSheet",
+    documentUuid: null
+  });
+  assert.equal(legacyIdentity.key, "runtime:old-runtime-id");
+  assert.equal(legacyIdentity.configuredId, "ActorSheet");
+
+  const documentSheet = new env.ApplicationV2();
+  documentSheet.document = { uuid: "Actor.restore-test" };
+  env.context.fromUuid = async uuid => (
+    uuid === "Actor.restore-test" ? { sheet: documentSheet } : null
+  );
+  assert.equal(
+    await env.context.reopenDocumentSheet({
+      documentUuid: "Actor.restore-test",
+      className: "ApplicationV2"
+    }),
+    documentSheet,
+    "a saved document sheet can be resolved again after a reload"
+  );
+  assert.equal(
+    await env.context.reopenDocumentSheet({
+      documentUuid: "Actor.restore-test",
+      className: "DifferentApplication"
+    }),
+    null,
+    "restoration does not substitute a different sheet class"
+  );
+
+  class PainelInvestigacao extends env.ApplicationV2 {}
+  class PainelAcaoApp extends env.ApplicationV2 {}
+  let investigationPanel;
+  let actionPanel;
+  env.context.game.op2 = {
+    painelInvestigacao() {
+      investigationPanel = new PainelInvestigacao();
+      return investigationPanel;
+    },
+    painelAcao() {
+      actionPanel = new PainelAcaoApp();
+      return actionPanel;
+    }
+  };
+  assert.equal(
+    await env.context.reopenKnownApplication({ className: "PainelInvestigacao", title: "Painel de investigação" }),
+    investigationPanel,
+    "the Ordem Paranormal investigation panel is reopened through its public system API"
+  );
+  assert.equal(investigationPanel.rendered, true);
+  assert.equal(
+    await env.context.reopenKnownApplication({ className: "PainelAcaoApp", title: "Cena de ação" }),
+    actionPanel,
+    "the Ordem Paranormal action panel is reopened through its public system API"
+  );
+  assert.equal(actionPanel.rendered, true);
+
+  class EnhancedJournal extends env.ApplicationV2 {
+    constructor(document) {
+      super();
+      this.document = document;
+    }
+  }
+  const persistedMejTabs = [
+    { id: "mej-tab-1", entityId: "JournalEntry.one", active: false, history: ["JournalEntry.one"] },
+    { id: "mej-tab-2", entityId: "JournalEntry.two", active: true, history: ["JournalEntry.two", "JournalEntry.previous"] }
+  ];
+  const mej = {
+    journal: null,
+    openArguments: null,
+    async openJournalEntry(...args) {
+      this.openArguments = args;
+      this.journal = new EnhancedJournal(undefined);
+      this.journal.tabs = persistedMejTabs;
+      this.journal.rendered = true;
+      return true;
+    }
+  };
+  env.context.game.MonksEnhancedJournal = mej;
+  env.context.fromUuid = async () => {
+    throw new Error("MEJ restoration must not resolve or navigate to the previously active document");
+  };
+  assert.equal(
+    await env.context.reopenKnownApplication({
+      className: "EnhancedJournal",
+      documentUuid: "JournalEntry.two",
+      title: "Monk's Enhanced Journal"
+    }),
+    mej.journal,
+    "Monk's Enhanced Journal is reopened through its singleton API"
+  );
+  assert.deepEqual(mej.openArguments, [], "MEJ is reopened without a document argument so its own persisted active tab is preserved");
+  assert.equal(mej.journal.document, undefined, "Tabbed does not inject a document into the MEJ singleton during restoration");
+  assert.equal(mej.journal.tabs, persistedMejTabs, "MEJ retains ownership of its persisted internal tab list");
+
+  class ActorDirectory extends env.ApplicationV2 {
+    constructor() {
+      super();
+      this.id = "actors";
+      this.tabName = "actors";
+      this.isPopout = false;
+    }
+    async renderPopout() {
+      const popout = new ActorDirectory();
+      popout.id = "actors-popout";
+      popout.isPopout = true;
+      popout.rendered = true;
+      return popout;
+    }
+  }
+  class PlaylistDirectory extends env.ApplicationV2 {
+    constructor() {
+      super();
+      this.id = "playlists";
+      this.tabName = "playlists";
+      this.isPopout = false;
+    }
+    async renderPopout() {
+      const popout = new PlaylistDirectory();
+      popout.id = "playlists-popout";
+      popout.isPopout = true;
+      popout.rendered = true;
+      return popout;
+    }
+  }
+  const actorTab = new ActorDirectory();
+  const playlistTab = new PlaylistDirectory();
+  // Foundry v14 exposes rendered directory instances through ApplicationV2.instances().
+  // They are not guaranteed to be stored in Sidebar.children.
+  env.context.ui.sidebar = new env.ApplicationV2();
+  env.context.ui.sidebar.popouts = {};
+  const actorPopout = await env.context.reopenKnownApplication({
+    className: "ActorDirectory",
+    title: "Actor Directory"
+  });
+  assert.equal(
+    actorPopout.id,
+    "actors-popout",
+    "the Actor Directory popout is recreated through the sidebar tab"
+  );
+  assert.equal(
+    (await env.context.reopenKnownApplication({ className: "PlaylistDirectory", title: "Playlist Directory" })).id,
+    "playlists-popout",
+    "the Playlist Directory popout is recreated through the ui.playlists sidebar tab"
+  );
+  assert.equal(actorTab.rendered, false, "the original Actor Directory tab remains in the sidebar");
+  assert.equal(playlistTab.rendered, false, "the original Playlist Directory tab remains in the sidebar");
+
+  // If a directory instance is not present in the instance registry yet,
+  // CONFIG.ui provides the native v14 class needed to create a popout source.
+  env.ApplicationV2._instances.delete(actorTab);
+  env.ApplicationV2._instances.delete(actorPopout);
+  env.context.CONFIG.ui.actors = ActorDirectory;
+  const fallbackDirectory = await env.context.reopenKnownApplication({
+    className: "ActorDirectory",
+    title: "Actor Directory"
+  });
+  assert.equal(fallbackDirectory.id, "actors-popout", "CONFIG.ui.actors is used when no rendered directory instance exists");
+
+  // Foundry v14 AbstractSidebarTab subclasses must restore through the native
+  // sidebar tab's renderPopout API, including directories and Settings.
+  class ItemDirectory extends env.ApplicationV2 {
+    constructor() {
+      super();
+      this.id = "items";
+      this.tabName = "items";
+      this.isPopout = false;
+      this.options = { id: "{id}", uniqueId: "items" };
+    }
+    async renderPopout() {
+      const popout = new ItemDirectory();
+      popout.id = "items-popout";
+      popout.isPopout = true;
+      popout.options = { id: "{id}", uniqueId: "items" };
+      popout.rendered = true;
+      return popout;
+    }
+  }
+  class SceneDirectory extends env.ApplicationV2 {
+    constructor() {
+      super();
+      this.id = "scenes";
+      this.tabName = "scenes";
+      this.isPopout = false;
+      this.options = { id: "{id}", uniqueId: "scenes" };
+    }
+    async renderPopout() {
+      const popout = new SceneDirectory();
+      popout.id = "scenes-popout";
+      popout.isPopout = true;
+      popout.options = { id: "{id}", uniqueId: "scenes" };
+      popout.rendered = true;
+      return popout;
+    }
+  }
+  class Settings extends env.ApplicationV2 {
+    constructor() {
+      super();
+      this.id = "settings";
+      this.tabName = "settings";
+      this.isPopout = false;
+      this.options = { id: "{id}", uniqueId: "settings" };
+    }
+    async renderPopout() {
+      const popout = new Settings();
+      popout.id = "settings-popout";
+      popout.isPopout = true;
+      popout.options = { id: "{id}", uniqueId: "settings" };
+      popout.rendered = true;
+      return popout;
+    }
+  }
+
+  env.context.CONFIG.ui.items = ItemDirectory;
+  env.context.CONFIG.ui.scenes = SceneDirectory;
+  env.context.CONFIG.ui.settings = Settings;
+
+  const itemTab = new ItemDirectory();
+  const sceneTab = new SceneDirectory();
+  const settingsTab = new Settings();
+
+  const savedSidebarRecords = [
+    {
+      id: "items-popout",
+      className: "ItemDirectory",
+      title: "Item Directory",
+      configId: "items-popout",
+      identity: {
+        key: "application:ItemDirectory:items-popout:items",
+        moduleId: null,
+        className: "ItemDirectory",
+        configuredId: "items-popout",
+        uniqueId: "items",
+        documentUuid: null
+      }
+    },
+    {
+      id: "scenes-popout",
+      className: "SceneDirectory",
+      title: "Scene Directory",
+      configId: "scenes-popout",
+      identity: {
+        key: "application:SceneDirectory:scenes-popout:scenes",
+        moduleId: null,
+        className: "SceneDirectory",
+        configuredId: "scenes-popout",
+        uniqueId: "scenes",
+        documentUuid: null
+      }
+    },
+    {
+      id: "settings-popout",
+      className: "Settings",
+      title: "Settings",
+      configId: "settings-popout",
+      identity: {
+        key: "application:Settings:settings-popout:settings",
+        moduleId: null,
+        className: "Settings",
+        configuredId: "settings-popout",
+        uniqueId: "settings",
+        documentUuid: null
+      }
+    }
+  ];
+
+  for (const record of savedSidebarRecords) {
+    const baseTab = {
+      ItemDirectory: itemTab,
+      SceneDirectory: sceneTab,
+      Settings: settingsTab
+    }[record.className];
+
+    assert.equal(
+      env.context.applicationMatchesIdentity(baseTab, record.identity),
+      false,
+      "a native in-sidebar tab must not be mistaken for its saved popout"
+    );
+
+    const restoredPopout = await env.context.reopenKnownApplication(record);
+    assert.equal(restoredPopout.id, record.id);
+    assert.equal(restoredPopout.isPopout, true);
+    assert.equal(
+      env.context.applicationMatchesIdentity(restoredPopout, record.identity),
+      true,
+      record.className + " popouts match their saved identity even when options.id is the Foundry template"
+    );
+  }
+
+  assert.equal(itemTab.rendered, false, "the native Item Directory tab remains separate from its popout");
+  assert.equal(sceneTab.rendered, false, "the native Scene Directory tab remains separate from its popout");
+  assert.equal(settingsTab.rendered, false, "the native Settings tab remains separate from its popout");
+
+  const legacySheet = new env.ApplicationV2();
+  legacySheet.document = { uuid: "Actor.legacy-test" };
+  const legacyDocument = { name: "Legacy actor", sheet: legacySheet };
+  env.context.game.collections = new Map([["actors", [legacyDocument]]]);
+  assert.equal(
+    await env.context.reopenDocumentSheet({
+      documentUuid: null,
+      className: "ApplicationV2",
+      title: "Legacy actor"
+    }),
+    legacySheet,
+    "a legacy saved tab can migrate from a unique world-document name and sheet class"
+  );
+
+  const duplicateLegacyDocument = { name: "Legacy actor", sheet: new env.ApplicationV2() };
+  env.context.game.collections = new Map([["actors", [legacyDocument, duplicateLegacyDocument]]]);
+  assert.equal(
+    await env.context.reopenDocumentSheet({
+      documentUuid: null,
+      className: "ApplicationV2",
+      title: "Legacy actor"
+    }),
+    null,
+    "legacy migration does not guess when multiple documents share the same title and sheet class"
+  );
+
   assert.equal(env.registrations.length, 2, "detach and attach lifecycle wrappers are registered");
   assert.equal(env.registrations[0].packageId, "tabbed-foundry");
   assert.equal(
@@ -204,6 +562,28 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
   assert.match(source, /_enqueueTransition\(operation\)/, "state transitions are serialized");
   assert.match(source, /await existingHost\._transitionQueue/, "new captures wait for an active return transition");
   assert.match(source, /_layoutFrameView/, "animation frames are cancelled against their originating Electron view");
+  assert.match(source, /SETTING_LAYOUT_STATE/, "the workspace layout has a persistent client setting");
+  assert.match(source, /game\.settings\.set\(MODULE_ID, SETTING_LAYOUT_STATE, snapshot\)/, "layout changes are saved as they happen");
+  assert.match(source, /async restorePersistedLayout\(\)/, "the saved workspace layout is restored on startup");
+  assert.match(source, /documentUuid: getApplicationDocumentUuid\(app\)/, "document UUIDs are persisted for document-backed applications");
+  assert.match(source, /identity: getApplicationIdentity\(app\)/, "persistent application identity is saved alongside legacy layout metadata");
+  assert.match(source, /applicationMatchesIdentity\(app, identity\)/, "restoration matches applications through persistent identity");
+  assert.match(source, /identityMatches.length === 1/, "ambiguous identity matches are not guessed");
+
+  assert.match(source, /await reopenDocumentSheet\(record\)/, "document-backed applications are recreated from saved UUIDs");
+  assert.match(source, /restorePendingApplication\(app\)/, "applications created after startup can rejoin their saved tabs");
+  assert.match(source, /PainelInvestigacao: game\.op2\?\.painelInvestigacao/, "the Ordem Paranormal investigation panel uses its public reopen function");
+  assert.match(source, /PainelAcaoApp: game\.op2\?\.painelAcao/, "the Ordem Paranormal action panel uses its public reopen function");
+  assert.match(source, /mej\.openJournalEntry\(\)/, "Monk's Enhanced Journal reopens without changing its active internal tab");
+  assert.match(source, /getOpenApplications\(\)[\s\S]*?app\.isPopout !== true/, "sidebar popout restoration locates the original tab among ApplicationV2 instances");
+  assert.match(source, /CONFIG\.ui\?\.\[tabName\]/, "sidebar popout restoration can fall back to the Foundry v14 core class registry");
+  assert.match(source, /await tab\.renderPopout\(\)/, "core sidebar popouts are restored through the native sidebar API");
+  assert.match(source, /matchingSidebarPopout/, "sidebar popouts can match stable tab identity when options.id differs");
+  assert.match(source, /isRegisteredSidebarPopout/, "registered sidebar popouts are distinguished from their native in-sidebar tabs");
+  assert.match(source, /async openHost\(\)/, "the public API can reopen a closed Tabbed host");
+  assert.match(source, /target\.restorePendingApplication\(app\)/, "intercepted popouts retain their original saved pane");
+  assert.match(source, /isDirectoryPopout[\s\S]*?app\.isPopout === true/, "native directory tabs are not mistaken for saved popout windows");
+  assert.match(source, /directoryMatches\.length === 1/, "a recreated directory popout is mapped to its unique saved pane by class");
   assert.match(
     source,
     /if \(this\._detachingApps\.has\(app\.id\)\) return;/,
@@ -216,6 +596,12 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
   );
   assert.ok(source.includes("await attachApplicationToMainWorkspace(app)"), "reattachment moves the selected app directly to the main workspace");
   assert.doesNotMatch(source, /makeItem\("Voltar para o Foundry"/, "the tab context menu no longer offers the return-to-Foundry action");
+  assert.match(source, /dragHandle\.draggable = true/, "the title of a standalone detached app is the drag source");
+  assert.match(source, /_hasTabbedFoundryDrag\(event\)/, "external cross-window drags are accepted before DataTransfer payloads can be read");
+  assert.match(source, /setData\("application\/x-tabbed-foundry-app", app\.id\)/, "detached app drags carry the ApplicationV2 id");
+  assert.match(source, /this\._adoptDraggedApplication\(draggedId, node\.id, appId\)/, "dropping on an existing tab adopts the external app into this host");
+  assert.match(source, /this\._adoptDraggedApplication\(draggedId, node\.id\)/, "dropping on the empty tab strip adopts the external app into this host");
+  assert.doesNotMatch(source, /_workspaceReturnDropTarget|_setupWorkspaceReturnDropTarget/, "dragging into Tabbed does not target the Foundry-native sidebar");
   assert.doesNotMatch(source, /MODO DE SEGURANÇA|temporariamente suspenso/, "emergency safe mode is removed");
   assert.doesNotMatch(source, /ApplicationV2\.prototype\.detachWindow\s*=/, "direct prototype monkey-patching stays removed");
 

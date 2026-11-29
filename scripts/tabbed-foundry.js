@@ -1,5 +1,6 @@
 const MODULE_ID = "tabbed-foundry";
 const SETTING_AUTO_GROUP = "autoGrouping";
+const SETTING_LAYOUT_STATE = "layoutState";
 
 const { ApplicationV2, HandlebarsApplicationMixin } = foundry.applications.api;
 const HandlebarsApplication = HandlebarsApplicationMixin(ApplicationV2);
@@ -12,6 +13,367 @@ const pendingCaptures = new WeakMap();
 const detachedFromTabbedApps = new WeakSet();
 const patchedMejCloseRoots = new WeakSet();
 let attachInterceptorInstalled = false;
+
+const externalDragApplications = new WeakSet();
+
+function getOpenApplications() {
+  const apps = new Set(Object.values(ui?.windows ?? {}).filter(Boolean));
+  try {
+    const instances = ApplicationV2.instances?.();
+    if (instances && typeof instances[Symbol.iterator] === "function") {
+      for (const app of instances) apps.add(app);
+    }
+  } catch (error) {
+    console.debug("[" + MODULE_ID + "] Não foi possível enumerar todas as instâncias ApplicationV2.", error);
+  }
+
+  const registry = foundry.applications.instances;
+  if (registry instanceof Map) {
+    for (const app of registry.values()) apps.add(app);
+  }
+  // Include the core directories even when they are not registered as
+  // children of Sidebar itself.
+  for (const app of Object.values(ui?.sidebar?.popouts ?? {})) {
+    if (app instanceof ApplicationV2) apps.add(app);
+  }
+  for (const app of Object.values(ui?.sidebar?.tabs ?? {})) {
+    if (app instanceof ApplicationV2) apps.add(app);
+  }
+  if (ui?.sidebar instanceof ApplicationV2) apps.add(ui.sidebar);
+  return [...apps];
+}
+
+function getApplicationDocumentUuid(app) {
+  const uuid = app?.document?.uuid ?? app?.object?.uuid ?? null;
+  return typeof uuid === "string" && uuid.length ? uuid : null;
+}
+
+function getApplicationIdentity(app) {
+  const className = app?.constructor?.name ?? "";
+  const documentUuid = getApplicationDocumentUuid(app);
+  const configuredId = app?.options?.id == null ? null : String(app.options.id);
+  const uniqueId = app?.options?.uniqueId == null ? null : String(app.options.uniqueId);
+  let moduleId = null;
+
+  if (className === "EnhancedJournal" || app?.id === "MonksEnhancedJournal") {
+    moduleId = "monks-enhanced-journal";
+  } else if (["PainelInvestigacao", "PainelAcaoApp"].includes(className)) {
+    moduleId = "ordem-paranormal";
+  }
+
+  let key;
+  if (documentUuid) {
+    key = "document:" + documentUuid + ":" + className + ":" + (uniqueId ?? "");
+  } else if (moduleId) {
+    key = "module:" + moduleId + ":" + className + ":" + (configuredId ?? "") + ":" + (uniqueId ?? "");
+  } else if (configuredId || uniqueId) {
+    key = "application:" + className + ":" + (configuredId ?? "") + ":" + (uniqueId ?? "");
+  } else {
+    // Legacy/runtime fallback only; this key is not claimed to survive reloads.
+    key = "runtime:" + String(app?.id ?? "");
+  }
+
+  return { key, moduleId, className, configuredId, uniqueId, documentUuid };
+}
+
+function getRecordIdentity(record) {
+  if (record?.identity && typeof record.identity === "object") return record.identity;
+  // Compatibility with version-1 layouts written before persistent identities.
+  return {
+    key: record?.documentUuid
+      ? "document:" + record.documentUuid + ":" + (record.className ?? "") + ":"
+      : "runtime:" + String(record?.id ?? ""),
+    moduleId: null,
+    className: record?.className ?? "",
+    configuredId: record?.configId == null ? null : String(record.configId),
+    uniqueId: null,
+    documentUuid: record?.documentUuid ?? null
+  };
+}
+
+function applicationMatchesIdentity(app, identity) {
+  if (!app || !identity) return false;
+  const candidate = getApplicationIdentity(app);
+  if (identity.documentUuid && candidate.documentUuid !== identity.documentUuid) return false;
+  if (identity.className && candidate.className !== identity.className) return false;
+  if (identity.moduleId && candidate.moduleId !== identity.moduleId) return false;
+
+  // AbstractSidebarTab pop-outs keep the tab's uniqueId, but Foundry may
+  // expose the configured id as a template (for example "{id}") on the
+  // native sidebar tab and a concrete popout id on the detached instance.
+  // For a real popout, tabName + className is the stable identity.
+  const matchingSidebarPopout = app.isPopout === true &&
+    typeof app.tabName === "string" &&
+    identity.uniqueId != null &&
+    app.tabName === String(identity.uniqueId);
+
+  if (
+    identity.configuredId != null &&
+    candidate.configuredId !== String(identity.configuredId) &&
+    !matchingSidebarPopout
+  ) return false;
+  if (
+    identity.uniqueId != null &&
+    candidate.uniqueId !== String(identity.uniqueId) &&
+    !matchingSidebarPopout
+  ) return false;
+
+  return Boolean(
+    identity.documentUuid ||
+    identity.moduleId ||
+    identity.configuredId != null ||
+    identity.uniqueId != null
+  );
+}
+
+function getSidebarTabName(record) {
+  const className = String(record?.className ?? "");
+  const savedTabName = record?.identity?.uniqueId;
+  if (
+    typeof savedTabName === "string" &&
+    savedTabName &&
+    typeof CONFIG.ui?.[savedTabName] === "function" &&
+    CONFIG.ui[savedTabName].name === className
+  ) return savedTabName;
+
+  const registered = Object.entries(CONFIG.ui ?? {}).filter(([, TabClass]) =>
+    typeof TabClass === "function" && TabClass.name === className
+  );
+  if (registered.length === 1) return registered[0][0];
+
+  const liveMatches = getOpenApplications().filter(app =>
+    app instanceof ApplicationV2 &&
+    app.constructor?.name === className &&
+    typeof app.tabName === "string" &&
+    typeof app.renderPopout === "function"
+  );
+  const names = [...new Set(liveMatches.map(app => app.tabName))];
+  return names.length === 1 ? names[0] : null;
+}
+
+async function reopenSidebarTab(record) {
+  const className = String(record?.className ?? "");
+  const tabName = getSidebarTabName(record);
+  if (!tabName) return null;
+
+  const sidebar = ui?.sidebar;
+  const isMatchingPopout = app =>
+    app instanceof ApplicationV2 &&
+    app.constructor?.name === className &&
+    app.isPopout === true &&
+    (app.tabName === tabName || String(app.id) === String(record.id));
+
+  const existingPopouts = getOpenApplications().filter(isMatchingPopout);
+  if (existingPopouts.length === 1) return existingPopouts[0];
+  if (existingPopouts.length > 1) {
+    console.warn(
+      "[" + MODULE_ID + "] Mais de um pop-out corresponde à guia salva " + record.title + ".",
+      existingPopouts.map(app => app.id)
+    );
+    return null;
+  }
+
+  const registeredPopout = sidebar?.popouts?.[tabName];
+  if (isMatchingPopout(registeredPopout)) return registeredPopout;
+
+  const baseTabs = getOpenApplications().filter(app =>
+    app instanceof ApplicationV2 &&
+    app.constructor?.name === className &&
+    app.isPopout !== true &&
+    app.tabName === tabName &&
+    typeof app.renderPopout === "function"
+  );
+
+  let tab = baseTabs.length === 1 ? baseTabs[0] : null;
+  if (!tab && baseTabs.length > 1) {
+    console.warn(
+      "[" + MODULE_ID + "] Mais de uma aba nativa corresponde à guia salva " + record.title + ".",
+      baseTabs.map(app => app.id)
+    );
+    return null;
+  }
+
+  if (!tab) {
+    const TabClass = CONFIG.ui?.[tabName];
+    if (typeof TabClass === "function" && TabClass.name === className) {
+      try {
+        tab = new TabClass();
+      } catch (error) {
+        console.warn(
+          "[" + MODULE_ID + "] Não foi possível instanciar a aba nativa " + tabName + ".",
+          error
+        );
+        return null;
+      }
+    }
+  }
+
+  if (!tab || typeof tab.renderPopout !== "function") {
+    console.warn(
+      "[" + MODULE_ID + "] Não foi possível localizar a aba nativa para recriar " + record.title + ".",
+      { className, tabName }
+    );
+    return null;
+  }
+
+  try {
+    const popout = tab.popout ?? sidebar?.popouts?.[tabName];
+    if (isMatchingPopout(popout)) return popout;
+
+    const app = await tab.renderPopout();
+    if (!(app instanceof ApplicationV2) || app.isPopout !== true) {
+      console.warn(
+        "[" + MODULE_ID + "] renderPopout() não retornou um pop-out ApplicationV2 válido para " + record.title + ".",
+        app
+      );
+      return null;
+    }
+    return app;
+  } catch (error) {
+    console.warn(
+      "[" + MODULE_ID + "] Não foi possível recriar o pop-out nativo " + record.title + ".",
+      error
+    );
+    return null;
+  }
+}
+
+async function reopenKnownApplication(record) {
+  if (!record) return null;
+
+  // Ordem Paranormal 2 exposes public entry points for its singleton panels.
+  // These are application windows, not document sheets, so fromUuid() cannot
+  // recreate them.
+  const op2Openers = {
+    PainelInvestigacao: game.op2?.painelInvestigacao,
+    PainelAcaoApp: game.op2?.painelAcao
+  };
+  const op2Opener = op2Openers[record.className];
+  if (typeof op2Opener === "function") {
+    try {
+      const app = await op2Opener.call(game.op2);
+      if (!(app instanceof ApplicationV2)) return null;
+      if (!app.rendered) await app.render({ force: true });
+      return app;
+    } catch (error) {
+      console.warn("[" + MODULE_ID + "] Não foi possível reabrir " + record.title + " pelo sistema.", error);
+      return null;
+    }
+  }
+
+  // Monk's Enhanced Journal owns its own persisted tab list and active tab.
+  // Reopen the singleton without a document so MEJ can restore that state itself.
+  // Passing record.documentUuid here would navigate MEJ to that document and can
+  // overwrite the active tab that MEJ already persisted for this user.
+  if (record.className === "EnhancedJournal" || record.id === "MonksEnhancedJournal") {
+    const mej = game.MonksEnhancedJournal;
+    if (typeof mej?.openJournalEntry !== "function") return null;
+    try {
+      const opened = await mej.openJournalEntry();
+      if (!opened) return null;
+      const app = mej.journal;
+      return app instanceof ApplicationV2 ? app : null;
+    } catch (error) {
+      console.warn("[" + MODULE_ID + "] Não foi possível reabrir o Monk's Enhanced Journal sem alterar a guia ativa.", error);
+      return null;
+    }
+  }
+
+  // Foundry v14 sidebar tabs (directories, Settings, ChatLog, etc.) all
+  // expose renderPopout() through AbstractSidebarTab. Recreate them through
+  // their native tab controller instead of trying to construct a second
+  // detached instance with guessed options.
+  const sidebarPopout = await reopenSidebarTab(record);
+  if (sidebarPopout) return sidebarPopout;
+
+  return null;
+}
+
+async function reopenDocumentSheet(record) {
+  if (!record || (!record.documentUuid && (!record.className || !record.title))) return null;
+
+  try {
+    let document = null;
+    if (record.documentUuid && typeof fromUuid === "function") {
+      document = await fromUuid(record.documentUuid);
+    } else if (!record.documentUuid) {
+      // Migrate layouts saved before document UUIDs were recorded. Only reopen
+      // a world document when its name and sheet class identify one unique match.
+      const matches = [];
+      for (const collection of game.collections?.values?.() ?? []) {
+        for (const candidate of collection ?? []) {
+          if (candidate?.name !== record.title) continue;
+          const sheet = candidate.sheet;
+          if (sheet instanceof ApplicationV2 && sheet.constructor?.name === record.className) {
+            matches.push(candidate);
+          }
+        }
+      }
+      if (matches.length === 1) document = matches[0];
+    }
+
+    const app = document?.sheet;
+    if (!(app instanceof ApplicationV2)) return null;
+    if (record.className && app.constructor?.name !== record.className) return null;
+    if (record.documentUuid && getApplicationDocumentUuid(app) !== record.documentUuid) return null;
+    return app;
+  } catch (error) {
+    console.warn(
+      "[" + MODULE_ID + "] Não foi possível reabrir o documento " +
+      (record.documentUuid ?? record.title) + ".",
+      error
+    );
+    return null;
+  }
+}
+
+function findApplicationById(appId) {
+  const windows = ui?.windows;
+  const direct = windows?.get?.(appId) ?? windows?.[appId];
+  if (direct) return direct;
+  return getOpenApplications().find(app => app?.id === appId) ?? null;
+}
+
+function installExternalDragSources() {
+  for (const app of getOpenApplications()) installExternalApplicationDrag(app);
+}
+
+function installExternalApplicationDrag(app) {
+  if (!(app instanceof ApplicationV2) || app instanceof TabbedFoundryHost || !host?.rendered) return false;
+  if (!app.window?.windowId || app.parent instanceof TabbedFoundryHost) return false;
+  if (app.parent && app.parent !== workspaceAnchor) return false;
+  if (externalDragApplications.has(app)) return true;
+
+  const header = app.window?.header ?? app.element?.querySelector(":scope > .window-header");
+  const dragHandle = app.window?.title ?? header?.querySelector?.(".window-title, h1, h2");
+  if (!header || !dragHandle) return false;
+
+  // Use only the visible application title as a drag handle. Keeping the rest
+  // of the header untouched preserves Foundry's normal window-move behaviour.
+  dragHandle.draggable = true;
+  dragHandle.classList.add("tabbed-foundry-external-drag-handle");
+  dragHandle.addEventListener("dragstart", (event) => {
+    if (app.parent instanceof TabbedFoundryHost || !app.window?.windowId) {
+      event.preventDefault();
+      return;
+    }
+    if (event.target?.closest?.("button, a, input, select, textarea, [data-action]")) {
+      event.preventDefault();
+      return;
+    }
+    const transfer = event.dataTransfer;
+    if (!transfer) {
+      event.preventDefault();
+      return;
+    }
+    transfer.setData("application/x-tabbed-foundry-app", app.id);
+    transfer.setData("text/plain", app.id);
+    transfer.effectAllowed = "move";
+  }, true);
+
+  externalDragApplications.add(app);
+  return true;
+}
 
 class TabbedFoundryHost extends HandlebarsApplication {
   static DEFAULT_OPTIONS = {
@@ -55,8 +417,13 @@ class TabbedFoundryHost extends HandlebarsApplication {
     this._dividerCleanup = null;
     this._transitionQueue = Promise.resolve();
     this._detachingHostPromise = null;
-
+    this._persistQueue = Promise.resolve();
+    this._pendingRestore = null;
+    this._pendingApplicationRestores = new WeakMap();
+    this._restoreStarted = false;
+    this._restoringLayout = false;
     this.addEventListener("close", () => {
+      this.persistLayout();
       this._removeLayoutObservers();
       this._closeTabContextMenu();
       this._finishDragSession(false);
@@ -81,6 +448,7 @@ class TabbedFoundryHost extends HandlebarsApplication {
 
   async _onRender(context, options) {
     await super._onRender(context, options);
+    installExternalDragSources();
     this._renderWorkspace();
     this._setupLayoutObservers();
     this._scheduleLayout();
@@ -118,7 +486,7 @@ class TabbedFoundryHost extends HandlebarsApplication {
     return this._enqueueTransition(() => this._adoptApplication(app, options));
   }
 
-  async _adoptApplication(app, options = {}) {
+  async _adoptApplication(app, options = {}, { preserveLayout = false } = {}) {
     if (!(app instanceof ApplicationV2) || app === this) {
       throw new TypeError("Tabbed Foundry só pode agrupar instâncias ApplicationV2.");
     }
@@ -135,7 +503,14 @@ class TabbedFoundryHost extends HandlebarsApplication {
     }
 
     this._tabbedApps.set(app.id, app);
-    this._insertIntoActivePane(app.id);
+    if (!preserveLayout) this._insertIntoActivePane(app.id);
+    else if (!this._findPaneForApp(app.id)) {
+      const pane = this._findPane(this._layoutTree, this._activePaneId) || this._firstPane();
+      if (pane) {
+        pane.tabs.push(app.id);
+        pane.activeId = app.id;
+      }
+    }
 
     const onRender = () => {
       this._decorateChild(app);
@@ -164,11 +539,285 @@ class TabbedFoundryHost extends HandlebarsApplication {
       this._observeChild(app);
       this._renderWorkspace();
       this._scheduleLayout();
+      if (!this._restoringLayout) this.persistLayout();
       this.bringToFront();
       return app;
     } catch (error) {
       this.release(app.id);
       throw error;
+    }
+  }
+
+  _cloneLayoutNode(node) {
+    if (!node) return null;
+    if (node.type === "pane") {
+      return {
+        type: "pane",
+        id: String(node.id),
+        tabs: Array.isArray(node.tabs) ? node.tabs.map(String) : [],
+        activeId: node.activeId == null ? null : String(node.activeId)
+      };
+    }
+    if (node.type !== "split" || !["horizontal", "vertical"].includes(node.direction)) return null;
+    const first = this._cloneLayoutNode(node.first);
+    const second = this._cloneLayoutNode(node.second);
+    if (!first || !second) return null;
+    return {
+      type: "split",
+      id: String(node.id),
+      direction: node.direction,
+      ratio: Math.max(0.18, Math.min(0.82, Number(node.ratio) || 0.5)),
+      first,
+      second
+    };
+  }
+
+  _collectLayoutAppIds(node = this._layoutTree, ids = []) {
+    if (!node) return ids;
+    if (node.type === "pane") ids.push(...node.tabs);
+    else {
+      this._collectLayoutAppIds(node.first, ids);
+      this._collectLayoutAppIds(node.second, ids);
+    }
+    return ids;
+  }
+
+  _replaceLayoutAppId(oldId, newId, node = this._layoutTree) {
+    if (!node || oldId === newId) return;
+    if (node.type === "pane") {
+      node.tabs = node.tabs.map(id => id === oldId ? newId : id);
+      if (node.activeId === oldId) node.activeId = newId;
+      return;
+    }
+    this._replaceLayoutAppId(oldId, newId, node.first);
+    this._replaceLayoutAppId(oldId, newId, node.second);
+  }
+
+  _serializeLayout() {
+    const tree = this._cloneLayoutNode(this._layoutTree);
+    if (!tree) return null;
+    const records = new Map();
+    for (const app of this._tabbedApps.values()) {
+      records.set(String(app.id), {
+        id: String(app.id),
+        className: app.constructor?.name ?? "",
+        configId: app.options?.id == null ? null : String(app.options.id),
+        title: app.title ?? "",
+        documentUuid: getApplicationDocumentUuid(app),
+        identity: getApplicationIdentity(app)
+      });
+    }
+    for (const record of this._pendingRestore?.apps ?? []) {
+      if (!records.has(record.id)) records.set(record.id, record);
+    }
+    return {
+      version: 1,
+      tree,
+      activePaneId: this._activePaneId,
+      apps: [...records.values()]
+    };
+  }
+
+  persistLayout() {
+    if (this._restoringLayout) return this._persistQueue;
+    const snapshot = this._serializeLayout();
+    if (!snapshot) return this._persistQueue;
+    this._persistQueue = this._persistQueue
+      .then(() => game.settings.set(MODULE_ID, SETTING_LAYOUT_STATE, snapshot))
+      .catch(error => {
+        console.error("[" + MODULE_ID + "] Não foi possível salvar a organização das guias.", error);
+      });
+    return this._persistQueue;
+  }
+
+  _findRestorableApplication(record) {
+    const apps = getOpenApplications().filter(app => app instanceof ApplicationV2 && app !== this);
+    const isDirectoryPopout = ["ActorDirectory", "PlaylistDirectory"].includes(record.className);
+    const savedSidebarTabName = record.identity?.uniqueId;
+    const isRegisteredSidebarPopout =
+      typeof savedSidebarTabName === "string" &&
+      CONFIG.ui?.[savedSidebarTabName]?.name === record.className;
+    const candidates = (isDirectoryPopout || isRegisteredSidebarPopout)
+      ? apps.filter(app => app.isPopout === true)
+      : apps;
+    const exact = candidates.find(app => String(app.id) === record.id);
+    if (exact) return exact;
+
+    const identity = getRecordIdentity(record);
+    const identityMatches = candidates.filter(app => applicationMatchesIdentity(app, identity));
+    if (identityMatches.length === 1) return identityMatches[0];
+    if (identityMatches.length > 1) return null;
+
+    const matches = candidates.filter(app =>
+      app.constructor?.name === record.className &&
+      (record.configId == null || String(app.options?.id ?? "") === record.configId)
+    );
+    return matches.length === 1 ? matches[0] : null;
+  }
+
+  async restorePersistedLayout() {
+    if (this._restoreStarted) return;
+    this._restoreStarted = true;
+    let snapshot;
+    try {
+      snapshot = game.settings.get(MODULE_ID, SETTING_LAYOUT_STATE);
+    } catch (error) {
+      console.warn("[" + MODULE_ID + "] Não foi possível ler a organização salva.", error);
+      return;
+    }
+    if (!snapshot || snapshot.version !== 1 || !snapshot.tree || !Array.isArray(snapshot.apps)) return;
+
+    const tree = this._cloneLayoutNode(snapshot.tree);
+    if (!tree) return;
+    this._restoringLayout = true;
+    this._layoutTree = tree;
+    this._activePaneId = snapshot.activePaneId || this._firstPane()?.id || tree.id;
+    this._paneSequence = Math.max(this._paneSequence, ...this._collectLayoutIds(tree, "tabbed-pane-"));
+    this._splitSequence = Math.max(this._splitSequence, ...this._collectLayoutIds(tree, "tabbed-split-"));
+    this._pendingRestore = {
+      apps: snapshot.apps.filter(record => record && record.id).map(record => ({
+        id: String(record.id),
+        className: String(record.className ?? ""),
+        configId: record.configId == null ? null : String(record.configId),
+        title: String(record.title ?? ""),
+        documentUuid: record.documentUuid == null ? null : String(record.documentUuid),
+        identity: getRecordIdentity(record)
+      }))
+    };
+    this._renderWorkspace();
+    for (const record of [...(this._pendingRestore?.apps ?? [])]) {
+      let app = this._findRestorableApplication(record);
+      if (!app) app = await reopenKnownApplication(record);
+      if (!app) app = await reopenDocumentSheet(record);
+
+      if (!app) {
+        console.warn(
+          "[" + MODULE_ID + "] Não foi possível localizar nem recriar a aplicação salva " + record.title + ".",
+          {
+            savedId: record.id,
+            savedClass: record.className,
+            savedIdentity: getRecordIdentity(record),
+            availableApplications: getOpenApplications()
+              .filter(candidate => candidate instanceof ApplicationV2)
+              .map(candidate => ({
+                id: String(candidate.id),
+                className: candidate.constructor?.name ?? "",
+                tabName: candidate.tabName ?? null,
+                isPopout: candidate.isPopout ?? null
+              }))
+          }
+        );
+        continue;
+      }
+
+      if (!this._tabbedApps.has(app.id)) {
+        const restored = await this.restorePendingApplication(app);
+        if (!restored) {
+          console.warn(
+            "[" + MODULE_ID + "] A aplicação " + record.title +
+            " foi reaberta, mas não pôde ser associada à aba salva.",
+            {
+              savedId: record.id,
+              restoredId: app.id,
+              savedClass: record.className,
+              restoredClass: app.constructor?.name,
+              parentId: app.parent?.id ?? null,
+              workspaceId: workspaceAnchor?.id ?? null,
+              restoredIdentity: getApplicationIdentity(app)
+            }
+          );
+        }
+      }
+    }
+    this._restoringLayout = false;
+    if (!this._pendingRestore || this._pendingRestore.apps.length === 0) {
+      this._pendingRestore = null;
+      await this.persistLayout();
+    }
+    this._renderWorkspace();
+  }
+
+  _collectLayoutIds(node, prefix, ids = []) {
+    if (!node) return ids;
+    if (String(node.id).startsWith(prefix)) {
+      const number = Number(String(node.id).slice(prefix.length));
+      if (Number.isFinite(number)) ids.push(number);
+    }
+    if (node.type === "split") {
+      this._collectLayoutIds(node.first, prefix, ids);
+      this._collectLayoutIds(node.second, prefix, ids);
+    }
+    return ids;
+  }
+
+  async restorePendingApplication(app) {
+    const existingRestore = this._pendingApplicationRestores.get(app);
+    if (existingRestore) return existingRestore;
+
+    const task = this._restorePendingApplication(app);
+    this._pendingApplicationRestores.set(app, task);
+    try {
+      return await task;
+    } finally {
+      this._pendingApplicationRestores.delete(app);
+    }
+  }
+
+  async _restorePendingApplication(app) {
+    const pending = this._pendingRestore;
+    if (!pending || !(app instanceof ApplicationV2) || app === this) return false;
+    const identityMatches = pending.apps.filter(item =>
+      applicationMatchesIdentity(app, getRecordIdentity(item))
+    );
+    let record = identityMatches.length === 1 ? identityMatches[0] : null;
+    if (!record && identityMatches.length > 1) return false;
+
+    const documentUuid = getApplicationDocumentUuid(app);
+    if (!record && documentUuid) {
+      record = pending.apps.find(item => item.documentUuid === documentUuid);
+    }
+    if (!record) record = pending.apps.find(item => String(app.id) === item.id);
+    if (!record && ["ActorDirectory", "PlaylistDirectory"].includes(app.constructor?.name)) {
+      const directoryMatches = pending.apps.filter(item => item.className === app.constructor.name);
+      if (directoryMatches.length === 1) record = directoryMatches[0];
+    }
+    if (!record) {
+      const matches = pending.apps.filter(item =>
+        app.constructor?.name === item.className &&
+        item.configId != null &&
+        String(app.options?.id ?? "") === item.configId
+      );
+      if (matches.length === 1) record = matches[0];
+      else if (matches.length === 0) {
+        const titleMatches = pending.apps.filter(item =>
+          item.configId == null &&
+          app.constructor?.name === item.className &&
+          item.title === (app.title ?? "")
+        );
+        if (titleMatches.length === 1) record = titleMatches[0];
+      }
+    }
+    if (!record || this._tabbedApps.has(app.id)) return false;
+    if (app.parent && app.parent !== workspaceAnchor) return false;
+
+    const oldId = record.id;
+    if (oldId !== String(app.id)) {
+      this._replaceLayoutAppId(oldId, String(app.id));
+      record.id = String(app.id);
+    }
+    try {
+      await this._adoptApplication(app, {}, { preserveLayout: true });
+      pending.apps = pending.apps.filter(item => item !== record);
+      this._renderWorkspace();
+      if (pending.apps.length === 0) {
+        this._pendingRestore = null;
+        this._restoringLayout = false;
+        await this.persistLayout();
+      }
+      return true;
+    } catch (error) {
+      console.warn("[" + MODULE_ID + "] Não foi possível restaurar a guia " + record.title + ".", error);
+      return false;
     }
   }
 
@@ -385,7 +1034,31 @@ class TabbedFoundryHost extends HandlebarsApplication {
       const tabs = doc.createElement("nav");
       tabs.className = "tabbed-foundry-pane-tabs";
       tabs.setAttribute("aria-label", "Abas do painel");
-
+      tabs.addEventListener("dragover", (event) => {
+        const draggedId = this._draggedAppId(event);
+        if (!this._hasTabbedFoundryDrag(event) ||
+            (draggedId && !this._canAcceptDraggedApplication(draggedId)) ||
+            event.target?.closest?.(".tabbed-foundry-tab")) return;
+        event.preventDefault();
+        if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
+        tabs.classList.add("drag-over");
+      });
+      tabs.addEventListener("dragleave", (event) => {
+        if (!tabs.contains(event.relatedTarget)) tabs.classList.remove("drag-over");
+      });
+      tabs.addEventListener("drop", (event) => {
+        const draggedId = this._draggedAppId(event);
+        if (!draggedId || !this._canAcceptDraggedApplication(draggedId) || event.target?.closest?.(".tabbed-foundry-tab")) return;
+        event.preventDefault();
+        event.stopPropagation();
+        tabs.classList.remove("drag-over");
+        if (this._tabbedApps.has(draggedId)) {
+          this._finishDragSession(true);
+          this._dropOnTabStrip(draggedId, node.id);
+        } else {
+          this._adoptDraggedApplication(draggedId, node.id);
+        }
+      });
       for (const appId of node.tabs) {
         const app = this._tabbedApps.get(appId);
         if (!app) continue;
@@ -409,7 +1082,9 @@ class TabbedFoundryHost extends HandlebarsApplication {
         });
         tab.addEventListener("dragover", (event) => {
           const draggedId = this._draggedAppId(event);
-          if (!draggedId || draggedId === appId) return;
+          if (!this._hasTabbedFoundryDrag(event) ||
+              draggedId === appId ||
+              (draggedId && !this._canAcceptDraggedApplication(draggedId))) return;
           event.preventDefault();
           if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
           const dropZone = this._tabDropZone(event, tab);
@@ -423,8 +1098,12 @@ class TabbedFoundryHost extends HandlebarsApplication {
           event.stopPropagation();
           delete tab.dataset.dropPreview;
           const draggedId = this._draggedAppId(event);
-          if (!draggedId || draggedId === appId) return;
+          if (!draggedId || draggedId === appId || !this._canAcceptDraggedApplication(draggedId)) return;
           const dropZone = this._tabDropZone(event, tab);
+          if (!this._tabbedApps.has(draggedId)) {
+            this._adoptDraggedApplication(draggedId, node.id, appId);
+            return;
+          }
           this._finishDragSession(true);
           if (dropZone === "left" || dropZone === "right") {
             this._splitPaneWithApplication(draggedId, node.id, dropZone);
@@ -457,10 +1136,19 @@ class TabbedFoundryHost extends HandlebarsApplication {
       const content = doc.createElement("div");
       content.className = "tabbed-foundry-pane-content";
       content.dataset.paneContent = node.id;
-      if (node.tabs.length === 0) {
+      const hasRestoredTab = node.tabs.some(appId => this._tabbedApps.has(appId));
+      if (node.tabs.length === 0 || !hasRestoredTab) {
         const empty = doc.createElement("div");
         empty.className = "tabbed-foundry-pane-empty";
-        empty.textContent = "Arraste uma aba para este painel";
+        if (node.tabs.length === 0) {
+          empty.textContent = "Arraste uma aba para este painel";
+        } else {
+          const pendingIds = new Set((this._pendingRestore?.apps ?? []).map(record => record.id));
+          const pendingCount = node.tabs.filter(appId => pendingIds.has(appId)).length;
+          empty.textContent = pendingCount && this._restoringLayout
+            ? "Recuperando " + pendingCount + " aplicação(ões) salva(s)..."
+            : "As aplicações salvas deste painel não foram recuperadas. Consulte o console.";
+        }
         content.append(empty);
       }
       this._paneContentElements.set(node.id, content);
@@ -517,6 +1205,7 @@ class TabbedFoundryHost extends HandlebarsApplication {
       node.ratio = 0.5;
       this._applySplitRatio(node, split, first, second);
       this._scheduleLayout();
+      this.persistLayout();
     });
     divider.addEventListener("keydown", (event) => {
       const horizontal = node.direction === "horizontal";
@@ -527,6 +1216,7 @@ class TabbedFoundryHost extends HandlebarsApplication {
       node.ratio = Math.max(0.18, Math.min(0.82, node.ratio + (event.key === positive ? 0.03 : -0.03)));
       this._applySplitRatio(node, split, first, second);
       this._scheduleLayout();
+      this.persistLayout();
     });
 
     const second = doc.createElement("div");
@@ -583,8 +1273,10 @@ class TabbedFoundryHost extends HandlebarsApplication {
   }
 
   _stopDividerResize() {
+    const wasResizing = Boolean(this._dividerCleanup);
     this._dividerCleanup?.();
     this._dividerCleanup = null;
+    if (wasResizing) this.persistLayout();
   }
 
   _startTabDrag(event, app, doc) {
@@ -607,6 +1299,36 @@ class TabbedFoundryHost extends HandlebarsApplication {
       event.dataTransfer?.getData("text/plain") ||
       this._dragSession?.app?.id ||
       null;
+  }
+
+  _hasTabbedFoundryDrag(event) {
+    if (this._dragSession?.app) return true;
+    return Array.from(event.dataTransfer?.types ?? []).includes("application/x-tabbed-foundry-app");
+  }
+
+  _canAcceptDraggedApplication(appId) {
+    if (this._tabbedApps.has(appId)) return true;
+    const app = findApplicationById(appId);
+    return app instanceof ApplicationV2 &&
+      app !== this &&
+      !(app.parent instanceof TabbedFoundryHost) &&
+      (!app.parent || app.parent === workspaceAnchor);
+  }
+
+  _adoptDraggedApplication(appId, targetPaneId, targetAppId = null) {
+    const app = findApplicationById(appId);
+    if (!(app instanceof ApplicationV2) || app === this || this._tabbedApps.has(appId)) return;
+    if (app.parent instanceof TabbedFoundryHost || (app.parent && app.parent !== workspaceAnchor)) return;
+
+    this._enqueueTransition(async () => {
+      await this._adoptApplication(app);
+      if (targetAppId) this._dropOnTab(appId, targetPaneId, targetAppId);
+      else this._dropOnTabStrip(appId, targetPaneId);
+      this.bringToFront();
+    }).catch(error => {
+      console.error("[" + MODULE_ID + "] Não foi possível incorporar a aplicação destacada ao Tabbed Foundry.", error);
+      ui.notifications?.warn("Não foi possível adicionar esta janela ao Tabbed Foundry.");
+    });
   }
 
   _finishDragSession(accepted) {
@@ -643,6 +1365,28 @@ class TabbedFoundryHost extends HandlebarsApplication {
     return "center";
   }
 
+  _dropOnTabStrip(appId, targetPaneId) {
+    const source = this._findPaneForApp(appId);
+    const target = this._findPane(this._layoutTree, targetPaneId);
+    if (!source || !target) return;
+
+    if (source.id === target.id) {
+      source.tabs = source.tabs.filter(id => id !== appId);
+      source.tabs.push(appId);
+    } else {
+      this._removeFromLayout(appId);
+      const destination = this._findPane(this._layoutTree, targetPaneId);
+      if (!destination) return;
+      destination.tabs.push(appId);
+    }
+
+    const destination = this._findPane(this._layoutTree, targetPaneId);
+    if (destination) destination.activeId = appId;
+    this._activePaneId = targetPaneId;
+    this._renderWorkspace();
+    this.persistLayout();
+  }
+
   _dropOnTab(appId, targetPaneId, targetAppId) {
     const source = this._findPaneForApp(appId);
     const target = this._findPane(this._layoutTree, targetPaneId);
@@ -666,6 +1410,7 @@ class TabbedFoundryHost extends HandlebarsApplication {
       this._activePaneId = refreshedTarget.id;
     }
     this._renderWorkspace();
+    this.persistLayout();
   }
 
   _dropOnPane(appId, targetPaneId, zone) {
@@ -685,6 +1430,7 @@ class TabbedFoundryHost extends HandlebarsApplication {
       source.activeId = appId;
       this._activePaneId = source.id;
       this._renderWorkspace();
+    this.persistLayout();
       return;
     }
 
@@ -695,6 +1441,7 @@ class TabbedFoundryHost extends HandlebarsApplication {
     destination.activeId = appId;
     this._activePaneId = destination.id;
     this._renderWorkspace();
+    this.persistLayout();
   }
 
   _splitPaneWithApplication(appId, targetPaneId, edge) {
@@ -724,6 +1471,7 @@ class TabbedFoundryHost extends HandlebarsApplication {
     this._layoutTree = this._replacePane(this._layoutTree, targetPaneId, splitNode);
     this._activePaneId = newPane.id;
     this._renderWorkspace();
+    this.persistLayout();
   }
 
   activate(appId, paneId) {
@@ -733,6 +1481,7 @@ class TabbedFoundryHost extends HandlebarsApplication {
     this._activePaneId = pane.id;
     for (const app of this._tabbedApps.values()) this._decorateChild(app);
     this._renderWorkspace();
+    this.persistLayout();
   }
 
   _onChildClosed(id) {
@@ -805,6 +1554,7 @@ class TabbedFoundryHost extends HandlebarsApplication {
     if (restorePosition && originalPosition && app.rendered) app.setPosition(originalPosition);
     this._renderWorkspace();
     this._scheduleLayout();
+    this.persistLayout();
     if (closeWhenEmpty) this._closeWhenEmpty();
   }
 
@@ -1116,6 +1866,7 @@ async function getOrCreateHost() {
     host = candidate;
     try {
       await candidate.ensureDetachedWindow();
+      await candidate.restorePersistedLayout();
       return candidate;
     } catch (error) {
       if (host === candidate) host = null;
@@ -1142,7 +1893,8 @@ async function captureApplication(app, options, nativeDetach) {
   const promise = (async () => {
     try {
       target = await getOrCreateHost();
-      await target.adopt(app, options);
+      const restored = await target.restorePendingApplication(app);
+      if (!restored && !target._tabbedApps.has(app.id)) await target.adopt(app, options);
       return app;
     } catch (error) {
       console.error("[" + MODULE_ID + "] Falha ao agrupar aplicação; executando detach nativo.", error);
@@ -1222,6 +1974,7 @@ function installDetachInterceptor() {
               // and cascade a close into the just-detached application.
               rememberTabbedDetach(this);
               parent.release(this.id, { restorePosition: false, closeWhenEmpty: false });
+              installExternalApplicationDrag(this);
               return result;
             } catch (error) {
               parent._detachingApps.delete(this.id);
@@ -1271,8 +2024,23 @@ Hooks.once("init", () => {
     default: true
   });
 
+  game.settings.register(MODULE_ID, SETTING_LAYOUT_STATE, {
+    name: "Organização das guias do Tabbed Foundry",
+    scope: "client",
+    config: false,
+    type: Object,
+    default: null
+  });
+
   installDetachInterceptor();
   installAttachInterceptor();
+  Hooks.on("renderApplicationV2", (app) => {
+    installExternalApplicationDrag(app);
+    host?.restorePendingApplication(app).catch(error => {
+      console.warn("[" + MODULE_ID + "] Falha ao recuperar uma guia após o recarregamento.", error);
+    });
+  });
+  Hooks.on("openDetachedWindow", () => installExternalDragSources());
 });
 
 Hooks.once("ready", async () => {
@@ -1291,10 +2059,24 @@ Hooks.once("ready", async () => {
     get mejCompatibility() {
       return game[Symbol.for("tabbed-foundry.integrations")]?.mejCompatibility ?? null;
     },
+    async openHost() {
+      const openedHost = await getOrCreateHost();
+      openedHost.bringToFront();
+      return openedHost;
+    },
     async closeHost() {
       if (host) await host.close();
     }
   };
+
+  try {
+    const savedLayout = game.settings.get(MODULE_ID, SETTING_LAYOUT_STATE);
+    if (savedLayout?.version === 1 && Array.isArray(savedLayout.apps) && savedLayout.apps.length) {
+      await getOrCreateHost();
+    }
+  } catch (error) {
+    console.error("[" + MODULE_ID + "] Não foi possível reabrir o Tabbed Foundry salvo.", error);
+  }
 
   console.info(
     "[" + MODULE_ID + "] Carregado. Agrupamento automático: " +

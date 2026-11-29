@@ -49,6 +49,25 @@ function findHostForApplication(app, doc) {
   ) ?? null;
 }
 
+function findHostForCombat(combat) {
+  const matches = [];
+  for (const candidate of getTabbedHosts()) {
+    const tracker = [...getManagedApplications(candidate)].find(app =>
+      app?.rendered &&
+      app?.constructor?.name === "CombatTracker" &&
+      app.viewed === combat
+    );
+    if (tracker) matches.push({ host: candidate, sourceApp: tracker });
+  }
+
+  // Prefer the Tabbed document which currently owns focus when multiple hosts
+  // display the same encounter.
+  return matches.find(match => {
+    const doc = match.sourceApp.element?.ownerDocument;
+    return typeof doc?.hasFocus !== "function" || doc.hasFocus();
+  }) ?? matches[0] ?? null;
+}
+
 function releasePopupCapture(capture) {
   if (!capture || capture.released) return;
   capture.released = true;
@@ -360,6 +379,44 @@ function installPopupCapture() {
       );
     } catch (error) {
       console.warn("[" + MODULE_ID + "] Não foi possível adicionar contexto ao método " + target + "; a captura por clique continua ativa.", error);
+    }
+  }
+
+  const Combat = foundry.documents?.Combat;
+  if (typeof Combat?.prototype?.endCombat === "function") {
+    try {
+      libWrapper.register(
+        MODULE_ID,
+        "foundry.documents.Combat.prototype.endCombat",
+        function (wrapped, ...args) {
+          const origin = findHostForCombat(this);
+          if (!origin) return wrapped(...args);
+
+          // Reuse an already-persistent scope from this same tracker action.
+          // Otherwise create a promise-bound scope directly around endCombat,
+          // which also covers confirmations opened through context menus.
+          for (let current = activePopupCapture; current; current = current.previous) {
+            if (
+              !current.released &&
+              current.persistent &&
+              current.host === origin.host &&
+              current.sourceApp === origin.sourceApp
+            ) {
+              return wrapped(...args);
+            }
+          }
+
+          return withPopupCaptureContext(
+            origin.host,
+            () => wrapped(...args),
+            origin.sourceApp,
+            null
+          );
+        },
+        "WRAPPER"
+      );
+    } catch (error) {
+      console.warn("[" + MODULE_ID + "] Não foi possível adicionar captura direta ao método Combat.endCombat().", error);
     }
   }
 

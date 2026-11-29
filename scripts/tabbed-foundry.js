@@ -423,19 +423,20 @@ function preserveMejSingletonOnSessionClone(app) {
   const originalClose = app.close;
   app.close = async function (...args) {
     const existingSingleton = mej.journal;
-    const result = await originalClose.apply(this, args);
-
-    // EnhancedJournal.close() always clears the module-wide singleton. A
-    // macro clone is not that singleton, so keep an already-open native MEJ
-    // instance registered when the clone is closed.
-    if (
-      existingSingleton &&
-      existingSingleton !== this &&
-      (!mej.journal || mej.journal === this)
-    ) {
-      mej.journal = existingSingleton;
+    try {
+      return await originalClose.apply(this, args);
+    } finally {
+      // EnhancedJournal.close() always clears the module-wide singleton. A
+      // macro clone is not that singleton, so keep an already-open native MEJ
+      // instance registered when the clone is closed, even if close rejects.
+      if (
+        existingSingleton &&
+        existingSingleton !== this &&
+        (!mej.journal || mej.journal === this)
+      ) {
+        mej.journal = existingSingleton;
+      }
     }
-    return result;
   };
 }
 

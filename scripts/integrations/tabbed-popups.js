@@ -60,6 +60,24 @@ function releasePopupCapture(capture) {
   }
 }
 
+function isCaptureStillValid(capture) {
+  const sourceApp = capture?.sourceApp;
+  if (!sourceApp) return true;
+
+  const sourceElement = sourceApp.element;
+  const doc = sourceElement?.ownerDocument;
+  if (!sourceElement || !doc) return false;
+  if (sourceElement.hidden) return false;
+  if (doc !== capture.host?.element?.ownerDocument) return false;
+  if (!getManagedApplications(capture.host).has(sourceApp)) return false;
+
+  // Detached Foundry windows have their own Document. If focus moved to the
+  // main workspace while an async action was pending, do not steal its next
+  // unrelated ApplicationV2 render into this Tabbed host.
+  if (typeof doc.hasFocus === "function" && !doc.hasFocus()) return false;
+  return true;
+}
+
 function withPopupCaptureContext(targetHost, callback, sourceApp = null) {
   if (!targetHost) return callback();
 
@@ -228,6 +246,11 @@ function installPopupCapture() {
           this.parent ||
           this.rendered
         ) {
+          return wrapped(options, legacyOptions);
+        }
+
+        if (!isCaptureStillValid(capture)) {
+          releasePopupCapture(capture);
           return wrapped(options, legacyOptions);
         }
 

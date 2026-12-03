@@ -267,7 +267,7 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
 
   // Foundry can render a fixed ContextMenu outside the application element.
   // Its menu item must retain the owner of the original folder right-click.
-  const folderTarget = {};
+  const folderTarget = { ownerDocument: doc };
   journalDirectory.element = makeElement(doc, [journalTarget, folderTarget]);
   firstDocument.dispatch("contextmenu", folderTarget, [folderTarget, journalDirectory.element]);
   const folderMenuItem = {};

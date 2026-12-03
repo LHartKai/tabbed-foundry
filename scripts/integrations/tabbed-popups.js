@@ -162,10 +162,11 @@ function isDescendantDocument(document, ancestor) {
 function findInternalNavigationOwner(app, originContext) {
   const sourceApps = originContext?.sourceApps ?? [];
   const targetDocument = getApplicationDocument(app);
+  const managedApplications = getManagedApplications(originContext?.host);
 
   for (const sourceApp of sourceApps) {
     if (!sourceApp?.rendered || sourceApp === app) continue;
-    if (sourceApp.parent !== originContext.host) continue;
+    if (!managedApplications.has(sourceApp)) continue;
     if (typeof sourceApp.open !== "function") continue;
 
     // Composite applications often use a factory-like flow: create another

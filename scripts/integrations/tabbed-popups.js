@@ -174,7 +174,7 @@ function findInternalNavigationOwner(app, originContext) {
     const sameClass = sourceApp.constructor === app.constructor;
     const sourceId = getConfiguredApplicationId(sourceApp);
     const targetId = getConfiguredApplicationId(app);
-    const sameConfiguredIdentity = sourceId == null || targetId == null || sourceId === targetId;
+    const sameConfiguredIdentity = sourceId === targetId;
     if (sameClass && sameConfiguredIdentity) {
       return { type: "reuse", sourceApp };
     }

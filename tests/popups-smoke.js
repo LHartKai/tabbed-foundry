@@ -34,6 +34,21 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
   }
   class DialogV2 extends ApplicationV2 {}
   class DocumentSheetV2 extends ApplicationV2 {}
+  class ContextMenu {
+    constructor(menuItem) {
+      this.menuItem = menuItem;
+      this.element = null;
+    }
+    async render(target) {
+      this.target = target;
+      this.element = makeElement(target.ownerDocument, [this.menuItem]);
+      return this;
+    }
+    _onClickItem(event) {
+      this.clicked = event.target;
+      return this.clicked;
+    }
+  }
 
   function makeDocument() {
     const listeners = new Map();
@@ -156,7 +171,7 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
     }
   };
   const context = {
-    foundry: { applications: { api: { ApplicationV2, DialogV2 } } },
+    foundry: { applications: { api: { ApplicationV2, DialogV2 }, ux: { ContextMenu } } },
     game: {
       modules: {
         get(id) {
@@ -197,7 +212,7 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
     entry.target === "foundry.applications.api.ApplicationV2.prototype.render"
   );
   assert.ok(renderRegistration, "all new ApplicationV2 renders use one global routing point");
-  assert.equal(registrations.length, 1, "routing does not depend on CombatTracker, directories, or module-specific action wrappers");
+  assert.equal(registrations.length, 3, "routing uses one ApplicationV2 wrapper plus generic ContextMenu origin wrappers");
 
   for (const callback of hooks.get("renderApplicationV2") ?? []) {
     callback(host, { ownerDocument: doc });
@@ -249,6 +264,69 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
   const nestedResult = await renderRegistration.fn.call(nestedDialog, nativeRender, {});
   assert.equal(nestedResult, nestedDialog);
   assert.equal(nestedDialog.parent, host, "a pop-up opened from an already-managed pop-up remains in the same host");
+
+  // Foundry can render a fixed ContextMenu outside the application element.
+  // Its menu item must retain the owner of the original folder right-click.
+  const folderTarget = {};
+  journalDirectory.element = makeElement(doc, [journalTarget, folderTarget]);
+  firstDocument.dispatch("contextmenu", folderTarget, [folderTarget, journalDirectory.element]);
+  const folderMenuItem = {};
+  const folderContextMenu = new ContextMenu(folderMenuItem);
+  const contextMenuRender = registrations.find(entry =>
+    entry.target === "foundry.applications.ux.ContextMenu.prototype.render"
+  );
+  const contextMenuClick = registrations.find(entry =>
+    entry.target === "foundry.applications.ux.ContextMenu.prototype._onClickItem"
+  );
+  assert.ok(contextMenuRender, "ContextMenu rendering is intercepted independently of ApplicationV2");
+  assert.ok(contextMenuClick, "ContextMenu item callbacks restore their owning application");
+  await contextMenuRender.fn.call(
+    folderContextMenu,
+    async function (target) {
+      return ContextMenu.prototype.render.call(this, target);
+    },
+    folderTarget,
+    { fixed: true }
+  );
+  firstDocument.dispatch("click", folderMenuItem, [folderMenuItem, folderContextMenu.element]);
+  const folderDeleteConfirmation = new DialogV2();
+  folderDeleteConfirmation.id = "folder-delete-confirmation";
+  folderDeleteConfirmation.element = makeElement(doc);
+  const folderConfirmationResult = await renderRegistration.fn.call(
+    folderDeleteConfirmation,
+    nativeRender,
+    { force: true }
+  );
+  assert.equal(folderConfirmationResult, folderDeleteConfirmation);
+  assert.equal(folderDeleteConfirmation.parent, host, "a confirmation launched by a portal context menu stays in its owning Tabbed window");
+
+  // Clicking the context-menu action itself also restores the same origin,
+  // including when a custom implementation dispatches the item callback
+  // without a bubbling click through the document.
+  const directContextMenuItem = {};
+  contextMenuClick.fn.call(
+    folderContextMenu,
+    () => "native callback",
+    { target: directContextMenuItem }
+  );
+  const afterFolderContextDialog = new DialogV2();
+  afterFolderContextDialog.id = "after-folder-context-dialog";
+  afterFolderContextDialog.element = makeElement(doc);
+  const afterFolderContextResult = await renderRegistration.fn.call(afterFolderContextDialog, nativeRender, {});
+  assert.equal(afterFolderContextResult, afterFolderContextDialog);
+  assert.equal(afterFolderContextDialog.parent, host);
+
+  // CombatTrackerConfig is an ApplicationV2 utility dialog and must stay as an
+  // overlay in the same Tabbed host when opened from the managed CombatTracker.
+  firstDocument.dispatch("click", journalTarget, [journalTarget, journalDirectory.element]);
+  class CombatTrackerConfig extends ApplicationV2 {}
+  const combatConfig = new CombatTrackerConfig();
+  combatConfig.id = "combat-tracker-config";
+  combatConfig.element = makeElement(doc);
+  const combatConfigResult = await renderRegistration.fn.call(combatConfig, nativeRender, { force: true });
+  assert.equal(combatConfigResult, combatConfig);
+  assert.equal(combatConfig.parent, host);
+  assert.equal(combatConfig.element.classList.contains("tabbed-foundry-popup"), true);
 
   // Built-in utility windows stay overlays inside Tabbed too.
   firstDocument.dispatch("click", journalTarget, [journalTarget, journalDirectory.element]);
@@ -494,6 +572,7 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
     callback("tabbed-window-2", detachedWindow);
   }
   assert.equal(detachedMacroDocument.listeners.has("click"), false);
+  assert.ok(firstDocument.listeners.has("click"), "closing one detached host does not remove another host's interaction listener");
 
   console.log("Tabbed Foundry global popup routing smoke tests passed.");
 })().catch(error => {

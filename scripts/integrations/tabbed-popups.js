@@ -7,13 +7,17 @@ const MODULE_ID = "tabbed-foundry";
 const POPUP_CLASS = "tabbed-foundry-popup";
 
 const { ApplicationV2, DialogV2 } = foundry.applications.api;
+const ContextMenu = foundry.applications.ux?.ContextMenu;
 const popupRenderBypass = new WeakSet();
+const contextMenuOrigins = new WeakMap();
+const contextMenuElementOrigins = new WeakMap();
 const boundDocuments = new WeakMap();
 const documentBindings = new Set();
 const INTERACTION_EVENTS = ["pointerdown", "pointerup", "click", "dblclick", "contextmenu", "keydown", "keyup", "focusin", "submit", "change", "dragstart", "drop"];
 
 let activeInteractionContext = null;
 let popupCaptureInstalled = false;
+let contextMenuCaptureInstalled = false;
 
 function getTabbedHosts() {
   const api = game.modules.get(MODULE_ID)?.api;
@@ -82,6 +86,69 @@ function setInteractionContext(targetHost, sourceApp, doc) {
     sourceApps: [sourceApp]
   };
 }
+
+function findInteractionContextForTarget(doc, target, event = null) {
+  if (!doc || !target) return null;
+
+  for (const targetHost of getTabbedHosts()) {
+    if (targetHost.element?.ownerDocument !== doc) continue;
+    const sourceApp = findSourceApplication(targetHost, doc, {
+      type: event?.type ?? "contextmenu",
+      target,
+      composedPath: () => event?.composedPath?.() ?? [target]
+    });
+    if (sourceApp) {
+      return {
+        host: targetHost,
+        document: doc,
+        sourceApps: [sourceApp]
+      };
+    }
+  }
+
+  const current = getActiveInteractionContext();
+  return current?.document === doc ? current : null;
+}
+
+function findContextMenuOrigin(event, doc) {
+  const path = typeof event?.composedPath === "function" ? event.composedPath() : [];
+  const targets = [...path];
+  if (event?.target) targets.push(event.target);
+
+  for (const node of targets) {
+    const origin = contextMenuElementOrigins.get(node);
+    if (origin?.document === doc) return origin;
+  }
+  return null;
+}
+
+function rememberContextMenuElement(menu, origin) {
+  if (!menu || !origin) return;
+  contextMenuOrigins.set(menu, origin);
+  const element = menu.element;
+  if (element) contextMenuElementOrigins.set(element, origin);
+}
+
+function restoreInteractionContext(context, doc) {
+  if (
+    context?.document !== doc ||
+    !context.host?.rendered ||
+    !getTabbedHosts().includes(context.host)
+  ) return false;
+
+  const managed = getManagedApplications(context.host);
+  const sourceApps = (context.sourceApps ?? []).filter(app =>
+    app?.rendered &&
+    app.element?.ownerDocument === doc &&
+    !app.element?.hidden &&
+    managed.has(app)
+  );
+  if (sourceApps.length === 0) return false;
+
+  activeInteractionContext = { ...context, sourceApps };
+  return true;
+}
+
 
 function clearInteractionContext(doc = null) {
   if (!doc || activeInteractionContext?.document === doc) {
@@ -265,6 +332,13 @@ function bindHostDocument(targetHost, doc) {
 
   const hosts = new Set([targetHost]);
   const listener = (event) => {
+    // Foundry context menus can be rendered in a portal outside the source
+    // application's element (especially when fixed=true). Restore the owner
+    // recorded when the ContextMenu was rendered instead of losing the origin
+    // when the user clicks a menu item.
+    const menuOrigin = findContextMenuOrigin(event, doc);
+    if (menuOrigin && restoreInteractionContext(menuOrigin, doc)) return;
+
     let origin = null;
     for (const candidate of hosts) {
       if (!candidate?.rendered || candidate.element?.ownerDocument !== doc) continue;
@@ -278,8 +352,9 @@ function bindHostDocument(targetHost, doc) {
     if (origin) {
       setInteractionContext(origin.host, origin.sourceApp, doc);
     } else {
-      // Clicking the Tabbed titlebar/tab strip or another native element in the
-      // same window changes the interaction origin away from an application.
+      // A click on Tabbed chrome or on another native Foundry application
+      // intentionally changes the origin. Context-menu portal clicks are the
+      // exception handled above.
       clearInteractionContext(doc);
     }
   };
@@ -296,14 +371,19 @@ function bindHostDocument(targetHost, doc) {
   documentBindings.add({ doc, binding });
 }
 
-function unbindDetachedDocument(win) {
+function unbindDetachedHost(windowId, win) {
   let doc;
   try {
     doc = win?.document;
   } catch (_error) {
     return;
   }
-  if (doc) unbindDocument(doc);
+  if (!doc) return;
+
+  const targetHost = getTabbedHosts().find(candidate =>
+    candidate.window?.windowId === windowId
+  );
+  if (targetHost) unbindHostFromDocument(targetHost, doc);
 }
 
 function normalizeRenderOptions(options, legacyOptions) {
@@ -377,6 +457,65 @@ function renderApplicationInHost(app, targetHost, options, nativeRender, originC
   });
 }
 
+function installContextMenuCapture() {
+  if (!ContextMenu?.prototype || typeof ContextMenu.prototype.render !== "function") {
+    console.warn("[" + MODULE_ID + "] ContextMenu indisponível; menus de contexto continuam com o comportamento nativo.");
+    return false;
+  }
+
+  try {
+    libWrapper.register(
+      MODULE_ID,
+      "foundry.applications.ux.ContextMenu.prototype.render",
+      function (wrapped, target, options = {}) {
+        const doc = target?.ownerDocument ?? this.element?.ownerDocument;
+        const origin = findInteractionContextForTarget(doc, target);
+        if (origin) contextMenuOrigins.set(this, origin);
+
+        const result = wrapped(target, options);
+        const remember = () => {
+          const context = contextMenuOrigins.get(this) ?? origin;
+          if (context) rememberContextMenuElement(this, context);
+        };
+
+        if (result && typeof result.then === "function") {
+          return result.then(value => {
+            remember();
+            return value;
+          });
+        }
+        remember();
+        return result;
+      },
+      "MIXED"
+    );
+
+    // ContextMenu.render may be called by custom implementations which do not
+    // expose the target on the render call. Preserve the mapped origin for the
+    // duration of each menu-item callback as a second, direct safeguard.
+    if (typeof ContextMenu.prototype._onClickItem === "function") {
+      libWrapper.register(
+        MODULE_ID,
+        "foundry.applications.ux.ContextMenu.prototype._onClickItem",
+        function (wrapped, event, ...args) {
+          const origin = contextMenuOrigins.get(this);
+          if (origin) restoreInteractionContext(origin, event?.target?.ownerDocument ?? origin.document);
+          return wrapped(event, ...args);
+        },
+        "MIXED"
+      );
+    }
+
+    contextMenuCaptureInstalled = true;
+  } catch (error) {
+    console.error("[" + MODULE_ID + "] Não foi possível instalar a captura de menus de contexto; o comportamento nativo foi preservado.", error);
+    return false;
+  }
+
+  console.info("[" + MODULE_ID + "] Captura de origem para menus de contexto instalada.");
+  return true;
+}
+
 function installPopupCapture() {
   if (!ApplicationV2 || !DialogV2 || !game.modules.get("lib-wrapper")?.active || typeof libWrapper === "undefined") {
     console.warn("[" + MODULE_ID + "] ApplicationV2, DialogV2 ou libWrapper indisponível; pop-ups manterão o comportamento nativo.");
@@ -426,6 +565,7 @@ function installPopupCapture() {
 
 Hooks.once("init", () => {
   installPopupCapture();
+  installContextMenuCapture();
 
   Hooks.on("renderApplicationV2", (app, element) => {
     if (!getTabbedHosts().includes(app)) return;
@@ -439,7 +579,7 @@ Hooks.once("init", () => {
     if (targetHost) bindHostDocument(targetHost, win?.document);
   });
 
-  Hooks.on("closeDetachedWindow", (_windowId, win) => unbindDetachedDocument(win));
+  Hooks.on("closeDetachedWindow", (windowId, win) => unbindDetachedHost(windowId, win));
 });
 
 Hooks.once("ready", () => {
@@ -450,5 +590,10 @@ Hooks.once("ready", () => {
     configurable: true,
     enumerable: true,
     get: () => popupCaptureInstalled
+  });
+  Object.defineProperty(module.api, "contextMenuCaptureInstalled", {
+    configurable: true,
+    enumerable: true,
+    get: () => contextMenuCaptureInstalled
   });
 });

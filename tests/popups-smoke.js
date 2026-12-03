@@ -434,12 +434,19 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
   // refresh that escapes to the main Foundry document.
   const editPageTarget = {};
   const embeddedPageElement = makeElement(doc);
+  const journalParentDocument = { uuid: "JournalEntry.monk-parent", parent: null };
+  const embeddedPageDocument = {
+    uuid: "JournalEntry.monk-parent.JournalEntryPage.edit",
+    parent: journalParentDocument
+  };
+  existingJournal.document = journalParentDocument;
   existingJournal.element = makeElement(doc, [editPageTarget, embeddedPageElement]);
   firstDocument.dispatch("click", editPageTarget, [editPageTarget, existingJournal.element]);
   class EmbeddedJournalPageSheet extends ApplicationV2 {}
   const embeddedJournalPageSheet = new EmbeddedJournalPageSheet();
   embeddedJournalPageSheet.id = "embedded-journal-page-sheet";
   embeddedJournalPageSheet.rendered = true;
+  embeddedJournalPageSheet.document = embeddedPageDocument;
   embeddedJournalPageSheet.element = embeddedPageElement;
   let embeddedSheetNativeCalls = 0;
   const embeddedSheetResult = await renderRegistration.fn.call(
@@ -456,6 +463,7 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
   assert.equal(embeddedJournalPageSheet.parent, host);
   assert.equal(host._tabbedApps.get(embeddedJournalPageSheet.id), embeddedJournalPageSheet);
   assert.equal(embeddedSheetNativeCalls, 0, "the embedded sheet is moved through Tabbed adoption instead of rendering into the native Foundry document");
+  assert.equal(existingJournal.openedDocuments.length, 1, "an explicit edit action is not swallowed by the composite app's generic open(document) navigation");
 
   // The same navigation-owner rule applies when a composite application is
   // nested under another Tabbed child, not only when it is a top-level tab.

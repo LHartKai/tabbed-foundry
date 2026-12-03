@@ -206,6 +206,21 @@ function rememberRoutedApplication(targetHost, app, originContext) {
   ];
 }
 
+function isEmbeddedApplicationOfContext(app, originContext) {
+  const element = app?.element;
+  const doc = originContext?.document;
+  if (!element || !doc || element.ownerDocument !== doc) return false;
+
+  return (originContext.sourceApps ?? []).some(sourceApp =>
+    sourceApp &&
+    sourceApp !== app &&
+    sourceApp?.rendered &&
+    sourceApp.element?.ownerDocument === doc &&
+    sourceApp.element !== element &&
+    sourceApp.element.contains?.(element)
+  );
+}
+
 function getApplicationDocument(app) {
   return app?.document ?? app?.object ?? app?.options?.document ?? null;
 }
@@ -412,9 +427,16 @@ function renderApplicationInHost(app, targetHost, options, nativeRender, originC
     return nativeRender();
   }
 
+  // An ApplicationV2 may be rendered as an embedded sheet inside another
+  // application's DOM without being registered as a renderChild. When that
+  // embedded sheet is explicitly opened again (for example, Monk's "Edit
+  // Page"), move it into the Tabbed workspace instead of letting ApplicationV2
+  // detach it into Foundry's main document.
+  const embeddedInOrigin = isEmbeddedApplicationOfContext(app, originContext);
+
   // Already-open applications and applications owned by another parent are
   // refreshes/transfers, not new windows originating from this interaction.
-  if (app.parent || app.rendered) return nativeRender();
+  if (app.parent || (app.rendered && !embeddedInOrigin)) return nativeRender();
 
   // Let an existing composite application handle its own navigation before
   // deciding whether a new ApplicationV2 should become a Tabbed tab or overlay.
@@ -532,11 +554,12 @@ function installPopupCapture() {
       "foundry.applications.api.ApplicationV2.prototype.render",
       function (wrapped, options = {}, legacyOptions = {}) {
         const origin = getActiveInteractionContext();
+        const embeddedInOrigin = origin && isEmbeddedApplicationOfContext(this, origin);
         if (
           !origin ||
           this === origin.host ||
           this.parent ||
-          this.rendered ||
+          (this.rendered && !embeddedInOrigin) ||
           popupRenderBypass.has(this)
         ) {
           return wrapped(options, legacyOptions);

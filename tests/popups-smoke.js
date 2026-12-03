@@ -283,7 +283,7 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
   await contextMenuRender.fn.call(
     folderContextMenu,
     async function (target) {
-      return ContextMenu.prototype.render.call(this, target);
+      return ContextMenu.prototype.render.call(folderContextMenu, target);
     },
     folderTarget,
     { fixed: true }

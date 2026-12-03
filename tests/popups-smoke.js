@@ -397,6 +397,36 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
   assert.equal(existingJournal.currentDocument, internalJournalDocument, "the existing Monk-style app receives the page navigation");
   assert.equal(existingJournal.openedDocuments[0].options.anchor, "section-2");
 
+  // Some composite applications render their document sheet directly inside
+  // their own DOM without registering it through renderChild. Their "Edit"
+  // action calls that already-rendered sheet's render() again. Treat that as
+  // an explicit request to open the embedded sheet in Tabbed, not as a native
+  // refresh that escapes to the main Foundry document.
+  const editPageTarget = {};
+  const embeddedPageElement = makeElement(doc);
+  existingJournal.element = makeElement(doc, [editPageTarget, embeddedPageElement]);
+  firstDocument.dispatch("click", editPageTarget, [editPageTarget, existingJournal.element]);
+  class EmbeddedJournalPageSheet extends ApplicationV2 {}
+  const embeddedJournalPageSheet = new EmbeddedJournalPageSheet();
+  embeddedJournalPageSheet.id = "embedded-journal-page-sheet";
+  embeddedJournalPageSheet.rendered = true;
+  embeddedJournalPageSheet.element = embeddedPageElement;
+  let embeddedSheetNativeCalls = 0;
+  const embeddedSheetResult = await renderRegistration.fn.call(
+    embeddedJournalPageSheet,
+    async function (options) {
+      embeddedSheetNativeCalls += 1;
+      this.rendered = true;
+      this.renderOptions = options;
+      return this;
+    },
+    { force: true }
+  );
+  assert.equal(embeddedSheetResult, embeddedJournalPageSheet, "an embedded sheet explicitly opened from its owning composite app becomes a Tabbed application");
+  assert.equal(embeddedJournalPageSheet.parent, host);
+  assert.equal(host._tabbedApps.get(embeddedJournalPageSheet.id), embeddedJournalPageSheet);
+  assert.equal(embeddedSheetNativeCalls, 0, "the embedded sheet is moved through Tabbed adoption instead of rendering into the native Foundry document");
+
   // The same navigation-owner rule applies when a composite application is
   // nested under another Tabbed child, not only when it is a top-level tab.
   class NestedCompositeApplication extends ApplicationV2 {

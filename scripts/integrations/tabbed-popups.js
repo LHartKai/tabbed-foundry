@@ -438,11 +438,15 @@ function renderApplicationInHost(app, targetHost, options, nativeRender, originC
   // refreshes/transfers, not new windows originating from this interaction.
   if (app.parent || (app.rendered && !embeddedInOrigin)) return nativeRender();
 
-  // Let an existing composite application handle its own navigation before
-  // deciding whether a new ApplicationV2 should become a Tabbed tab or overlay.
-  const internalNavigation = findInternalNavigationOwner(app, originContext);
-  if (internalNavigation) {
-    return routeInternalNavigation(app, internalNavigation);
+  // A rendered application physically embedded in another app's DOM is an
+  // explicit request to open that sheet/window again. Promote it to Tabbed
+  // before applying the composite-navigation rule; otherwise a parent app's
+  // generic open(document) method could swallow an Edit action.
+  if (!embeddedInOrigin) {
+    const internalNavigation = findInternalNavigationOwner(app, originContext);
+    if (internalNavigation) {
+      return routeInternalNavigation(app, internalNavigation);
+    }
   }
 
   // Document sheets and other ordinary applications become first-class tabs.

@@ -319,6 +319,37 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
   assert.equal(existingJournal.currentDocument, internalJournalDocument, "the existing Monk-style app receives the page navigation");
   assert.equal(existingJournal.openedDocuments[0].options.anchor, "section-2");
 
+  // The same navigation-owner rule applies when a composite application is
+  // nested under another Tabbed child, not only when it is a top-level tab.
+  class NestedCompositeApplication extends ApplicationV2 {
+    static DEFAULT_OPTIONS = { id: "nested-composite" };
+    async open(document) { this.openedDocument = document; }
+  }
+  const outerApplication = new ApplicationV2();
+  outerApplication.id = "outer-application";
+  outerApplication.rendered = true;
+  outerApplication.parent = host;
+  outerApplication.children = new Map();
+  outerApplication.element = makeElement(doc);
+  host._tabbedApps.set(outerApplication.id, outerApplication);
+
+  const nestedComposite = new NestedCompositeApplication();
+  nestedComposite.id = "nested-composite-instance";
+  nestedComposite.options = { id: "nested-composite" };
+  nestedComposite.rendered = true;
+  nestedComposite.parent = outerApplication;
+  const nestedCompositeTarget = {};
+  nestedComposite.element = makeElement(doc, [nestedCompositeTarget]);
+  outerApplication.children.set(nestedComposite.id, nestedComposite);
+  firstDocument.dispatch("click", nestedCompositeTarget, [nestedCompositeTarget, nestedComposite.element]);
+
+  const transientNested = new NestedCompositeApplication();
+  transientNested.id = "transient-nested-composite";
+  transientNested.options = { id: "nested-composite" };
+  transientNested.element = makeElement(doc);
+  const nestedReuse = await renderRegistration.fn.call(transientNested, nativeRender, {});
+  assert.equal(nestedReuse, nestedComposite, "nested composite applications retain their own navigation");
+
   // Composite applications can also host embedded documents as child sheets.
   // Route those through the source application's open() contract instead of
   // detaching the child document into the outer Tabbed workspace.

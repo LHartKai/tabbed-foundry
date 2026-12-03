@@ -316,6 +316,36 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
   assert.equal(afterFolderContextResult, afterFolderContextDialog);
   assert.equal(afterFolderContextDialog.parent, host);
 
+  // Reusing a ContextMenu instance outside a Tabbed child must discard its
+  // previous owner and leave later native Foundry dialogs untouched.
+  firstDocument.dispatch("click", {});
+  const outsideMenuTarget = { ownerDocument: doc };
+  const outsideMenuItem = {};
+  const outsideContextMenu = new ContextMenu(outsideMenuItem);
+  await contextMenuRender.fn.call(
+    outsideContextMenu,
+    async function (target) {
+      return ContextMenu.prototype.render.call(outsideContextMenu, target);
+    },
+    outsideMenuTarget,
+    { fixed: true }
+  );
+  firstDocument.dispatch("click", outsideMenuItem, [outsideMenuItem, outsideContextMenu.element]);
+  const outsideMenuDialog = new DialogV2();
+  outsideMenuDialog.id = "native-dialog-from-outside-context-menu";
+  let outsideMenuNativeCalls = 0;
+  await renderRegistration.fn.call(
+    outsideMenuDialog,
+    async function () {
+      outsideMenuNativeCalls += 1;
+      this.rendered = true;
+      return this;
+    },
+    { force: true }
+  );
+  assert.equal(outsideMenuNativeCalls, 1, "an outside context menu does not inherit an old Tabbed owner");
+  assert.equal(outsideMenuDialog.parent, null);
+
   // CombatTrackerConfig is an ApplicationV2 utility dialog and must stay as an
   // overlay in the same Tabbed host when opened from the managed CombatTracker.
   firstDocument.dispatch("click", journalTarget, [journalTarget, journalDirectory.element]);

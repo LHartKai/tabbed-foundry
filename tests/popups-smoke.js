@@ -274,6 +274,91 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
   assert.ok(host.adoptedApps.includes(journalSheet));
   assert.equal(journalSheet.element.classList.contains("tabbed-foundry-popup"), false);
 
+  // A composite application may create a temporary instance, await its
+  // render, then call open(document) on the returned instance. Reuse the
+  // already-visible instance so MEJ-style internal navigation stays inside it.
+  class EnhancedJournalMock extends ApplicationV2 {
+    static DEFAULT_OPTIONS = { id: "MonksEnhancedJournal" };
+    constructor() {
+      super();
+      this.options = { id: "MonksEnhancedJournal" };
+      this.openedDocuments = [];
+    }
+    async open(document, newtab, options) {
+      this.openedDocuments.push({ document, newtab, options });
+      this.currentDocument = document;
+    }
+  }
+  const existingJournal = new EnhancedJournalMock();
+  existingJournal.id = "existing-enhanced-journal";
+  existingJournal.rendered = true;
+  existingJournal.element = makeElement(doc, [{ journal: true }]);
+  existingJournal.parent = host;
+  host._tabbedApps.set(existingJournal.id, existingJournal);
+  const journalClickTarget = [...existingJournal.element ? [existingJournal.element] : []][0];
+  firstDocument.dispatch("click", journalClickTarget, [journalClickTarget, existingJournal.element]);
+
+  const transientJournal = new EnhancedJournalMock();
+  transientJournal.id = "transient-enhanced-journal";
+  transientJournal.element = makeElement(doc);
+  let transientNativeRenderCalls = 0;
+  const transientRenderResult = await renderRegistration.fn.call(
+    transientJournal,
+    async function () {
+      transientNativeRenderCalls += 1;
+      this.rendered = true;
+      return this;
+    },
+    { force: true }
+  );
+  assert.equal(transientRenderResult, existingJournal, "a new same-class navigation shell reuses the composite app already clicked");
+  assert.equal(transientNativeRenderCalls, 0, "the temporary EnhancedJournal instance is not rendered as another window");
+  assert.equal(host._tabbedApps.has(transientJournal.id), false, "internal journal navigation does not create a Tabbed tab");
+  const internalJournalDocument = { uuid: "JournalEntry.internal-link" };
+  await transientRenderResult.open(internalJournalDocument, false, { anchor: "section-2" });
+  assert.equal(existingJournal.currentDocument, internalJournalDocument, "the existing Monk-style app receives the page navigation");
+  assert.equal(existingJournal.openedDocuments[0].options.anchor, "section-2");
+
+  // Composite applications can also host embedded documents as child sheets.
+  // Route those through the source application's open() contract instead of
+  // detaching the child document into the outer Tabbed workspace.
+  class NotebookApplication extends ApplicationV2 {
+    constructor() { super(); this.options = { id: "notebook" }; }
+    async open(document) { this.openedDocument = document; }
+  }
+  const parentDocument = { uuid: "JournalEntry.parent", parent: null };
+  const notebook = new NotebookApplication();
+  notebook.id = "notebook-host";
+  notebook.rendered = true;
+  notebook.document = parentDocument;
+  notebook.element = makeElement(doc, [{}]);
+  notebook.parent = host;
+  host._tabbedApps.set(notebook.id, notebook);
+  const notebookClick = {};
+  notebook.element = makeElement(doc, [notebookClick]);
+  firstDocument.dispatch("click", notebookClick, [notebookClick, notebook.element]);
+
+  class EmbeddedPageSheet extends ApplicationV2 {}
+  const embeddedPage = { uuid: "JournalEntry.parent.JournalEntryPage.child", parent: parentDocument };
+  const embeddedSheet = new EmbeddedPageSheet();
+  embeddedSheet.id = "embedded-page-sheet";
+  embeddedSheet.document = embeddedPage;
+  embeddedSheet.element = makeElement(doc);
+  let embeddedNativeRenderCalls = 0;
+  const embeddedResult = await renderRegistration.fn.call(
+    embeddedSheet,
+    async function () {
+      embeddedNativeRenderCalls += 1;
+      this.rendered = true;
+      return this;
+    },
+    {}
+  );
+  assert.equal(embeddedResult, notebook, "embedded document navigation is delegated to the owning application");
+  assert.equal(notebook.openedDocument, embeddedPage);
+  assert.equal(embeddedNativeRenderCalls, 0);
+  assert.equal(host._tabbedApps.has(embeddedSheet.id), false);
+
   // Unknown third-party ApplicationV2 subclasses are still routed globally;
   // the default is to adopt them as tabs rather than leave them in Foundry.
   firstDocument.dispatch("click", journalTarget, [journalTarget, journalDirectory.element]);

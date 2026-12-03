@@ -139,6 +139,80 @@ function rememberRoutedApplication(targetHost, app, originContext) {
   ];
 }
 
+function getApplicationDocument(app) {
+  return app?.document ?? app?.object ?? app?.options?.document ?? null;
+}
+
+function getConfiguredApplicationId(app) {
+  return app?.options?.id ?? app?.constructor?.DEFAULT_OPTIONS?.id ?? null;
+}
+
+function isDescendantDocument(document, ancestor) {
+  const visited = new Set();
+  let current = document?.parent ?? null;
+  while (current && !visited.has(current)) {
+    if (current === ancestor) return true;
+    if (current?.uuid && ancestor?.uuid && current.uuid === ancestor.uuid) return true;
+    visited.add(current);
+    current = current.parent ?? null;
+  }
+  return false;
+}
+
+function findInternalNavigationOwner(app, originContext) {
+  const sourceApps = originContext?.sourceApps ?? [];
+  const targetDocument = getApplicationDocument(app);
+
+  for (const sourceApp of sourceApps) {
+    if (!sourceApp?.rendered || sourceApp === app) continue;
+    if (sourceApp.parent !== originContext.host) continue;
+    if (typeof sourceApp.open !== "function") continue;
+
+    // Composite applications often use a factory-like flow: create another
+    // instance, await render(), then call open(document). Reuse the visible
+    // instance instead of creating another Tabbed tab.
+    const sameClass = sourceApp.constructor === app.constructor;
+    const sourceId = getConfiguredApplicationId(sourceApp);
+    const targetId = getConfiguredApplicationId(app);
+    const sameConfiguredIdentity = sourceId == null || targetId == null || sourceId === targetId;
+    if (sameClass && sameConfiguredIdentity) {
+      return { type: "reuse", sourceApp };
+    }
+
+    // Some applications represent an embedded document (such as a page inside
+    // a JournalEntry) as another ApplicationV2. Let the owning app navigate to
+    // that child document instead of adopting it as an independent tab.
+    const sourceDocument = getApplicationDocument(sourceApp);
+    if (
+      sourceDocument &&
+      targetDocument &&
+      targetDocument !== sourceDocument &&
+      isDescendantDocument(targetDocument, sourceDocument)
+    ) {
+      return { type: "open", sourceApp, targetDocument };
+    }
+  }
+
+  return null;
+}
+
+async function routeInternalNavigation(app, navigation) {
+  if (!navigation) return null;
+  if (navigation.type === "reuse") return navigation.sourceApp;
+
+  const sourceApp = navigation.sourceApp;
+  const applicationOptions = { ...(app?.options ?? {}) };
+  if (typeof sourceApp.open === "function") {
+    await sourceApp.open(
+      navigation.targetDocument,
+      applicationOptions.newtab,
+      applicationOptions
+    );
+    return sourceApp;
+  }
+  return null;
+}
+
 function unbindHostFromDocument(targetHost, doc) {
   const binding = boundDocuments.get(doc);
   if (!binding || !binding.hosts.has(targetHost)) return;
@@ -261,6 +335,13 @@ function renderApplicationInHost(app, targetHost, options, nativeRender, originC
   // refreshes/transfers, not new windows originating from this interaction.
   if (app.parent || app.rendered) return nativeRender();
 
+  // Let an existing composite application handle its own navigation before
+  // deciding whether a new ApplicationV2 should become a Tabbed tab or overlay.
+  const internalNavigation = findInternalNavigationOwner(app, originContext);
+  if (internalNavigation) {
+    return routeInternalNavigation(app, internalNavigation);
+  }
+
   // Document sheets and other ordinary applications become first-class tabs.
   // Dialogs and known transient utility windows remain overlays in the same
   // host, above the currently active tab.
@@ -283,7 +364,7 @@ function renderApplicationInHost(app, targetHost, options, nativeRender, originC
     try {
       await targetHost.renderChild(app, options);
       app.element?.classList.add(POPUP_CLASS);
-      rememberRoutedApplication(targetHost, app);
+      rememberRoutedApplication(targetHost, app, originContext);
       targetHost.bringToFront();
       return app;
     } catch (error) {

@@ -493,11 +493,13 @@ function installContextMenuCapture() {
         const doc = target?.ownerDocument ?? this.element?.ownerDocument;
         const origin = findInteractionContextForTarget(doc, target);
         if (origin) contextMenuOrigins.set(this, origin);
+        else contextMenuOrigins.delete(this);
 
         const result = wrapped(target, options);
         const remember = () => {
-          const context = contextMenuOrigins.get(this) ?? origin;
+          const context = contextMenuOrigins.get(this);
           if (context) rememberContextMenuElement(this, context);
+          else if (this.element) contextMenuElementOrigins.delete(this.element);
         };
 
         if (result && typeof result.then === "function") {

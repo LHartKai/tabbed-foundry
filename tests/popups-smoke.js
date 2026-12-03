@@ -292,10 +292,10 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
   const existingJournal = new EnhancedJournalMock();
   existingJournal.id = "existing-enhanced-journal";
   existingJournal.rendered = true;
-  existingJournal.element = makeElement(doc, [{ journal: true }]);
+  const journalClickTarget = {};
+  existingJournal.element = makeElement(doc, [journalClickTarget]);
   existingJournal.parent = host;
   host._tabbedApps.set(existingJournal.id, existingJournal);
-  const journalClickTarget = [...existingJournal.element ? [existingJournal.element] : []][0];
   firstDocument.dispatch("click", journalClickTarget, [journalClickTarget, existingJournal.element]);
 
   const transientJournal = new EnhancedJournalMock();

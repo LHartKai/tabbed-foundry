@@ -96,7 +96,13 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
         else listeners.delete(type);
       },
       createElement() {
-        return makeElement(document);
+        const element = makeElement(document);
+        element.appendChild = child => {
+          child.parentElement = element;
+          child.ownerDocument = document;
+          return child;
+        };
+        return element;
       },
       defaultView: {
         addEventListener(type, callback) {

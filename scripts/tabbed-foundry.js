@@ -1580,7 +1580,7 @@ class TabbedFoundryHost extends HandlebarsApplication {
   }
 
   _renderWorkspace({ immediateLayout = false } = {}) {
-    const workspace = this.element?.querySelector("[data-tabbed-workspace]");
+    const workspace = this.element?.querySelector?.("[data-tabbed-workspace]");
     if (!workspace) return;
     workspace.replaceChildren();
     this._paneContentElements.clear();
@@ -2065,7 +2065,7 @@ class TabbedFoundryHost extends HandlebarsApplication {
   }
 
   _updateWorkspaceActivation(pane) {
-    const workspace = this.element?.querySelector("[data-tabbed-workspace]");
+    const workspace = this.element?.querySelector?.("[data-tabbed-workspace]");
     if (!workspace) return false;
 
     const paneElements = [...workspace.querySelectorAll(".tabbed-foundry-pane")];
@@ -2175,7 +2175,7 @@ class TabbedFoundryHost extends HandlebarsApplication {
   }
 
   _removeTabFromRenderedPane(pane, appId) {
-    const workspace = this.element?.querySelector("[data-tabbed-workspace]");
+    const workspace = this.element?.querySelector?.("[data-tabbed-workspace]");
     if (!workspace) return false;
 
     const paneElement = [...workspace.querySelectorAll(".tabbed-foundry-pane")]
@@ -2213,7 +2213,7 @@ class TabbedFoundryHost extends HandlebarsApplication {
   }
 
   _collapseRemovedPaneFromRenderedWorkspace(paneId) {
-    const workspace = this.element?.querySelector("[data-tabbed-workspace]");
+    const workspace = this.element?.querySelector?.("[data-tabbed-workspace]");
     if (!workspace) return false;
 
     const paneElement = [...workspace.querySelectorAll(".tabbed-foundry-pane")]

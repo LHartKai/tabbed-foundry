@@ -44,9 +44,9 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
       this.element = makeElement(target.ownerDocument, [this.menuItem]);
       return this;
     }
-    _onClickItem(event) {
-      this.clicked = event.target;
-      return this.clicked;
+    _onActivate(event) {
+      this.activated = event.target;
+      return this.activated;
     }
   }
 
@@ -172,6 +172,7 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
   };
   const context = {
     foundry: { applications: { api: { ApplicationV2, DialogV2 }, ux: { ContextMenu } } },
+    document: doc,
     game: {
       modules: {
         get(id) {
@@ -275,11 +276,11 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
   const contextMenuRender = registrations.find(entry =>
     entry.target === "foundry.applications.ux.ContextMenu.prototype.render"
   );
-  const contextMenuClick = registrations.find(entry =>
-    entry.target === "foundry.applications.ux.ContextMenu.prototype._onClickItem"
+  const contextMenuActivate = registrations.find(entry =>
+    entry.target === "foundry.applications.ux.ContextMenu.prototype._onActivate"
   );
   assert.ok(contextMenuRender, "ContextMenu rendering is intercepted independently of ApplicationV2");
-  assert.ok(contextMenuClick, "ContextMenu item callbacks restore their owning application");
+  assert.ok(contextMenuActivate, "ContextMenu activation restores its owning application");
   await contextMenuRender.fn.call(
     folderContextMenu,
     async function (target) {
@@ -304,7 +305,7 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
   // including when a custom implementation dispatches the item callback
   // without a bubbling click through the document.
   const directContextMenuItem = {};
-  contextMenuClick.fn.call(
+  contextMenuActivate.fn.call(
     folderContextMenu,
     () => "native callback",
     { target: directContextMenuItem }
@@ -581,8 +582,8 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
   assert.equal(detachedResult, detachedDialog);
   assert.equal(detachedDialog.parent, secondHost, "a macro-created host captures pop-ups in its own Electron document");
 
-  // Switching focus away from a detached Tabbed window clears its origin, so
-  // unrelated renders in the main Foundry workspace retain native behavior.
+  // Focus changes do not erase ownership for the detached host document.
+  // A delayed operation that completes after focus moves still belongs to Tabbed.
   detachedMacroDocument.blur();
   const outsideDialog = new DialogV2();
   outsideDialog.id = "outside-foundry-dialog";
@@ -596,11 +597,11 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
   }.bind(outsideDialog);
   const outsideResult = await renderRegistration.fn.call(outsideDialog, outsideNativeRender, {});
   assert.equal(outsideResult, outsideDialog);
-  assert.equal(outsideNativeCalls, 1, "renders after window blur remain native");
-  assert.equal(outsideDialog.parent, null);
+  assert.equal(outsideNativeCalls, 0, "a delayed render in the owned document remains inside Tabbed after blur");
+  assert.equal(outsideDialog.parent, secondHost);
 
-  // Clicking Tabbed chrome (rather than an application) also clears the
-  // interaction origin and prevents later unrelated windows being captured.
+  // Clicking Tabbed chrome does not erase document ownership. A UI launched
+  // from the Tabbed window still belongs to the same host.
   detachedMacroDocument.setFocused(true);
   detachedMacroDocument.dispatch("click", {});
   const afterChromeDialog = new DialogV2();
@@ -611,7 +612,8 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
     afterChromeNativeCalls += 1;
     return this;
   }, {});
-  assert.equal(afterChromeNativeCalls, 1, "interactions with Tabbed chrome clear the application origin");
+  assert.equal(afterChromeNativeCalls, 0, "document ownership survives clicks on Tabbed chrome");
+  assert.equal(afterChromeDialog.parent, secondHost);
 
   // Existing applications are never adopted a second time, and their render
   // calls do not consume an interaction needed by a subsequent new window.

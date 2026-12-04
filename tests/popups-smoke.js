@@ -149,6 +149,10 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
       },
       bringToFront() { this.frontCalls = (this.frontCalls ?? 0) + 1; }
     };
+    host.element.contains = target => [
+      ...host._tabbedApps.values(),
+      ...host.children.values()
+    ].some(app => app?.element?.contains?.(target));
     return host;
   }
 

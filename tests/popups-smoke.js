@@ -441,6 +441,28 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
   assert.equal(filePicker.parent, host);
   assert.equal(filePicker.element.classList.contains("tabbed-foundry-popup"), true);
 
+  // Foundry v14 uses DocumentOwnershipConfig for the Configure Ownership
+  // window. It is a utility overlay, not a document sheet that should become
+  // a new Tabbed tab.
+  firstDocument.dispatch("click", journalTarget, [journalTarget, journalDirectory.element]);
+  class DocumentOwnershipConfig extends DocumentSheetV2 {}
+  const ownershipConfig = new DocumentOwnershipConfig();
+  ownershipConfig.id = "document-ownership-config";
+  ownershipConfig.element = makeElement(doc);
+  const ownershipConfigResult = await renderRegistration.fn.call(
+    ownershipConfig,
+    nativeRender,
+    { force: true }
+  );
+  assert.equal(ownershipConfigResult, ownershipConfig);
+  assert.equal(ownershipConfig.parent, host);
+  assert.equal(host.children.get(ownershipConfig.id), ownershipConfig,
+    "DocumentOwnershipConfig is registered as an overlay child");
+  assert.equal(host._tabbedApps.has(ownershipConfig.id), false,
+    "DocumentOwnershipConfig must not be added to the Tabbed tab collection");
+  assert.equal(ownershipConfig.element.classList.contains("tabbed-foundry-popup"), true,
+    "DocumentOwnershipConfig receives the popup styling class");
+
   // Document sheets are new tabs, not floating overlays.
   firstDocument.dispatch("click", journalTarget, [journalTarget, journalDirectory.element]);
   class JournalEntrySheet extends DocumentSheetV2 {}

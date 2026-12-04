@@ -635,6 +635,73 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
   assert.equal(embeddedNativeRenderCalls, 0);
   assert.equal(host._tabbedApps.has(embeddedSheet.id), false);
 
+  // A newly-created JournalEntry is not a child of the document currently
+  // displayed in MEJ. When the click originates in MEJ, delegate that document
+  // to EnhancedJournal.open() instead of adopting its sheet as a Tabbed tab.
+  class EnhancedJournal extends ApplicationV2 {
+    static DEFAULT_OPTIONS = { id: "MonksEnhancedJournal" };
+    constructor() {
+      super();
+      this.options = { id: "MonksEnhancedJournal" };
+      this.openedDocuments = [];
+    }
+    async open(document, newtab, options) {
+      this.openedDocuments.push({ document, newtab, options });
+      this.document = document;
+    }
+  }
+  const enhancedJournal = new EnhancedJournal();
+  enhancedJournal.id = "enhanced-journal-owner";
+  enhancedJournal.rendered = true;
+  const enhancedJournalTarget = {};
+  enhancedJournal.element = makeElement(doc, [enhancedJournalTarget]);
+  host._tabbedApps.set(enhancedJournal.id, enhancedJournal);
+  firstDocument.dispatch("click", enhancedJournalTarget, [enhancedJournalTarget, enhancedJournal.element]);
+
+  const newlyCreatedEntry = {
+    documentName: "JournalEntry",
+    id: "newly-created-entry",
+    uuid: "JournalEntry.newly-created-entry"
+  };
+  class NewlyCreatedJournalEntrySheet extends ApplicationV2 {}
+  const newlyCreatedEntrySheet = new NewlyCreatedJournalEntrySheet();
+  newlyCreatedEntrySheet.id = "newly-created-entry-sheet";
+  newlyCreatedEntrySheet.document = newlyCreatedEntry;
+  newlyCreatedEntrySheet.element = makeElement(doc);
+  let newEntryNativeRenderCalls = 0;
+  const newEntryResult = await renderRegistration.fn.call(
+    newlyCreatedEntrySheet,
+    async function () {
+      newEntryNativeRenderCalls += 1;
+      this.rendered = true;
+      return this;
+    },
+    { force: true }
+  );
+  assert.equal(newEntryResult, enhancedJournal,
+    "a newly-created JournalEntry is routed through the MEJ navigation owner");
+  assert.equal(enhancedJournal.openedDocuments.length, 1);
+  assert.equal(enhancedJournal.openedDocuments[0].document, newlyCreatedEntry);
+  assert.equal(newEntryNativeRenderCalls, 0,
+    "the standalone JournalEntry sheet is not rendered for a document opened by MEJ");
+  assert.equal(host._tabbedApps.has(newlyCreatedEntrySheet.id), false,
+    "a JournalEntry created from MEJ does not become a new Tabbed tab");
+
+  // The MEJ navigation must not leave Tabbed's interaction context or routing
+  // queue blocked. A subsequent click in the same host can still open a modal.
+  firstDocument.dispatch("click", enhancedJournalTarget, [enhancedJournalTarget, enhancedJournal.element]);
+  const afterMejNavigationDialog = new DialogV2();
+  afterMejNavigationDialog.id = "after-mej-navigation-dialog";
+  afterMejNavigationDialog.element = makeElement(doc);
+  const afterMejNavigationResult = await renderRegistration.fn.call(
+    afterMejNavigationDialog,
+    nativeRender,
+    { force: true }
+  );
+  assert.equal(afterMejNavigationResult, afterMejNavigationDialog);
+  assert.equal(afterMejNavigationDialog.parent, host,
+    "subsequent Tabbed interactions remain routable after MEJ document navigation");
+
   // Unknown third-party ApplicationV2 subclasses are still routed globally;
   // the default is to adopt them as tabs rather than leave them in Foundry.
   firstDocument.dispatch("click", journalTarget, [journalTarget, journalDirectory.element]);
@@ -679,7 +746,7 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
   secondHost.element.ownerDocument = detachedMacroDocument.document;
   secondChild.element.ownerDocument = detachedMacroDocument.document;
   assert.ok(firstDocument.listeners.has("click"), "the first host remains bound to the shared main document");
-  assert.equal(firstDocument.listeners.get("click").length, 1, "the second host is removed from the former document without removing the first host's listener");
+  assert.equal(firstDocument.listeners.get("click").length, 2, "the second host is removed while the primary-workspace and first-host listeners remain");
 
   const detachedTarget = {};
   secondChild.element = makeElement(detachedMacroDocument.document, [detachedTarget]);

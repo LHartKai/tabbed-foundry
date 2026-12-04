@@ -10,9 +10,13 @@ const MODULE_ID = "tabbed-foundry";
 const POPUP_CLASS = "tabbed-foundry-popup";
 
 const { ApplicationV2, DialogV2 } = foundry.applications.api;
+const ApplicationV1 = foundry.appv1?.api?.Application ?? globalThis.Application;
 const ContextMenu = foundry.applications.ux?.ContextMenu;
 
 const applicationOwners = new WeakMap();
+const legacyApplicationOwners = new WeakMap();
+const legacyApplicationsByHost = new WeakMap();
+const legacyHostCleanup = new WeakSet();
 const pendingRoutes = new WeakMap();
 const contextMenuOwners = new WeakMap();
 const contextMenuElementOwners = new WeakMap();
@@ -31,6 +35,8 @@ const INTERACTION_EVENTS = [
 
 let popupCaptureInstalled = false;
 let contextMenuCaptureInstalled = false;
+let legacyCaptureInstalled = false;
+let legacyZIndex = 100010;
 
 function getTabbedHosts() {
   const api = game.modules.get(MODULE_ID)?.api;
@@ -93,6 +99,18 @@ function getHostForDocument(doc) {
   return null;
 }
 
+function getActiveTabbedContext() {
+  const context = activeTabbedContext;
+  if (
+    !context?.host?.rendered ||
+    !getTabbedHosts().includes(context.host)
+  ) {
+    activeTabbedContext = null;
+    return null;
+  }
+  return context;
+}
+
 function getOwnerContext(app) {
   const parentHost = findHostInParentChain(app);
   if (parentHost) {
@@ -117,12 +135,8 @@ function getOwnerContext(app) {
   // inside a detached Tabbed window. In that case app.element.ownerDocument
   // points to the wrong workspace. The origin captured from the initiating
   // Tabbed Document must take precedence over the new application's document.
-  if (
-    activeTabbedContext?.host?.rendered &&
-    getTabbedHosts().includes(activeTabbedContext.host)
-  ) {
-    return activeTabbedContext;
-  }
+  const activeContext = getActiveTabbedContext();
+  if (activeContext) return activeContext;
 
   const applicationDocument = getApplicationDocument(app);
   const docs = new Set([
@@ -559,6 +573,135 @@ function installApplicationCapture() {
   return true;
 }
 
+function getLegacyApplicationElement(app) {
+  const candidate = app?.element ?? app?._element;
+  if (!candidate) return null;
+  if (candidate.nodeType === 1) return candidate;
+  return candidate[0]?.nodeType === 1 ? candidate[0] : null;
+}
+
+function getLegacyOverlayContainer(targetHost) {
+  const hostElement = targetHost?.element;
+  const content = hostElement?.querySelector?.(":scope > .window-content") ??
+    hostElement?.querySelector?.(".window-content");
+  if (!content) return null;
+
+  let overlay = content.querySelector?.(":scope > .tabbed-foundry-legacy-overlays");
+  if (!overlay) {
+    overlay = content.ownerDocument.createElement("div");
+    overlay.className = "tabbed-foundry-legacy-overlays";
+    overlay.setAttribute("aria-label", "Janelas legadas do Tabbed Foundry");
+    content.appendChild(overlay);
+  }
+  return overlay;
+}
+
+function registerLegacyHostCleanup(targetHost) {
+  if (!targetHost || legacyHostCleanup.has(targetHost)) return;
+  legacyHostCleanup.add(targetHost);
+  targetHost.addEventListener?.("close", () => {
+    const apps = legacyApplicationsByHost.get(targetHost);
+    if (!apps) return;
+    for (const app of [...apps]) {
+      try {
+        if (app?.rendered) app.close?.();
+      } catch (error) {
+        console.warn("[" + MODULE_ID + "] Não foi possível fechar uma aplicação V1 pertencente ao host.", error);
+      }
+      legacyApplicationOwners.delete(app);
+    }
+    apps.clear();
+    legacyApplicationsByHost.delete(targetHost);
+  }, { once: true });
+}
+
+function moveLegacyApplicationToHost(app, targetHost) {
+  if (!app || !targetHost?.rendered) return false;
+  const root = getLegacyApplicationElement(app);
+  const overlay = getLegacyOverlayContainer(targetHost);
+  if (!root || !overlay) return false;
+
+  if (root.parentElement !== overlay) overlay.appendChild(root);
+
+  const rect = overlay.getBoundingClientRect();
+  const width = Number(app.position?.width) || root.offsetWidth || 480;
+  const height = Number(app.position?.height) || root.offsetHeight || 360;
+  const left = Math.max(8, Math.round((rect.width - width) / 2));
+  const top = Math.max(48, Math.round((rect.height - height) / 2));
+
+  root.classList.add("tabbed-foundry-legacy-child");
+  root.style.setProperty("position", "absolute", "important");
+  root.style.setProperty("left", left + "px", "important");
+  root.style.setProperty("top", top + "px", "important");
+  root.style.setProperty("z-index", String(legacyZIndex++), "important");
+  root.style.setProperty("pointer-events", "auto", "important");
+  root.style.setProperty("margin", "0", "important");
+
+  legacyApplicationOwners.set(app, targetHost);
+  let apps = legacyApplicationsByHost.get(targetHost);
+  if (!apps) {
+    apps = new Set();
+    legacyApplicationsByHost.set(targetHost, apps);
+  }
+  apps.add(app);
+  registerLegacyHostCleanup(targetHost);
+  targetHost.bringToFront?.();
+  return true;
+}
+
+function installLegacyApplicationCapture() {
+  if (
+    !ApplicationV1?.prototype ||
+    typeof ApplicationV1.prototype.render !== "function" ||
+    !game.modules.get("lib-wrapper")?.active ||
+    typeof libWrapper === "undefined"
+  ) {
+    console.warn("[" + MODULE_ID + "] ApplicationV1 ou libWrapper indisponível; janelas legadas manterão o comportamento nativo.");
+    return false;
+  }
+
+  try {
+    libWrapper.register(
+      MODULE_ID,
+      "foundry.appv1.api.Application.prototype.render",
+      function (wrapped, force = false, options = {}) {
+        const existingOwner = legacyApplicationOwners.get(this);
+        const context = existingOwner?.rendered
+          ? { host: existingOwner }
+          : getActiveTabbedContext();
+        const wasRendered = Boolean(this.rendered);
+        const result = wrapped(force, options);
+
+        // Capture first-time windows created from Tabbed, and keep refreshing
+        // already-owned legacy windows in their existing host. Do not steal a
+        // legacy app that was already open in the native Foundry workspace.
+        if (context?.host?.rendered && (!wasRendered || existingOwner === context.host)) {
+          if (!moveLegacyApplicationToHost(this, context.host)) {
+            console.warn(
+              "[" + MODULE_ID + "] Aplicação V1 criada a partir do Tabbed, mas seu elemento não pôde ser movido.",
+              { application: this, host: context.host }
+            );
+          }
+        }
+        return result;
+      },
+      "MIXED"
+    );
+
+    Hooks.on("closeApplicationV1", app => {
+      const owner = legacyApplicationOwners.get(app);
+      legacyApplicationOwners.delete(app);
+      if (owner) legacyApplicationsByHost.get(owner)?.delete(app);
+    });
+
+    legacyCaptureInstalled = true;
+  } catch (error) {
+    console.error("[" + MODULE_ID + "] Não foi possível instalar o roteador ApplicationV1.", error);
+    return false;
+  }
+  return true;
+}
+
 function getOwnerContextFromTarget(doc, target) {
   if (!doc || !target) return null;
   for (const host of getTabbedHosts()) {
@@ -687,6 +830,7 @@ function installLifecycleHooks() {
 
 Hooks.once("init", () => {
   installApplicationCapture();
+  installLegacyApplicationCapture();
   installContextMenuCapture();
   installLifecycleHooks();
 });
@@ -705,6 +849,11 @@ Hooks.once("ready", () => {
     enumerable: true,
     get: () => contextMenuCaptureInstalled
   });
+  Object.defineProperty(module.api, "legacyCaptureInstalled", {
+    configurable: true,
+    enumerable: true,
+    get: () => legacyCaptureInstalled
+  });
   Object.defineProperty(module.api, "ownershipRouting", {
     configurable: true,
     enumerable: true,
@@ -712,6 +861,7 @@ Hooks.once("ready", () => {
       strategy: "cross-document-interaction-ownership",
       crossDocumentOwnership: true,
       applicationV2: popupCaptureInstalled,
+      applicationV1: legacyCaptureInstalled,
       contextMenu: contextMenuCaptureInstalled
     })
   });

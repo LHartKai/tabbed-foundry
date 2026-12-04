@@ -174,10 +174,11 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
   secondChild.element = makeElement(doc, [secondTarget]);
   secondHost._tabbedApps.set(secondChild.id, secondChild);
 
+  const allHosts = [host, secondHost];
   const module = {
     api: {
       host,
-      get instances() { return [host, secondHost]; }
+      get instances() { return allHosts; }
     }
   };
   const context = {
@@ -684,6 +685,46 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
   }, {});
   assert.equal(afterChromeNativeCalls, 0, "document ownership survives clicks on Tabbed chrome");
   assert.equal(afterChromeDialog.parent, secondHost);
+
+  // Critical cross-document case: the user interacts with a child application
+  // in a detached Tabbed Document, but the new ApplicationV2 creates its
+  // HTMLElement in the primary Foundry Document. The owner must come from the
+  // initiating Tabbed interaction, not from the new element's ownerDocument.
+  const thirdDocument = makeDocument();
+  const thirdHost = makeHost("tabbed-third-session", thirdDocument.document, "tabbed-window-3");
+  const thirdTarget = {};
+  const thirdChild = new ApplicationV2();
+  thirdChild.id = "third-session-child";
+  thirdChild.rendered = true;
+  thirdChild.element = makeElement(thirdDocument.document, [thirdTarget]);
+  thirdHost._tabbedApps.set(thirdChild.id, thirdChild);
+  allHosts.push(thirdHost);
+  for (const callback of hooks.get("renderApplicationV2") ?? []) {
+    callback(thirdHost, { ownerDocument: thirdDocument.document });
+  }
+  thirdDocument.dispatch("click", thirdTarget, [thirdTarget, thirdChild.element]);
+
+  const crossDocumentDialog = new DialogV2();
+  crossDocumentDialog.id = "cross-document-dialog";
+  crossDocumentDialog.element = makeElement(doc); // deliberately the main Foundry Document
+  const crossDocumentResult = await renderRegistration.fn.call(crossDocumentDialog, nativeRender, { force: true });
+  assert.equal(crossDocumentResult, crossDocumentDialog);
+  assert.equal(crossDocumentDialog.parent, thirdHost, "a V2 window created in the main Document is routed back to the detached Tabbed host that originated the action");
+
+  // An interaction in the primary Foundry workspace clears the active Tabbed
+  // owner so unrelated native windows are not accidentally captured.
+  firstDocument.dispatch("click", {});
+  const afterNativeWorkspaceClick = new DialogV2();
+  afterNativeWorkspaceClick.id = "native-after-workspace-click";
+  afterNativeWorkspaceClick.element = makeElement(doc);
+  let nativeAfterClickCalls = 0;
+  await renderRegistration.fn.call(afterNativeWorkspaceClick, async function () {
+    nativeAfterClickCalls += 1;
+    this.rendered = true;
+    return this;
+  }, { force: true });
+  assert.equal(nativeAfterClickCalls, 1);
+  assert.equal(afterNativeWorkspaceClick.parent, null, "native workspace interaction restores native routing");
 
   // Existing applications are never adopted a second time, and their render
   // calls do not consume an interaction needed by a subsequent new window.

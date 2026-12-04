@@ -15,6 +15,15 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
     constructor() {
       this.rendered = false;
       this.parent = null;
+      this._listeners = new Map();
+      this.addEventListener = (type, callback) => {
+        const listeners = this._listeners.get(type) ?? [];
+        listeners.push(callback);
+        this._listeners.set(type, listeners);
+      };
+      this.dispatchAppEvent = (type, ...args) => {
+        for (const callback of this._listeners.get(type) ?? []) callback(...args);
+      };
       this.element = {
         ownerDocument: null,
         hidden: false,
@@ -97,10 +106,19 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
       },
       createElement() {
         const element = makeElement(document);
+        element.children = [];
         element.appendChild = child => {
           child.parentElement = element;
           child.ownerDocument = document;
+          element.children.push(child);
           return child;
+        };
+        element.remove = () => {
+          const parent = element.parentElement;
+          if (!parent?.children) return;
+          const index = parent.children.indexOf(element);
+          if (index >= 0) parent.children.splice(index, 1);
+          element.parentElement = null;
         };
         return element;
       },
@@ -191,11 +209,11 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
     ].some(app => app?.element?.contains?.(target));
     const windowContent = {
       ownerDocument: doc,
-      overlay: null,
+      children: [],
       getBoundingClientRect() { return { width: 1100, height: 760 }; },
-      querySelector() { return this.overlay; },
+      querySelector() { return null; },
       appendChild(child) {
-        this.overlay = child;
+        this.children.push(child);
         child.parentElement = this;
         child.ownerDocument = doc;
         return child;
@@ -710,6 +728,60 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
     "the standalone JournalEntry sheet is not rendered for a document opened by MEJ");
   assert.equal(host._tabbedApps.has(newlyCreatedEntrySheet.id), false,
     "a JournalEntry created from MEJ does not become a new Tabbed tab");
+
+  // Reproduce MEJ 14.02's create-entry flow: the initial click is in MEJ,
+  // the native directory opens a modal create dialog, and the final Journal
+  // sheet is rendered after clicking the dialog. The origin must survive both
+  // application transitions so the entry opens inside MEJ, not as a Tabbed tab.
+  firstDocument.dispatch("click", enhancedJournalTarget, [enhancedJournalTarget, enhancedJournal.element]);
+  const createEntryDialog = new DialogV2();
+  createEntryDialog.id = "mej-create-entry-dialog";
+  createEntryDialog.options = { modal: true };
+  const createEntryDialogTarget = {};
+  createEntryDialog.element = makeElement(doc, [createEntryDialogTarget]);
+  const createEntryDialogResult = await renderRegistration.fn.call(
+    createEntryDialog,
+    nativeRender,
+    { force: true }
+  );
+  assert.equal(createEntryDialogResult, createEntryDialog);
+  assert.equal(createEntryDialog.parent, host,
+    "MEJ's intermediate create dialog stays in the originating Tabbed window");
+  assert.equal(createEntryDialog.options.modal, false,
+    "a modal DialogV2 routed into a detached Tabbed window no longer installs a global Foundry modal blocker");
+  assert.ok(
+    host.element.querySelector().children.some(child => child.className === "tabbed-foundry-modal-shield"),
+    "the modal state is represented by a local shield inside the Tabbed window"
+  );
+
+  firstDocument.dispatch("click", createEntryDialogTarget, [createEntryDialogTarget, createEntryDialog.element]);
+  const entryFromModal = {
+    documentName: "JournalEntry",
+    id: "entry-created-through-dialog",
+    uuid: "JournalEntry.entry-created-through-dialog"
+  };
+  const entryFromModalSheet = new NewlyCreatedJournalEntrySheet();
+  entryFromModalSheet.id = "entry-created-through-dialog-sheet";
+  entryFromModalSheet.document = entryFromModal;
+  entryFromModalSheet.element = makeElement(doc);
+  const entryFromModalResult = await renderRegistration.fn.call(
+    entryFromModalSheet,
+    nativeRender,
+    { force: true }
+  );
+  assert.equal(entryFromModalResult, enhancedJournal,
+    "a Journal created through an intermediate dialog is returned to its original MEJ application");
+  assert.equal(enhancedJournal.openedDocuments.at(-1).document, entryFromModal);
+  assert.equal(host._tabbedApps.has(entryFromModalSheet.id), false,
+    "a Journal created after a MEJ dialog does not become a separate Tabbed tab");
+
+  createEntryDialog.dispatchAppEvent("close");
+  for (const callback of hooks.get("closeApplicationV2") ?? []) callback(createEntryDialog);
+  assert.equal(
+    host.element.querySelector().children.some(child => child.className === "tabbed-foundry-modal-shield"),
+    false,
+    "closing the modal dialog removes the Tabbed-local shield"
+  );
 
   // MEJ can resolve open() without switching tabs when a nested subsheet
   // refuses to close. In that case, the new Journal sheet must not disappear.

@@ -10,3 +10,19 @@
 .tabbed-foundry-popup > .window-content * {
   pointer-events: auto !important;
 }
+
+
+/* Legacy ApplicationV1 windows created by Tabbed children are relocated into
+   the detached host's content layer. They remain floating windows, but belong
+   to the Tabbed BrowserWindow rather than the main Foundry workspace. */
+.tabbed-foundry-legacy-overlays {
+  position: absolute;
+  inset: 0;
+  z-index: 100008;
+  overflow: visible;
+  pointer-events: none;
+}
+
+.tabbed-foundry-legacy-overlays > .tabbed-foundry-legacy-child {
+  pointer-events: auto !important;
+}

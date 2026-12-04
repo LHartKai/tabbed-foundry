@@ -8,6 +8,8 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
 (async () => {
   const hooks = new Map();
   const registrations = [];
+  let renderRegistration = null;
+  let nativeRender = null;
 
   class ApplicationV2 {
     constructor() {
@@ -32,7 +34,15 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
       return this;
     }
   }
-  class DialogV2 extends ApplicationV2 {}
+  class DialogV2 extends ApplicationV2 {
+    static async confirm(options = {}) {
+      const dialog = new DialogV2();
+      dialog.id = "dialogv2-static-confirm";
+      dialog.element = makeElement(doc);
+      dialog.config = options;
+      return renderRegistration.fn.call(dialog, nativeRender, { force: true });
+    }
+  }
   class DocumentSheetV2 extends ApplicationV2 {}
   class ContextMenu {
     constructor(menuItem) {
@@ -209,7 +219,7 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
   vm.runInNewContext(source, context, { filename: "tabbed-popups.js" });
   for (const callback of hooks.get("init") ?? []) callback();
 
-  const renderRegistration = registrations.find(entry =>
+  renderRegistration = registrations.find(entry =>
     entry.target === "foundry.applications.api.ApplicationV2.prototype.render"
   );
   assert.ok(renderRegistration, "all new ApplicationV2 renders use one global routing point");
@@ -224,7 +234,7 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
     assert.ok(firstDocument.listeners.has(type), "the global interaction listener observes " + type);
   }
 
-  const nativeRender = async function (options) {
+  nativeRender = async function (options) {
     this.rendered = true;
     this.renderOptions = options;
     return this;
@@ -253,6 +263,13 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
   assert.equal(host.children.get(confirmation.id), confirmation);
   assert.equal(confirmation.element.classList.contains("tabbed-foundry-popup"), true);
   assert.equal(confirmation.renderOptions.force, true);
+
+  // Exercise the real static helper shape used by Foundry modules, rather
+  // than testing only direct construction and render().
+  firstDocument.dispatch("click", journalTarget);
+  const staticConfirmation = await DialogV2.confirm({ content: "Confirm?" });
+  assert.equal(staticConfirmation.id, "dialogv2-static-confirm");
+  assert.equal(staticConfirmation.parent, host, "DialogV2.confirm() routes through the same ownership manager");
 
   // A new modal opened from another managed application (including a previous
   // pop-up) is also captured by the same global document listener.
@@ -581,6 +598,43 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
   const detachedResult = await renderRegistration.fn.call(detachedDialog, nativeRender, {});
   assert.equal(detachedResult, detachedDialog);
   assert.equal(detachedDialog.parent, secondHost, "a macro-created host captures pop-ups in its own Electron document");
+
+  // An async action in one detached host must not be redirected when the user
+  // interacts with a different Tabbed session before that action finishes.
+  let releaseDelayedOperation;
+  const delayedOperationGate = new Promise(resolve => {
+    releaseDelayedOperation = resolve;
+  });
+  const delayedTarget = {};
+  secondChild.element = makeElement(detachedMacroDocument.document, [delayedTarget]);
+  detachedMacroDocument.dispatch("click", delayedTarget, [delayedTarget, secondChild.element]);
+  const delayedDialog = new DialogV2();
+  delayedDialog.id = "delayed-second-host-dialog";
+  delayedDialog.element = makeElement(detachedMacroDocument.document);
+  const delayedRoute = (async () => {
+    await delayedOperationGate;
+    return renderRegistration.fn.call(delayedDialog, nativeRender, { force: true });
+  })();
+  await Promise.resolve();
+  firstDocument.dispatch("click", journalTarget, [journalTarget, journalDirectory.element]);
+  releaseDelayedOperation();
+  const delayedResult = await delayedRoute;
+  assert.equal(delayedResult, delayedDialog);
+  assert.equal(delayedDialog.parent, secondHost, "a pending operation remains bound to its own Document and host");
+
+  // A truly native document must not inherit ownership from either Tabbed host.
+  const nativeDocumentContext = makeDocument();
+  const nativeDialog = new DialogV2();
+  nativeDialog.id = "unowned-native-dialog";
+  nativeDialog.element = makeElement(nativeDocumentContext.document);
+  let nativeDocumentRenderCalls = 0;
+  await renderRegistration.fn.call(nativeDialog, async function () {
+    nativeDocumentRenderCalls += 1;
+    this.rendered = true;
+    return this;
+  }, { force: true });
+  assert.equal(nativeDocumentRenderCalls, 1);
+  assert.equal(nativeDialog.parent, null, "applications created in an unowned document retain native behavior");
 
   // Focus changes do not erase ownership for the detached host document.
   // A delayed operation that completes after focus moves still belongs to Tabbed.

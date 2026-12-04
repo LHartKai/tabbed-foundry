@@ -8,7 +8,7 @@
  */
 const MODULE_ID = "tabbed-foundry";
 const POPUP_CLASS = "tabbed-foundry-popup";
-const ROUTER_BUILD = "2026-12-04-cross-document-ownership-v2";
+const ROUTER_BUILD = "2026-12-04-ownership-config-overlay-v1";
 let lastRoutingDecision = null;
 
 const { ApplicationV2, DialogV2 } = foundry.applications.api;
@@ -456,6 +456,7 @@ const OVERLAY_APPLICATIONS = new Set([
   "FormulaEditor",
   "DocumentSheetConfig",
   "PermissionConfig",
+  "DocumentOwnershipConfig",
   "ShapeConfig",
   "CombatTrackerConfig",
   "CompendiumArtConfig",

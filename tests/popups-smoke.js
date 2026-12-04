@@ -776,6 +776,11 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
   assert.equal(enhancedJournal.openedDocuments.at(-1).document, entryFromModal);
   assert.equal(host._tabbedApps.has(entryFromModalSheet.id), false,
     "a Journal created after a MEJ dialog does not become a separate Tabbed tab");
+  assert.equal(
+    host.element.querySelector().children.some(child => child.className === "tabbed-foundry-modal-shield"),
+    false,
+    "successful MEJ navigation releases the originating modal shield even before the dialog close callback"
+  );
 
   createEntryDialog.dispatchAppEvent("close");
   for (const callback of hooks.get("closeApplicationV2") ?? []) callback(createEntryDialog);

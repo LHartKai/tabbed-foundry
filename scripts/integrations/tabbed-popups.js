@@ -8,7 +8,7 @@
  */
 const MODULE_ID = "tabbed-foundry";
 const POPUP_CLASS = "tabbed-foundry-popup";
-const ROUTER_BUILD = "2026-12-04-mej-navigation-context-isolation-v3";
+const ROUTER_BUILD = "2026-12-04-mej-navigation-context-isolation-v4";
 let lastRoutingDecision = null;
 
 const { ApplicationV2, DialogV2 } = foundry.applications.api;
@@ -383,6 +383,11 @@ function bindPrimaryWorkspaceDocument() {
       return;
     }
 
+    // Clear both the global fallback and the primary Document's stored
+    // ownership. Keeping the per-document entry would let a later native
+    // ApplicationV2 render inherit a stale Tabbed host after the user has
+    // explicitly returned to the primary Foundry workspace.
+    interactionContexts.delete(doc);
     activeTabbedContext = null;
   };
 

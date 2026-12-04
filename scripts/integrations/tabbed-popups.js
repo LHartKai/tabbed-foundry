@@ -8,7 +8,7 @@
  */
 const MODULE_ID = "tabbed-foundry";
 const POPUP_CLASS = "tabbed-foundry-popup";
-const ROUTER_BUILD = "2026-12-04-mej-navigation-context-isolation-v2";
+const ROUTER_BUILD = "2026-12-04-mej-navigation-context-isolation-v3";
 let lastRoutingDecision = null;
 
 const { ApplicationV2, DialogV2 } = foundry.applications.api;
@@ -144,15 +144,19 @@ function getOwnerContext(app) {
   // some other window. This prevents an async action from session B being
   // redirected to session A merely because A received a later click.
   //
-  // When Foundry creates the new element in its primary Document instead,
-  // that ownerDocument is not the origin. In that cross-document case, prefer
-  // the active origin captured from the detached Tabbed window.
-  if (
-    applicationDocument &&
-    applicationDocument !== globalThis.document &&
-    isValidContext(documentContext)
-  ) {
-    return documentContext;
+  // A non-primary Document with no Tabbed owner is genuinely native. Do not
+  // let it inherit a stale global Tabbed context from an unrelated window.
+  if (applicationDocument && applicationDocument !== globalThis.document) {
+    if (isValidContext(documentContext)) return documentContext;
+    const documentHost = getHostForDocument(applicationDocument);
+    if (documentHost) {
+      return {
+        host: documentHost,
+        document: applicationDocument,
+        sourceApps: []
+      };
+    }
+    return null;
   }
 
   // Cross-document fallback: a new ApplicationV2 may create its element in the
@@ -163,13 +167,9 @@ function getOwnerContext(app) {
 
   if (isValidContext(documentContext)) return documentContext;
 
-  const docs = new Set([
-    applicationDocument ?? globalThis.document
-  ].filter(Boolean));
-
-  for (const doc of docs) {
-    const host = getHostForDocument(doc);
-    if (host) return { host, document: doc, sourceApps: [] };
+  if (applicationDocument) {
+    const host = getHostForDocument(applicationDocument);
+    if (host) return { host, document: applicationDocument, sourceApps: [] };
   }
 
   // Foundry updates its active Application when a user interacts with a

@@ -560,11 +560,22 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
   class ThirdPartyApplication extends ApplicationV2 {}
   const thirdParty = new ThirdPartyApplication();
   thirdParty.id = "third-party-application";
-  thirdParty.element = makeElement(doc);
+  const thirdPartyActionTarget = {};
+  thirdParty.element = makeElement(doc, [thirdPartyActionTarget]);
   const thirdPartyResult = await renderRegistration.fn.call(thirdParty, nativeRender, {});
   assert.equal(thirdPartyResult, thirdParty);
   assert.equal(thirdParty.parent, host, "unknown ApplicationV2 subclasses are not left in the native Foundry workspace");
   assert.equal(host._tabbedApps.get(thirdParty.id), thirdParty);
+
+  // A second-generation application created by an unknown third-party app
+  // inherits the same host ownership without any module-specific integration.
+  firstDocument.dispatch("click", thirdPartyActionTarget, [thirdPartyActionTarget, thirdParty.element]);
+  const thirdPartyDialog = new DialogV2();
+  thirdPartyDialog.id = "third-party-child-dialog";
+  thirdPartyDialog.element = makeElement(doc);
+  const thirdPartyDialogResult = await renderRegistration.fn.call(thirdPartyDialog, nativeRender, { force: true });
+  assert.equal(thirdPartyDialogResult, thirdPartyDialog);
+  assert.equal(thirdPartyDialog.parent, host, "nested third-party interfaces remain owned by the original Tabbed session");
 
   // The most recently interacted-with app determines ownership when multiple
   // Tabbed hosts share one Document.

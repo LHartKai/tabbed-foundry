@@ -473,7 +473,12 @@ function findInternalNavigationOwner(app, context) {
       isMonksEnhancedJournalApplication(sourceApp) &&
       isJournalDocument(targetDocument)
     ) {
-      return { type: "open", sourceApp, targetDocument };
+      return {
+        type: "open",
+        sourceApp,
+        targetDocument,
+        verifyMEJNavigation: true
+      };
     }
     if (sameClass && sourceId !== null && sourceId === targetId) {
       return { type: "reuse", sourceApp };
@@ -492,12 +497,42 @@ function findInternalNavigationOwner(app, context) {
   return null;
 }
 
+function didMEJNavigateToDocument(sourceApp, targetDocument) {
+  const entity = targetDocument?.documentName === "JournalEntryPage"
+    ? targetDocument.parent
+    : targetDocument;
+  const expectedEntityId = entity?.uuid;
+  if (!expectedEntityId) return false;
+
+  const activeTab = sourceApp?.tabs?.find?.(tab => tab?.active) ??
+    sourceApp?.tabs?.active?.(false) ??
+    null;
+  if (!activeTab || activeTab.entityId !== expectedEntityId) return false;
+
+  if (targetDocument?.documentName === "JournalEntryPage") {
+    return String(activeTab.pageId ?? "") === String(targetDocument.id ?? "");
+  }
+  return true;
+}
+
 async function routeInternalNavigation(app, navigation) {
   if (!navigation) return null;
   if (navigation.type === "reuse") return navigation.sourceApp;
 
   const options = { ...(app?.options ?? {}) };
-  await navigation.sourceApp.open(navigation.targetDocument, options.newtab, options);
+  const result = await navigation.sourceApp.open(navigation.targetDocument, options.newtab, options);
+  if (result === false) return null;
+
+  // MEJ's open() can resolve without changing the visible tab when an
+  // embedded subsheet refuses to close. Do not swallow the newly-created
+  // Journal sheet in that case; let the normal Tabbed adoption path handle it.
+  if (
+    navigation.verifyMEJNavigation &&
+    !didMEJNavigateToDocument(navigation.sourceApp, navigation.targetDocument)
+  ) {
+    return null;
+  }
+
   return navigation.sourceApp;
 }
 
@@ -547,7 +582,23 @@ async function routeApplication(app, targetHost, options, originContext, nativeR
 
   if (!embedded) {
     const navigation = findInternalNavigationOwner(app, originContext);
-    if (navigation) return routeInternalNavigation(app, navigation);
+    if (navigation) {
+      try {
+        const navigationResult = await routeInternalNavigation(app, navigation);
+        if (navigationResult) return navigationResult;
+        if (navigation.verifyMEJNavigation) {
+          console.warn(
+            "[" + MODULE_ID + "] O Monk's Enhanced Journal não confirmou a navegação para o Journal criado; a ficha será aberta como uma aba normal do Tabbed Foundry.",
+            { source: navigation.sourceApp, document: navigation.targetDocument }
+          );
+        }
+      } catch (error) {
+        console.error(
+          "[" + MODULE_ID + "] A navegação interna do Journal falhou; usando a abertura normal no Tabbed Foundry.",
+          error
+        );
+      }
+    }
   }
 
   if (pendingRoutes.has(app)) return pendingRoutes.get(app);

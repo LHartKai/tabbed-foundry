@@ -8,6 +8,8 @@
  */
 const MODULE_ID = "tabbed-foundry";
 const POPUP_CLASS = "tabbed-foundry-popup";
+const ROUTER_BUILD = "2026-12-04-cross-document-ownership-v2";
+let lastRoutingDecision = null;
 
 const { ApplicationV2, DialogV2 } = foundry.applications.api;
 const ApplicationV1 = foundry.appv1?.api?.Application ?? globalThis.Application;
@@ -548,8 +550,24 @@ function installApplicationCapture() {
 
         const context = getOwnerContext(this);
         if (!context?.host || (this.parent && isManagedByHost(this, context.host))) {
+          lastRoutingDecision = {
+            build: ROUTER_BUILD,
+            type: "native",
+            application: this?.constructor?.name ?? "Unknown",
+            applicationDocument: getApplicationDocument(this)?.URL ?? null,
+            activeHost: activeTabbedContext?.host?.id ?? null,
+            reason: context?.host ? "already-parented-outside-managed-host" : "no-tabbed-owner-context"
+          };
           return wrapped(options, legacyOptions);
         }
+
+        lastRoutingDecision = {
+          build: ROUTER_BUILD,
+          type: "tabbed",
+          application: this?.constructor?.name ?? "Unknown",
+          host: context.host.id,
+          sourceDocumentMatches: getApplicationDocument(this) === context.document
+        };
 
         const renderOptions = typeof options === "boolean"
           ? { ...(legacyOptions ?? {}), force: options }
@@ -671,6 +689,14 @@ function installLegacyApplicationCapture() {
           : getActiveTabbedContext();
         const wasRendered = Boolean(this.rendered);
         const result = wrapped(force, options);
+
+        lastRoutingDecision = {
+          build: ROUTER_BUILD,
+          type: context?.host?.rendered && (!wasRendered || existingOwner === context.host) ? "tabbed-v1" : "native-v1",
+          application: this?.constructor?.name ?? "Unknown",
+          host: context?.host?.id ?? existingOwner?.id ?? null,
+          elementFound: Boolean(getLegacyApplicationElement(this))
+        };
 
         // Capture first-time windows created from Tabbed, and keep refreshing
         // already-owned legacy windows in their existing host. Do not steal a
@@ -858,11 +884,27 @@ Hooks.once("ready", () => {
     configurable: true,
     enumerable: true,
     value: Object.freeze({
+      build: ROUTER_BUILD,
       strategy: "cross-document-interaction-ownership",
       crossDocumentOwnership: true,
       applicationV2: popupCaptureInstalled,
       applicationV1: legacyCaptureInstalled,
       contextMenu: contextMenuCaptureInstalled
     })
+  });
+  module.api.getRoutingDiagnostics = () => ({
+    build: ROUTER_BUILD,
+    activeHost: getActiveTabbedContext()?.host?.id ?? null,
+    activeDocumentUrl: getActiveTabbedContext()?.document?.URL ?? null,
+    popupCaptureInstalled,
+    legacyCaptureInstalled,
+    contextMenuCaptureInstalled,
+    lastDecision: lastRoutingDecision ? { ...lastRoutingDecision } : null
+  });
+  console.info("[" + MODULE_ID + "] Interface ownership router loaded.", {
+    build: ROUTER_BUILD,
+    applicationV2: popupCaptureInstalled,
+    applicationV1: legacyCaptureInstalled,
+    contextMenu: contextMenuCaptureInstalled
   });
 });

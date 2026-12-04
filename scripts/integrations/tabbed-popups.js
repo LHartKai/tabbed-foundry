@@ -8,7 +8,7 @@
  */
 const MODULE_ID = "tabbed-foundry";
 const POPUP_CLASS = "tabbed-foundry-popup";
-const ROUTER_BUILD = "2026-12-04-mej-navigation-context-isolation-v5";
+const ROUTER_BUILD = "2026-12-04-mej-origin-chain-local-modal-v1";
 let lastRoutingDecision = null;
 
 const { ApplicationV2, DialogV2 } = foundry.applications.api;
@@ -16,6 +16,9 @@ const ApplicationV1 = foundry.appv1?.api?.Application ?? globalThis.Application;
 const ContextMenu = foundry.applications.ux?.ContextMenu;
 
 const applicationOwners = new WeakMap();
+const applicationOriginContexts = new WeakMap();
+const modalOptionOverrides = new WeakMap();
+const localModalShields = new WeakMap();
 const legacyApplicationOwners = new WeakMap();
 const legacyApplicationsByHost = new WeakMap();
 const legacyHostCleanup = new WeakSet();
@@ -447,12 +450,31 @@ function isDescendantDocument(document, ancestor) {
   return false;
 }
 
+function getOriginatingApplications(context) {
+  const sources = new Set(context?.sourceApps ?? []);
+  const pending = [...sources];
+
+  while (pending.length) {
+    const sourceApp = pending.pop();
+    const origin = applicationOriginContexts.get(sourceApp);
+    if (!origin || origin.host !== context?.host) continue;
+    for (const ancestor of origin.sourceApps ?? []) {
+      if (ancestor && !sources.has(ancestor)) {
+        sources.add(ancestor);
+        pending.push(ancestor);
+      }
+    }
+  }
+  return sources;
+}
+
 function findInternalNavigationOwner(app, context) {
   const targetDocument = getDocumentForApplication(app);
   const managed = getManagedApplications(context?.host);
+  const originatingApps = getOriginatingApplications(context);
   const sourceApps = new Set([
     ...managed,
-    ...(context?.sourceApps ?? [])
+    ...originatingApps
   ]);
 
   for (const sourceApp of sourceApps) {
@@ -464,10 +486,11 @@ function findInternalNavigationOwner(app, context) {
     const targetId = getConfiguredApplicationId(app);
 
     // Monk's Enhanced Journal owns journal navigation through its open()
-    // method. Newly-created entries are not necessarily descendants of the
-    // document currently displayed in MEJ, so ancestry alone cannot identify
-    // this flow. Restrict the special case to the app that received this click.
-    const isCurrentInteractionSource = (context?.sourceApps ?? []).includes(sourceApp);
+    // method. A create-entry flow may cross a DialogV2 prompt between the
+    // initial MEJ click and the final sheet render, so follow the retained
+    // origin chain instead of requiring the last clicked application itself
+    // to be MEJ.
+    const isCurrentInteractionSource = originatingApps.has(sourceApp);
     if (
       isCurrentInteractionSource &&
       isMonksEnhancedJournalApplication(sourceApp) &&
@@ -551,8 +574,86 @@ const OVERLAY_APPLICATIONS = new Set([
 
 function isOverlayApplication(app) {
   return app instanceof DialogV2 ||
+    app?.options?.modal === true ||
     app?.options?.window?.modal === true ||
     OVERLAY_APPLICATIONS.has(app?.constructor?.name);
+}
+
+function disableGlobalModalForTabbedDialog(app) {
+  if (!(app instanceof DialogV2) || app?.options?.modal !== true) return true;
+  const originalDescriptor = Object.getOwnPropertyDescriptor(app, "options");
+  const originalOptions = app.options;
+
+  try {
+    Object.defineProperty(app, "options", {
+      configurable: true,
+      enumerable: originalDescriptor?.enumerable ?? true,
+      writable: true,
+      value: { ...originalOptions, modal: false }
+    });
+    modalOptionOverrides.set(app, { originalDescriptor, originalOptions });
+    return true;
+  } catch (error) {
+    console.warn(
+      "[" + MODULE_ID + "] Não foi possível converter um DialogV2 modal em modal local; mantendo a renderização nativa para não bloquear o documento principal.",
+      error
+    );
+    return false;
+  }
+}
+
+function restoreDialogModalOption(app) {
+  const override = modalOptionOverrides.get(app);
+  if (!override) return;
+  try {
+    if (override.originalDescriptor) {
+      Object.defineProperty(app, "options", override.originalDescriptor);
+    } else {
+      delete app.options;
+    }
+  } catch (error) {
+    console.warn("[" + MODULE_ID + "] Não foi possível restaurar as opções originais do DialogV2.", error);
+  }
+  modalOptionOverrides.delete(app);
+}
+
+function addLocalModalShield(app, targetHost) {
+  if (!modalOptionOverrides.has(app)) return;
+  const container = targetHost?.window?.content ??
+    targetHost?.element?.querySelector?.(":scope > .window-content") ??
+    targetHost?.element?.querySelector?.(".window-content");
+  const doc = container?.ownerDocument ?? targetHost?.element?.ownerDocument;
+  if (!container || !doc) return;
+
+  let record = localModalShields.get(targetHost);
+  if (!record) {
+    const shield = doc.createElement("div");
+    shield.className = "tabbed-foundry-modal-shield";
+    shield.setAttribute("aria-hidden", "true");
+    container.appendChild(shield);
+    record = { shield, dialogs: new Set() };
+    localModalShields.set(targetHost, record);
+  }
+
+  record.dialogs.add(app);
+  const cleanup = () => {
+    record.dialogs.delete(app);
+    if (record.dialogs.size) return;
+    record.shield.remove();
+    localModalShields.delete(targetHost);
+  };
+  app.addEventListener?.("close", cleanup, { once: true });
+}
+
+function rememberOwnedApplication(app, targetHost, originContext = null) {
+  if (!app || !targetHost) return;
+  applicationOwners.set(app, targetHost);
+  if (originContext?.host === targetHost && originContext.sourceApps?.length) {
+    applicationOriginContexts.set(app, {
+      host: targetHost,
+      sourceApps: [...originContext.sourceApps]
+    });
+  }
 }
 
 function isManagedByHost(app, targetHost) {
@@ -576,7 +677,7 @@ async function routeApplication(app, targetHost, options, originContext, nativeR
 
   if (app.rendered && !embedded && !app.parent) return nativeRender();
   if (app.parent && isManagedByHost(app.parent, targetHost)) {
-    rememberOwnedApplication(app, targetHost);
+    rememberOwnedApplication(app, targetHost, originContext);
     return nativeRender();
   }
 
@@ -601,6 +702,8 @@ async function routeApplication(app, targetHost, options, originContext, nativeR
     }
   }
 
+  if (!disableGlobalModalForTabbedDialog(app)) return nativeRender();
+
   if (pendingRoutes.has(app)) return pendingRoutes.get(app);
 
   const route = (async () => {
@@ -611,13 +714,15 @@ async function routeApplication(app, targetHost, options, originContext, nativeR
           await targetHost.ensureDetachedWindow();
           await targetHost.renderChild(app, options);
           app.element?.classList.add(POPUP_CLASS);
-          rememberOwnedApplication(app, targetHost);
+          rememberOwnedApplication(app, targetHost, originContext);
+          addLocalModalShield(app, targetHost);
+          app.bringToFront?.();
           targetHost.bringToFront();
           return app;
         });
       } else {
         await targetHost.adopt(app, options);
-        rememberOwnedApplication(app, targetHost);
+        rememberOwnedApplication(app, targetHost, originContext);
       }
       return app;
     } catch (error) {
@@ -954,7 +1059,12 @@ function installLifecycleHooks() {
     if (host && win?.document) unbindHostFromDocument(host, win.document);
   });
 
-  Hooks.on("closeApplicationV2", app => applicationOwners.delete(app));
+  Hooks.on("closeApplicationV2", app => {
+    applicationOwners.delete(app);
+    applicationOriginContexts.delete(app);
+    const override = modalOptionOverrides.has(app);
+    if (override) restoreDialogModalOption(app);
+  });
 }
 
 Hooks.once("init", () => {

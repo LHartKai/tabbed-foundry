@@ -8,7 +8,7 @@
  */
 const MODULE_ID = "tabbed-foundry";
 const POPUP_CLASS = "tabbed-foundry-popup";
-const ROUTER_BUILD = "2026-12-04-mej-navigation-context-isolation-v4";
+const ROUTER_BUILD = "2026-12-04-mej-navigation-context-isolation-v5";
 let lastRoutingDecision = null;
 
 const { ApplicationV2, DialogV2 } = foundry.applications.api;
@@ -138,15 +138,15 @@ function getOwnerContext(app) {
     : null;
   const isValidContext = context =>
     context?.host?.rendered && getTabbedHosts().includes(context.host);
+  const primaryDocument = primaryDocumentBinding?.document ?? globalThis.document;
+  const isPrimaryDocument = applicationDocument
+    ? applicationDocument === primaryDocument
+    : Boolean(primaryDocument);
 
-  // When the new application is created in a detached Tabbed Document, that
-  // document's interaction context is stronger than the last interaction in
-  // some other window. This prevents an async action from session B being
-  // redirected to session A merely because A received a later click.
-  //
-  // A non-primary Document with no Tabbed owner is genuinely native. Do not
-  // let it inherit a stale global Tabbed context from an unrelated window.
-  if (applicationDocument && applicationDocument !== globalThis.document) {
+  // A detached Document is authoritative for an action created in that
+  // window. It must not be overridden by a later click in another Tabbed
+  // session, and an unowned detached Document must remain native.
+  if (applicationDocument && !isPrimaryDocument) {
     if (isValidContext(documentContext)) return documentContext;
     const documentHost = getHostForDocument(applicationDocument);
     if (documentHost) {
@@ -159,17 +159,18 @@ function getOwnerContext(app) {
     return null;
   }
 
-  // Cross-document fallback: a new ApplicationV2 may create its element in the
-  // primary Foundry Document even though the initiating interaction came from
-  // a detached Tabbed window.
-  const activeContext = getActiveTabbedContext();
-  if (activeContext) return activeContext;
+  // A new ApplicationV2 can create its element in the primary Foundry
+  // Document even when the action started in a detached Tabbed window. In
+  // that case the active origin, not the shared primary Document, is decisive.
+  if (isPrimaryDocument) {
+    const activeContext = getActiveTabbedContext();
+    if (activeContext) return activeContext;
+    if (isValidContext(documentContext)) return documentContext;
 
-  if (isValidContext(documentContext)) return documentContext;
-
-  if (applicationDocument) {
-    const host = getHostForDocument(applicationDocument);
-    if (host) return { host, document: applicationDocument, sourceApps: [] };
+    // The primary Document may also be registered to a Tabbed host while the
+    // host is being detached. That registration alone is not ownership: only
+    // an actual interaction inside the host should route a new app to Tabbed.
+    return null;
   }
 
   // Foundry updates its active Application when a user interacts with a

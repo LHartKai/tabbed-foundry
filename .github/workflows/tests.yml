@@ -1,5 +1,5 @@
 name: Validate Tabbed Foundry
-# Ownership router regression suite includes static DialogV2 helpers and nested third-party applications.
+# Ownership router regression suite covers nested third-party apps and composite-owner changes between tab interactions.
 
 on:
   pull_request:

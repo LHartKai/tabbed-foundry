@@ -645,6 +645,19 @@ function addLocalModalShield(app, targetHost) {
   app.addEventListener?.("close", cleanup, { once: true });
 }
 
+function removeLocalModalShield(app) {
+  for (const host of getTabbedHosts()) {
+    const record = localModalShields.get(host);
+    if (!record?.dialogs.has(app)) continue;
+    record.dialogs.delete(app);
+    if (!record.dialogs.size) {
+      record.shield.remove();
+      localModalShields.delete(host);
+    }
+    break;
+  }
+}
+
 function rememberOwnedApplication(app, targetHost, originContext = null) {
   if (!app || !targetHost) return;
   applicationOwners.set(app, targetHost);
@@ -661,10 +674,6 @@ function isManagedByHost(app, targetHost) {
   if (findHostInParentChain(app) === targetHost) return true;
   if (applicationOwners.get(app) === targetHost) return true;
   return getManagedApplications(targetHost).has(app);
-}
-
-function rememberOwnedApplication(app, targetHost) {
-  if (app && targetHost) applicationOwners.set(app, targetHost);
 }
 
 async function routeApplication(app, targetHost, options, originContext, nativeRender) {
@@ -727,6 +736,8 @@ async function routeApplication(app, targetHost, options, originContext, nativeR
       return app;
     } catch (error) {
       app.element?.classList.remove(POPUP_CLASS);
+      removeLocalModalShield(app);
+      restoreDialogModalOption(app);
       console.error("[" + MODULE_ID + "] Falha ao encaminhar uma aplicação para o Tabbed Foundry.", error);
       if (isManagedByHost(app, targetHost)) {
         targetHost.release(app.id, { restorePosition: false });
@@ -1062,8 +1073,8 @@ function installLifecycleHooks() {
   Hooks.on("closeApplicationV2", app => {
     applicationOwners.delete(app);
     applicationOriginContexts.delete(app);
-    const override = modalOptionOverrides.has(app);
-    if (override) restoreDialogModalOption(app);
+    removeLocalModalShield(app);
+    if (modalOptionOverrides.has(app)) restoreDialogModalOption(app);
   });
 }
 

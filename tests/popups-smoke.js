@@ -44,6 +44,23 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
     }
   }
   class DocumentSheetV2 extends ApplicationV2 {}
+  class ApplicationV1 {
+    constructor() {
+      this.rendered = false;
+      this.position = { width: 420, height: 300 };
+      this.element = { 0: makeElement(doc) };
+    }
+    render(force = false, options = {}) {
+      this.rendered = true;
+      this.renderOptions = { force, options };
+      this.nativeRenderCalls = (this.nativeRenderCalls ?? 0) + 1;
+      return this;
+    }
+    close() {
+      this.rendered = false;
+      return Promise.resolve();
+    }
+  }
   class ContextMenu {
     constructor(menuItem) {
       this.menuItem = menuItem;
@@ -77,6 +94,9 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
         const entries = (listeners.get(type) ?? []).filter(entry => entry.callback !== callback);
         if (entries.length) listeners.set(type, entries);
         else listeners.delete(type);
+      },
+      createElement() {
+        return makeElement(document);
       },
       defaultView: {
         addEventListener(type, callback) {
@@ -113,7 +133,15 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
     return {
       ownerDocument: doc,
       hidden: false,
+      parentElement: null,
+      offsetWidth: 420,
+      offsetHeight: 300,
+      setAttribute() {},
       contains(value) { return acceptedTargets.has(value); },
+      style: {
+        values: new Map(),
+        setProperty(name, value, priority) { this.values.set(name, { value, priority }); }
+      },
       classList: {
         values: new Set(),
         add(value) { this.values.add(value); },
@@ -153,6 +181,19 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
       ...host._tabbedApps.values(),
       ...host.children.values()
     ].some(app => app?.element?.contains?.(target));
+    const windowContent = {
+      ownerDocument: doc,
+      overlay: null,
+      getBoundingClientRect() { return { width: 1100, height: 760 }; },
+      querySelector() { return this.overlay; },
+      appendChild(child) {
+        this.overlay = child;
+        child.parentElement = this;
+        child.ownerDocument = doc;
+        return child;
+      }
+    };
+    host.element.querySelector = () => windowContent;
     return host;
   }
 
@@ -186,7 +227,10 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
     }
   };
   const context = {
-    foundry: { applications: { api: { ApplicationV2, DialogV2 }, ux: { ContextMenu } } },
+    foundry: {
+      applications: { api: { ApplicationV2, DialogV2 }, ux: { ContextMenu } },
+      appv1: { api: { Application: ApplicationV1 } }
+    },
     document: doc,
     game: {
       modules: {
@@ -228,7 +272,11 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
     entry.target === "foundry.applications.api.ApplicationV2.prototype.render"
   );
   assert.ok(renderRegistration, "all new ApplicationV2 renders use one global routing point");
-  assert.equal(registrations.length, 3, "routing uses one ApplicationV2 wrapper plus generic ContextMenu origin wrappers");
+  const legacyRenderRegistration = registrations.find(entry =>
+    entry.target === "foundry.appv1.api.Application.prototype.render"
+  );
+  assert.ok(legacyRenderRegistration, "legacy ApplicationV1 rendering is intercepted too");
+  assert.equal(registrations.length, 4, "routing wraps ApplicationV2, ApplicationV1 and generic ContextMenu lifecycle methods");
 
   for (const callback of hooks.get("renderApplicationV2") ?? []) {
     callback(host, { ownerDocument: doc });
@@ -715,6 +763,24 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
   assert.equal(crossDocumentResult, crossDocumentDialog);
   assert.equal(crossDocumentDialog.parent, thirdHost, "a V2 window created in the main Document is routed back to the detached Tabbed host that originated the action");
 
+  // Legacy ApplicationV1 windows (for example old Journal sheets) use a
+  // different render pipeline. Their DOM is moved into a dedicated overlay
+  // layer inside the same detached Tabbed host.
+  const legacyFromTabbed = new ApplicationV1();
+  const legacyElement = legacyFromTabbed.element[0];
+  const legacyResult = legacyRenderRegistration.fn.call(
+    legacyFromTabbed,
+    ApplicationV1.prototype.render,
+    true,
+    { width: 420, height: 300 }
+  );
+  assert.equal(legacyResult, legacyFromTabbed);
+  const legacyOverlay = thirdHost.element.querySelector().overlay;
+  assert.ok(legacyOverlay, "a legacy overlay container is created inside the Tabbed host");
+  assert.equal(legacyElement.parentElement, legacyOverlay, "ApplicationV1 root is moved into the Tabbed host");
+  assert.equal(legacyElement.ownerDocument, thirdDocument.document, "ApplicationV1 is adopted into the detached Tabbed Document");
+  assert.equal(legacyElement.classList.contains("tabbed-foundry-legacy-child"), true);
+
   // An interaction in the primary Foundry workspace clears the active Tabbed
   // owner so unrelated native windows are not accidentally captured.
   firstDocument.dispatch("click", {});
@@ -729,6 +795,16 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
   }, { force: true });
   assert.equal(nativeAfterClickCalls, 1);
   assert.equal(afterNativeWorkspaceClick.parent, null, "native workspace interaction restores native routing");
+
+  const nativeLegacy = new ApplicationV1();
+  const nativeLegacyResult = legacyRenderRegistration.fn.call(
+    nativeLegacy,
+    ApplicationV1.prototype.render,
+    true,
+    {}
+  );
+  assert.equal(nativeLegacyResult, nativeLegacy);
+  assert.equal(nativeLegacy.element[0].parentElement, null, "ApplicationV1 windows created from the native workspace stay native");
 
   // Existing applications are never adopted a second time, and their render
   // calls do not consume an interaction needed by a subsequent new window.

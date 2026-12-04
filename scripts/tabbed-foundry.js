@@ -1087,12 +1087,11 @@ class TabbedFoundryHost extends HandlebarsApplication {
 
   persistLayout({ flush = false } = {}) {
     if (!this._persistLayoutToSettings || this._restoringLayout) return this._persistQueue;
-    const snapshot = this._serializeLayout();
-    if (!snapshot) return this._persistQueue;
 
-    // Keep only the newest snapshot while layout changes are arriving in a
-    // short burst (for example, several split/activation updates in one drag).
-    this._pendingPersistSnapshot = snapshot;
+    // Defer serialization as well as the settings write. Previously each
+    // close/activation serialized every open application's options and
+    // identity synchronously, even though the resulting settings writes were
+    // coalesced. A burst of layout changes now produces one snapshot.
     const completion = new Promise(resolve => this._persistWaiters.push(resolve));
 
     if (this._persistTimer !== null) {
@@ -1100,8 +1099,27 @@ class TabbedFoundryHost extends HandlebarsApplication {
       this._persistTimer = null;
     }
 
-    if (flush) return this._flushPendingLayout();
-    this._persistTimer = setTimeout(() => this._flushPendingLayout(), 100);
+    if (flush) {
+      try {
+        this._pendingPersistSnapshot = this._serializeLayout();
+      } catch (error) {
+        console.error("[" + MODULE_ID + "] Não foi possível preparar a organização das guias para salvar.", error);
+        this._pendingPersistSnapshot = null;
+      }
+      return this._flushPendingLayout();
+    }
+
+    this._persistTimer = setTimeout(() => {
+      this._persistTimer = null;
+      try {
+        this._pendingPersistSnapshot = this._serializeLayout();
+      } catch (error) {
+        console.error("[" + MODULE_ID + "] Não foi possível preparar a organização das guias para salvar.", error);
+        this._pendingPersistSnapshot = null;
+      }
+      this._flushPendingLayout();
+    }, 100);
+
     return completion;
   }
 
@@ -2060,7 +2078,8 @@ class TabbedFoundryHost extends HandlebarsApplication {
       button: tab.querySelector(".tabbed-foundry-tab-label")
     }));
     if (
-      !tabControls.some(({ tab }) => tab.dataset.appId === pane.activeId) ||
+      (pane.tabs.length === 0 && tabControls.length !== 0) ||
+      (pane.tabs.length > 0 && !tabControls.some(({ tab }) => tab.dataset.appId === pane.activeId)) ||
       tabControls.some(({ button }) => !button)
     ) return false;
 
@@ -2170,6 +2189,19 @@ class TabbedFoundryHost extends HandlebarsApplication {
     tabElement.remove();
     if (!this._updateWorkspaceActivation(pane)) return false;
 
+    if (pane.tabs.length === 0) {
+      // A single, unsplit root pane stays in place when its last application
+      // closes. Reuse its DOM and listeners, adding only the empty-state label.
+      const content = paneElement.querySelector(".tabbed-foundry-pane-content");
+      if (content && !content.querySelector(".tabbed-foundry-pane-empty")) {
+        const empty = content.ownerDocument.createElement("div");
+        empty.className = "tabbed-foundry-pane-empty";
+        empty.textContent = "Arraste uma aba para este painel";
+        content.append(empty);
+      }
+      return true;
+    }
+
     // The tab strip still occupies the same fixed-height row. Preserve the
     // remaining child elements and synchronize visibility without rebuilding
     // the workspace or moving live ApplicationV2 DOM nodes.
@@ -2180,11 +2212,52 @@ class TabbedFoundryHost extends HandlebarsApplication {
     return true;
   }
 
+  _collapseRemovedPaneFromRenderedWorkspace(paneId) {
+    const workspace = this.element?.querySelector("[data-tabbed-workspace]");
+    if (!workspace) return false;
+
+    const paneElement = [...workspace.querySelectorAll(".tabbed-foundry-pane")]
+      .find(element => element.dataset.paneId === paneId);
+    if (!paneElement) return false;
+
+    // A pane is rendered directly inside the split-child wrapper that owns
+    // its divider. When that pane disappears, promote the sibling subtree in
+    // place of the split rather than rebuilding every pane and listener.
+    const removedWrapper = paneElement.parentElement;
+    const split = removedWrapper?.parentElement;
+    if (
+      !removedWrapper?.classList?.contains("tabbed-foundry-split-child") ||
+      !split?.classList?.contains("tabbed-foundry-split")
+    ) return false;
+
+    const children = [...(split.children ?? [])];
+    const firstWrapper = children[0];
+    const secondWrapper = children[2];
+    const siblingWrapper = firstWrapper === removedWrapper ? secondWrapper : firstWrapper;
+    const promotedSubtree = siblingWrapper?.firstElementChild;
+    if (!promotedSubtree || typeof split.replaceWith !== "function") return false;
+
+    split.replaceWith(promotedSubtree);
+    this._paneContentElements.delete(paneId);
+
+    const activePane = this._findPane(this._layoutTree, this._activePaneId);
+    if (activePane) this._updateWorkspaceActivation(activePane);
+    this._scheduleLayout();
+    return true;
+  }
+
   release(id, { restorePosition = true, closeWhenEmpty = true } = {}) {
     const app = this._tabbedApps.get(id);
     if (!app) return;
+
     const paneBeforeRemoval = this._findPaneForApp(id);
-    const canRemoveTabInPlace = Boolean(paneBeforeRemoval && paneBeforeRemoval.tabs.length > 1);
+    const paneId = paneBeforeRemoval?.id ?? null;
+    const wasSoleTabInPane = Boolean(paneBeforeRemoval && paneBeforeRemoval.tabs.length === 1);
+    const keepEmptyRootPane = Boolean(
+      wasSoleTabInPane &&
+      this._layoutTree?.type === "pane" &&
+      this._layoutTree.id === paneId
+    );
 
     const listeners = this._childListeners.get(id);
     if (listeners) {
@@ -2204,13 +2277,23 @@ class TabbedFoundryHost extends HandlebarsApplication {
     const originalPosition = this._originalPositions.get(id);
     this._originalPositions.delete(id);
     this._tabbedApps.delete(id);
-    this._removeFromLayout(id);
+    this._removeFromLayout(id, keepEmptyRootPane ? paneId : null);
 
     if (restorePosition && originalPosition && app.rendered) app.setPosition(originalPosition);
 
-    const updatedInPlace = canRemoveTabInPlace &&
-      this._removeTabFromRenderedPane(paneBeforeRemoval, id);
-    if (!updatedInPlace) this._renderWorkspace({ immediateLayout: true });
+    let updatedInPlace = false;
+    if (paneBeforeRemoval) {
+      if (wasSoleTabInPane && !keepEmptyRootPane) {
+        updatedInPlace = this._collapseRemovedPaneFromRenderedWorkspace(paneId);
+      } else {
+        updatedInPlace = this._removeTabFromRenderedPane(paneBeforeRemoval, id);
+      }
+    }
+
+    // Avoid a forced synchronous geometry read during close. If a stale or
+    // incomplete DOM tree prevents an incremental update, retain the safe
+    // rebuild path but let the next animation frame measure the new layout.
+    if (!updatedInPlace) this._renderWorkspace();
 
     this.persistLayout();
     if (closeWhenEmpty) this._closeWhenEmpty();

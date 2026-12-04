@@ -8,7 +8,7 @@
  */
 const MODULE_ID = "tabbed-foundry";
 const POPUP_CLASS = "tabbed-foundry-popup";
-const ROUTER_BUILD = "2026-12-04-ownership-config-overlay-v1";
+const ROUTER_BUILD = "2026-12-04-mej-owned-journal-navigation-v1";
 let lastRoutingDecision = null;
 
 const { ApplicationV2, DialogV2 } = foundry.applications.api;
@@ -397,6 +397,18 @@ function getConfiguredApplicationId(app) {
   return app?.options?.id ?? app?.constructor?.DEFAULT_OPTIONS?.id ?? null;
 }
 
+function isMonksEnhancedJournalApplication(app) {
+  return getConfiguredApplicationId(app) === "MonksEnhancedJournal" ||
+    app?.constructor?.name === "EnhancedJournal";
+}
+
+function isJournalDocument(document) {
+  const documentName = document?.documentName ??
+    document?.constructor?.metadata?.name ??
+    document?.constructor?.name;
+  return documentName === "JournalEntry" || documentName === "JournalEntryPage";
+}
+
 function isDescendantDocument(document, ancestor) {
   const visited = new Set();
   let current = document?.parent ?? null;
@@ -424,6 +436,19 @@ function findInternalNavigationOwner(app, context) {
     const sameClass = sourceApp.constructor === app.constructor;
     const sourceId = getConfiguredApplicationId(sourceApp);
     const targetId = getConfiguredApplicationId(app);
+
+    // Monk's Enhanced Journal owns journal navigation through its open()
+    // method. Newly-created entries are not necessarily descendants of the
+    // document currently displayed in MEJ, so ancestry alone cannot identify
+    // this flow. Restrict the special case to the app that received this click.
+    const isCurrentInteractionSource = (context?.sourceApps ?? []).includes(sourceApp);
+    if (
+      isCurrentInteractionSource &&
+      isMonksEnhancedJournalApplication(sourceApp) &&
+      isJournalDocument(targetDocument)
+    ) {
+      return { type: "open", sourceApp, targetDocument };
+    }
     if (sameClass && sourceId !== null && sourceId === targetId) {
       return { type: "reuse", sourceApp };
     }

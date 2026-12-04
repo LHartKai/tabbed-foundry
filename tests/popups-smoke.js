@@ -210,10 +210,12 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
     const windowContent = {
       ownerDocument: doc,
       children: [],
+      overlay: null,
       getBoundingClientRect() { return { width: 1100, height: 760 }; },
-      querySelector() { return null; },
+      querySelector() { return this.overlay; },
       appendChild(child) {
         this.children.push(child);
+        if (child.className === "tabbed-foundry-legacy-overlays") this.overlay = child;
         child.parentElement = this;
         child.ownerDocument = doc;
         return child;

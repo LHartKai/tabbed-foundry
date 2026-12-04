@@ -423,6 +423,9 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
   existingJournal.parent = host;
   host._tabbedApps.set(existingJournal.id, existingJournal);
   firstDocument.dispatch("click", journalClickTarget, [journalClickTarget, existingJournal.element]);
+  // A later interaction in another tab must not hide the actual composite
+  // navigation owner from the ownership manager.
+  firstDocument.dispatch("click", journalTarget, [journalTarget, journalDirectory.element]);
 
   const transientJournal = new EnhancedJournalMock();
   transientJournal.id = "transient-enhanced-journal";
@@ -460,6 +463,8 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
   existingJournal.document = journalParentDocument;
   existingJournal.element = makeElement(doc, [editPageTarget, embeddedPageElement]);
   firstDocument.dispatch("click", editPageTarget, [editPageTarget, existingJournal.element]);
+  // Simulate another tab receiving input before the embedded sheet is rendered.
+  firstDocument.dispatch("click", journalTarget, [journalTarget, journalDirectory.element]);
   class EmbeddedJournalPageSheet extends ApplicationV2 {}
   const embeddedJournalPageSheet = new EmbeddedJournalPageSheet();
   embeddedJournalPageSheet.id = "embedded-journal-page-sheet";

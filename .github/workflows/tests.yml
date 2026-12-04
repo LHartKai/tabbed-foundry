@@ -14,6 +14,7 @@ on:
       - perf/batch-layout-geometry-reads
       - perf/reduce-redundant-layout-writes
       - perf/incremental-tab-activation
+      - perf/smooth-close-and-coalesced-cleanup
       - fix/applicationv2-popups-in-tabbed
       - fix/ownership-based-interface-routing
 

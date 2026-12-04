@@ -1,4 +1,5 @@
 name: Validate Tabbed Foundry
+# Validate cross-document ownership and legacy ApplicationV1 routing.
 # Ownership router regression suite covers nested third-party apps and composite-owner changes between tab interactions.
 
 on:

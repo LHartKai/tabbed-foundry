@@ -297,7 +297,10 @@ function findHostForWindow(windowId) {
 function isEmbeddedApplicationOfContext(app, context) {
   const element = app?.element;
   if (!element || !context?.document || element.ownerDocument !== context.document) return false;
-  return (context.sourceApps ?? []).some(source =>
+  // The embedded sheet may be opened after another Tabbed tab was
+  // interacted with. Resolve its actual DOM owner from the whole session,
+  // rather than relying on whichever source app was clicked most recently.
+  return [...getManagedApplications(context.host)].some(source =>
     source && source !== app &&
     source.rendered &&
     source.element?.ownerDocument === context.document &&
@@ -329,8 +332,12 @@ function isDescendantDocument(document, ancestor) {
 function findInternalNavigationOwner(app, context) {
   const targetDocument = getDocumentForApplication(app);
   const managed = getManagedApplications(context?.host);
+  const sourceApps = new Set([
+    ...managed,
+    ...(context?.sourceApps ?? [])
+  ]);
 
-  for (const sourceApp of context?.sourceApps ?? []) {
+  for (const sourceApp of sourceApps) {
     if (!sourceApp?.rendered || sourceApp === app || !managed.has(sourceApp)) continue;
     if (typeof sourceApp.open !== "function") continue;
 

@@ -651,9 +651,26 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
       super();
       this.options = { id: "MonksEnhancedJournal" };
       this.openedDocuments = [];
+      this.tabs = [];
+      this.rejectNextNavigation = false;
+      this.throwNextNavigation = false;
     }
     async open(document, newtab, options) {
       this.openedDocuments.push({ document, newtab, options });
+      if (this.throwNextNavigation) {
+        this.throwNextNavigation = false;
+        throw new Error("simulated MEJ subsheet navigation failure");
+      }
+      if (this.rejectNextNavigation) {
+        this.rejectNextNavigation = false;
+        return false;
+      }
+      const entity = document.documentName === "JournalEntryPage" ? document.parent : document;
+      this.tabs = [{
+        entityId: entity.uuid,
+        pageId: document.documentName === "JournalEntryPage" ? document.id : undefined,
+        active: true
+      }];
       this.document = document;
     }
   }
@@ -693,6 +710,45 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
     "the standalone JournalEntry sheet is not rendered for a document opened by MEJ");
   assert.equal(host._tabbedApps.has(newlyCreatedEntrySheet.id), false,
     "a JournalEntry created from MEJ does not become a new Tabbed tab");
+
+  // MEJ can resolve open() without switching tabs when a nested subsheet
+  // refuses to close. In that case, the new Journal sheet must not disappear.
+  enhancedJournal.rejectNextNavigation = true;
+  firstDocument.dispatch("click", enhancedJournalTarget, [enhancedJournalTarget, enhancedJournal.element]);
+  const refusedJournalDocument = {
+    documentName: "JournalEntry",
+    id: "refused-navigation-entry",
+    uuid: "JournalEntry.refused-navigation-entry"
+  };
+  const refusedJournalSheet = new NewlyCreatedJournalEntrySheet();
+  refusedJournalSheet.id = "refused-navigation-journal-sheet";
+  refusedJournalSheet.document = refusedJournalDocument;
+  refusedJournalSheet.element = makeElement(doc);
+  const refusedJournalResult = await renderRegistration.fn.call(refusedJournalSheet, nativeRender, { force: true });
+  assert.equal(refusedJournalResult, refusedJournalSheet,
+    "an MEJ navigation that does not activate the requested Journal falls back to normal rendering");
+  assert.equal(refusedJournalSheet.parent, host);
+  assert.equal(host._tabbedApps.get(refusedJournalSheet.id), refusedJournalSheet,
+    "a Journal sheet is retained as a normal Tabbed tab when MEJ declines navigation");
+
+  // Exceptions from MEJ's open() must also fall back instead of leaving the
+  // new Journal document unrendered and the workspace apparently empty.
+  enhancedJournal.throwNextNavigation = true;
+  firstDocument.dispatch("click", enhancedJournalTarget, [enhancedJournalTarget, enhancedJournal.element]);
+  const throwingJournalDocument = {
+    documentName: "JournalEntry",
+    id: "throwing-navigation-entry",
+    uuid: "JournalEntry.throwing-navigation-entry"
+  };
+  const throwingJournalSheet = new NewlyCreatedJournalEntrySheet();
+  throwingJournalSheet.id = "throwing-navigation-journal-sheet";
+  throwingJournalSheet.document = throwingJournalDocument;
+  throwingJournalSheet.element = makeElement(doc);
+  const throwingJournalResult = await renderRegistration.fn.call(throwingJournalSheet, nativeRender, { force: true });
+  assert.equal(throwingJournalResult, throwingJournalSheet,
+    "an MEJ navigation exception falls back to normal rendering");
+  assert.equal(throwingJournalSheet.parent, host);
+  assert.equal(host._tabbedApps.get(throwingJournalSheet.id), throwingJournalSheet);
 
   // The MEJ navigation must not leave Tabbed's interaction context or routing
   // queue blocked. A subsequent click in the same host can still open a modal.

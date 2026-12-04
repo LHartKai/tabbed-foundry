@@ -127,7 +127,7 @@ function getOwnerContext(app) {
   // Foundry updates its active Application when a user interacts with a
   // window. This is a useful fallback when a module creates its UI without
   // retaining the source document on the new instance.
-  const frontApp = ApplicationV2.frontApp ?? ui?.activeWindow ?? null;
+  const frontApp = ApplicationV2.frontApp ?? globalThis.ui?.activeWindow ?? null;
   const frontHost = findHostInParentChain(frontApp) ?? applicationOwners.get(frontApp);
   if (frontHost?.rendered) {
     return {

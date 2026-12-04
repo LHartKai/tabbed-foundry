@@ -639,10 +639,19 @@ function addLocalModalShield(app, targetHost) {
   const cleanup = () => {
     record.dialogs.delete(app);
     if (record.dialogs.size) return;
-    record.shield.remove();
-    localModalShields.delete(targetHost);
+    removeLocalModalShieldRecord(targetHost, record);
   };
   app.addEventListener?.("close", cleanup, { once: true });
+}
+
+function removeLocalModalShieldRecord(targetHost, record) {
+  if (!record) return;
+  record.shield?.remove();
+  // A late close event from an older dialog must not delete a newer shield
+  // record created for the same host in the meantime.
+  if (localModalShields.get(targetHost) === record) {
+    localModalShields.delete(targetHost);
+  }
 }
 
 function removeLocalModalShield(app) {
@@ -650,11 +659,28 @@ function removeLocalModalShield(app) {
     const record = localModalShields.get(host);
     if (!record?.dialogs.has(app)) continue;
     record.dialogs.delete(app);
-    if (!record.dialogs.size) {
-      record.shield.remove();
-      localModalShields.delete(host);
-    }
+    if (!record.dialogs.size) removeLocalModalShieldRecord(host, record);
     break;
+  }
+}
+
+function releaseModalShieldsForOrigin(targetHost, originContext) {
+  const record = localModalShields.get(targetHost);
+  if (!record?.dialogs.size) return;
+
+  // A successful MEJ navigation completes the create-entry action that
+  // originated in its intermediate dialog. Release only shields belonging to
+  // that exact interaction chain; unrelated dialogs remain modal.
+  const originatingApps = getOriginatingApplications(originContext);
+  let changed = false;
+  for (const dialog of [...record.dialogs]) {
+    if (!originatingApps.has(dialog)) continue;
+    record.dialogs.delete(dialog);
+    changed = true;
+  }
+
+  if (changed && !record.dialogs.size) {
+    removeLocalModalShieldRecord(targetHost, record);
   }
 }
 
@@ -695,7 +721,12 @@ async function routeApplication(app, targetHost, options, originContext, nativeR
     if (navigation) {
       try {
         const navigationResult = await routeInternalNavigation(app, navigation);
-        if (navigationResult) return navigationResult;
+        if (navigationResult) {
+          if (navigation.verifyMEJNavigation) {
+            releaseModalShieldsForOrigin(targetHost, originContext);
+          }
+          return navigationResult;
+        }
         if (navigation.verifyMEJNavigation) {
           console.warn(
             "[" + MODULE_ID + "] O Monk's Enhanced Journal não confirmou a navegação para o Journal criado; a ficha será aberta como uma aba normal do Tabbed Foundry.",

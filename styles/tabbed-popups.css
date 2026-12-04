@@ -26,3 +26,15 @@
 .tabbed-foundry-legacy-overlays > .tabbed-foundry-legacy-child {
   pointer-events: auto !important;
 }
+
+
+/* DialogV2 modal prompts routed into Tabbed use a local shield. They must not
+   lock the primary Foundry document while their application lives in a
+   detached Electron window. The dialog itself has the higher popup z-index. */
+.tabbed-foundry-modal-shield {
+  position: absolute;
+  inset: 0;
+  z-index: 100004;
+  background: rgba(0, 0, 0, 0.28);
+  pointer-events: auto !important;
+}

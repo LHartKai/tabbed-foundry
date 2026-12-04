@@ -136,6 +136,7 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
       parentElement: null,
       offsetWidth: 420,
       offsetHeight: 300,
+      getBoundingClientRect() { return { width: 1100, height: 760 }; },
       setAttribute() {},
       contains(value) { return acceptedTargets.has(value); },
       style: {
@@ -770,7 +771,7 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
   const legacyElement = legacyFromTabbed.element[0];
   const legacyResult = legacyRenderRegistration.fn.call(
     legacyFromTabbed,
-    ApplicationV1.prototype.render,
+    ApplicationV1.prototype.render.bind(legacyFromTabbed),
     true,
     { width: 420, height: 300 }
   );
@@ -799,7 +800,7 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
   const nativeLegacy = new ApplicationV1();
   const nativeLegacyResult = legacyRenderRegistration.fn.call(
     nativeLegacy,
-    ApplicationV1.prototype.render,
+    ApplicationV1.prototype.render.bind(nativeLegacy),
     true,
     {}
   );

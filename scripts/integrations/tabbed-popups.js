@@ -112,9 +112,9 @@ function getOwnerContext(app) {
 
   // The application may not have an element yet. In that case the current
   // realm's Document is the best pre-render ownership signal.
+  const applicationDocument = getApplicationDocument(app);
   const docs = new Set([
-    getApplicationDocument(app),
-    globalThis.document
+    applicationDocument ?? globalThis.document
   ].filter(Boolean));
 
   for (const doc of docs) {

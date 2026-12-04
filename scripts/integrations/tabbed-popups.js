@@ -21,6 +21,8 @@ const documentBindingEntries = new Set();
 const documentHosts = new WeakMap();
 const hostDocumentRefs = new WeakMap();
 const interactionContexts = new WeakMap();
+let activeTabbedContext = null;
+let primaryDocumentBinding = null;
 
 const INTERACTION_EVENTS = [
   "pointerdown", "pointerup", "click", "dblclick", "contextmenu",
@@ -110,8 +112,18 @@ function getOwnerContext(app) {
     };
   }
 
-  // The application may not have an element yet. In that case the current
-  // realm's Document is the best pre-render ownership signal.
+  // A new ApplicationV2 often creates its HTMLElement in the main Foundry
+  // Document even when its constructor/render call was triggered by a click
+  // inside a detached Tabbed window. In that case app.element.ownerDocument
+  // points to the wrong workspace. The origin captured from the initiating
+  // Tabbed Document must take precedence over the new application's document.
+  if (
+    activeTabbedContext?.host?.rendered &&
+    getTabbedHosts().includes(activeTabbedContext.host)
+  ) {
+    return activeTabbedContext;
+  }
+
   const applicationDocument = getApplicationDocument(app);
   const docs = new Set([
     applicationDocument ?? globalThis.document
@@ -183,11 +195,13 @@ function getMenuOwnerFromEvent(event, doc) {
 
 function setInteractionContext(host, sourceApp, doc) {
   if (!host || !doc) return;
-  interactionContexts.set(doc, {
+  const context = {
     host,
     document: doc,
     sourceApps: sourceApp ? [sourceApp] : []
-  });
+  };
+  interactionContexts.set(doc, context);
+  activeTabbedContext = context;
 }
 
 function restoreInteractionContext(context, doc) {
@@ -207,7 +221,9 @@ function restoreInteractionContext(context, doc) {
   );
 
   if (!sourceApps.length && getHostForDocument(doc) !== context.host) return false;
-  interactionContexts.set(doc, { ...context, sourceApps });
+  const restored = { ...context, sourceApps };
+  interactionContexts.set(doc, restored);
+  activeTabbedContext = restored;
   return true;
 }
 
@@ -251,12 +267,29 @@ function bindHostDocument(targetHost, doc) {
       }
     }
 
-    if (matched) setInteractionContext(matched.host, matched.sourceApp, doc);
-    else {
-      // Keep a single-host document associated with its host. Delayed actions
-      // may create their dialog after focus moves to another control.
-      if (hosts.size !== 1) interactionContexts.delete(doc);
+    if (matched) {
+      setInteractionContext(matched.host, matched.sourceApp, doc);
+      return;
     }
+
+    // Clicks on Tabbed chrome (tab labels, split controls, the host frame) are
+    // still interactions inside the same owned window. Preserve the host as
+    // the source even when the event target is not inside a child application.
+    const containingHost = [...hosts].find(host =>
+      host?.rendered && host.element?.ownerDocument === doc &&
+      (host.element === event.target || host.element.contains?.(event.target))
+    );
+    if (containingHost) {
+      const previous = interactionContexts.get(doc);
+      setInteractionContext(
+        containingHost,
+        previous?.host === containingHost ? previous.sourceApps?.[0] ?? null : null,
+        doc
+      );
+      return;
+    }
+
+    if (hosts.size !== 1) interactionContexts.delete(doc);
   };
 
   for (const type of INTERACTION_EVENTS) doc.addEventListener(type, listener, true);
@@ -288,6 +321,37 @@ function unbindHostFromDocument(targetHost, doc) {
 
   const context = interactionContexts.get(doc);
   if (context?.host === targetHost) interactionContexts.delete(doc);
+  if (activeTabbedContext?.host === targetHost && activeTabbedContext.document === doc) {
+    activeTabbedContext = null;
+  }
+}
+
+function bindPrimaryWorkspaceDocument() {
+  const doc = globalThis.document;
+  if (!doc || primaryDocumentBinding?.document === doc) return;
+
+  const listener = event => {
+    // The primary workspace listener clears a prior Tabbed owner whenever
+    // the user starts a new interaction in the normal Foundry workspace.
+    // If a Tabbed host is currently attached to this Document, preserve that
+    // host for interactions which occur inside its own frame.
+    const host = getTabbedHosts().find(candidate =>
+      hostDocumentRefs.get(candidate) === doc &&
+      candidate.element?.ownerDocument === doc &&
+      (candidate.element === event.target || candidate.element?.contains?.(event.target))
+    );
+
+    if (host) {
+      const sourceApp = findSourceApplication(host, doc, event);
+      setInteractionContext(host, sourceApp, doc);
+      return;
+    }
+
+    activeTabbedContext = null;
+  };
+
+  for (const type of INTERACTION_EVENTS) doc.addEventListener(type, listener, true);
+  primaryDocumentBinding = { document: doc, listener };
 }
 
 function findHostForWindow(windowId) {
@@ -576,6 +640,8 @@ function bindHostDocumentIfReady(targetHost, doc) {
 }
 
 function installLifecycleHooks() {
+  bindPrimaryWorkspaceDocument();
+
   Hooks.on("renderApplicationV2", (app, element) => {
     const doc = element?.ownerDocument ?? getApplicationDocument(app);
     if (isTabbedHost(app)) {
@@ -643,7 +709,8 @@ Hooks.once("ready", () => {
     configurable: true,
     enumerable: true,
     value: Object.freeze({
-      strategy: "application-parent-and-document-ownership",
+      strategy: "cross-document-interaction-ownership",
+      crossDocumentOwnership: true,
       applicationV2: popupCaptureInstalled,
       contextMenu: contextMenuCaptureInstalled
     })

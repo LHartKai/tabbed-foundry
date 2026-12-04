@@ -8,7 +8,7 @@
  */
 const MODULE_ID = "tabbed-foundry";
 const POPUP_CLASS = "tabbed-foundry-popup";
-const ROUTER_BUILD = "2026-12-04-mej-owned-journal-navigation-v1";
+const ROUTER_BUILD = "2026-12-04-mej-navigation-context-isolation-v2";
 let lastRoutingDecision = null;
 
 const { ApplicationV2, DialogV2 } = foundry.applications.api;
@@ -132,22 +132,42 @@ function getOwnerContext(app) {
     };
   }
 
-  // A new ApplicationV2 often creates its HTMLElement in the main Foundry
-  // Document even when its constructor/render call was triggered by a click
-  // inside a detached Tabbed window. In that case app.element.ownerDocument
-  // points to the wrong workspace. The origin captured from the initiating
-  // Tabbed Document must take precedence over the new application's document.
+  const applicationDocument = getApplicationDocument(app);
+  const documentContext = applicationDocument
+    ? interactionContexts.get(applicationDocument)
+    : null;
+  const isValidContext = context =>
+    context?.host?.rendered && getTabbedHosts().includes(context.host);
+
+  // When the new application is created in a detached Tabbed Document, that
+  // document's interaction context is stronger than the last interaction in
+  // some other window. This prevents an async action from session B being
+  // redirected to session A merely because A received a later click.
+  //
+  // When Foundry creates the new element in its primary Document instead,
+  // that ownerDocument is not the origin. In that cross-document case, prefer
+  // the active origin captured from the detached Tabbed window.
+  if (
+    applicationDocument &&
+    applicationDocument !== globalThis.document &&
+    isValidContext(documentContext)
+  ) {
+    return documentContext;
+  }
+
+  // Cross-document fallback: a new ApplicationV2 may create its element in the
+  // primary Foundry Document even though the initiating interaction came from
+  // a detached Tabbed window.
   const activeContext = getActiveTabbedContext();
   if (activeContext) return activeContext;
 
-  const applicationDocument = getApplicationDocument(app);
+  if (isValidContext(documentContext)) return documentContext;
+
   const docs = new Set([
     applicationDocument ?? globalThis.document
   ].filter(Boolean));
 
   for (const doc of docs) {
-    const context = interactionContexts.get(doc);
-    if (context?.host?.rendered && getTabbedHosts().includes(context.host)) return context;
     const host = getHostForDocument(doc);
     if (host) return { host, document: doc, sourceApps: [] };
   }

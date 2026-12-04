@@ -131,6 +131,7 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
   function makeElement(doc, targets = []) {
     const acceptedTargets = new Set(targets);
     return {
+      nodeType: 1,
       ownerDocument: doc,
       hidden: false,
       parentElement: null,

@@ -1552,25 +1552,31 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
     return originalSettingsSet(namespace, key, value);
   };
   let snapshotSequence = 0;
+  let serializeCalls = 0;
   persistHost._persistLayoutToSettings = true;
   persistHost._restoringLayout = false;
   persistHost._persistQueue = Promise.resolve();
   persistHost._pendingPersistSnapshot = null;
   persistHost._persistTimer = null;
   persistHost._persistWaiters = [];
-  persistHost._serializeLayout = () => ({ version: 1, sequence: ++snapshotSequence });
+  persistHost._serializeLayout = () => {
+    serializeCalls += 1;
+    return { version: 1, sequence: ++snapshotSequence };
+  };
   const firstPersist = persistHost.persistLayout();
   const secondPersist = persistHost.persistLayout();
   const thirdPersist = persistHost.persistLayout();
   await Promise.all([firstPersist, secondPersist, thirdPersist]);
   assert.equal(persistedSnapshots.length, 1, "three rapid persistence requests write only once");
-  assert.equal(persistedSnapshots[0].sequence, 3, "the coalesced write keeps the latest layout snapshot");
+  assert.equal(serializeCalls, 1, "three rapid requests serialize the layout only once");
+  assert.equal(persistedSnapshots[0].sequence, 1, "the coalesced write snapshots the latest layout once");
 
   const queuedPersist = persistHost.persistLayout();
   const flushedPersist = persistHost.persistLayout({ flush: true });
   await Promise.all([queuedPersist, flushedPersist]);
   assert.equal(persistedSnapshots.length, 2, "a forced flush writes the pending snapshot immediately");
-  assert.equal(persistedSnapshots[1].sequence, 5, "the forced flush persists the newest snapshot");
+  assert.equal(serializeCalls, 2, "a forced flush serializes once, without an earlier timer serialization");
+  assert.equal(persistedSnapshots[1].sequence, 2, "the forced flush persists the newest snapshot");
   persistHost._persistLayoutToSettings = false;
   await persistHost.persistLayout({ flush: true });
   assert.equal(persistedSnapshots.length, 2, "disabled persistence does not write settings");
@@ -1602,9 +1608,9 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
   assert.equal(dragLookups, 2, "drop validation performs a fresh application lookup");
   env.context.findApplicationById = originalFindApplicationById;
 
-  // When closing the only tab in a pane, the tree must be rebuilt. In that
-  // structural path, request an immediate child layout so no stale geometry
-  // is visible until the next animation frame.
+  // Removing the only tab from the root pane must not force a synchronous
+  // geometry read. The empty host can close on the following task, while the
+  // safe workspace rebuild path schedules layout for the next animation frame.
   const structuralCloseHost = firstMacroHost;
   const structuralBackup = {
     element: structuralCloseHost.element,
@@ -1650,9 +1656,146 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
   structuralCloseHost.release(singleCloseId, { closeWhenEmpty: false });
   assert.equal(
     structuralRenderOptions?.immediateLayout,
-    true,
-    "removing the only tab in a pane immediately remeasures the changed workspace"
+    undefined,
+    "closing the only root tab does not synchronously remeasure the workspace"
   );
+  // Closing the only tab in one side of a split promotes the surviving
+  // subtree in place. It must not replace the workspace or rebuild listeners.
+  const splitCloseHost = firstMacroHost;
+  const splitBackup = {
+    element: splitCloseHost.element,
+    tree: splitCloseHost._layoutTree,
+    activePaneId: splitCloseHost._activePaneId,
+    apps: splitCloseHost._tabbedApps,
+    listeners: splitCloseHost._childListeners,
+    positions: splitCloseHost._originalPositions,
+    detaching: splitCloseHost._detachingApps,
+    observed: splitCloseHost._observedChildren,
+    resizeObserver: splitCloseHost._childResizeObserver,
+    paneContentElements: splitCloseHost._paneContentElements,
+    renderWorkspace: splitCloseHost._renderWorkspace,
+    scheduleLayout: splitCloseHost._scheduleLayout,
+    persistLayout: splitCloseHost.persistLayout,
+    closeWhenEmpty: splitCloseHost._closeWhenEmpty,
+    updateActivation: splitCloseHost._updateWorkspaceActivation
+  };
+  const splitClosingId = "split-pane-closing-app";
+  const splitRemainingId = "split-pane-remaining-app";
+  const splitClosingPane = {
+    type: "pane",
+    id: "split-pane-closing",
+    tabs: [splitClosingId],
+    activeId: splitClosingId
+  };
+  const splitRemainingPane = {
+    type: "pane",
+    id: "split-pane-remaining",
+    tabs: [splitRemainingId],
+    activeId: splitRemainingId
+  };
+  const splitTree = {
+    type: "split",
+    id: "split-close-root",
+    direction: "horizontal",
+    ratio: 0.5,
+    first: splitClosingPane,
+    second: splitRemainingPane
+  };
+  const splitClosingPaneElement = {
+    dataset: { paneId: splitClosingPane.id },
+    parentElement: null
+  };
+  const splitRemainingPaneElement = {
+    dataset: { paneId: splitRemainingPane.id },
+    parentElement: null
+  };
+  const splitClass = createClassList(["tabbed-foundry-split"]);
+  let promotedSplitSubtree = null;
+  const splitFirstWrapper = {
+    classList: createClassList(["tabbed-foundry-split-child"]),
+    firstElementChild: splitClosingPaneElement
+  };
+  const splitSecondWrapper = {
+    classList: createClassList(["tabbed-foundry-split-child"]),
+    firstElementChild: splitRemainingPaneElement
+  };
+  const splitElement = {
+    classList: splitClass,
+    children: [splitFirstWrapper, {}, splitSecondWrapper],
+    replaceWith(node) { promotedSplitSubtree = node; }
+  };
+  splitFirstWrapper.parentElement = splitElement;
+  splitSecondWrapper.parentElement = splitElement;
+  splitClosingPaneElement.parentElement = splitFirstWrapper;
+  splitRemainingPaneElement.parentElement = splitSecondWrapper;
+  const splitWorkspace = {
+    querySelectorAll(selector) {
+      if (selector !== ".tabbed-foundry-pane") return [];
+      return [splitClosingPaneElement, splitRemainingPaneElement];
+    }
+  };
+  const splitClosingApp = {
+    id: splitClosingId,
+    rendered: false,
+    element: makeChildElement(false)
+  };
+  const splitRemainingApp = {
+    id: splitRemainingId,
+    rendered: true,
+    element: makeChildElement(true)
+  };
+  let splitWorkspaceRenders = 0;
+  let splitLayoutSchedules = 0;
+  splitCloseHost.element = {
+    querySelector(selector) {
+      return selector === "[data-tabbed-workspace]" ? splitWorkspace : null;
+    }
+  };
+  splitCloseHost._layoutTree = splitTree;
+  splitCloseHost._activePaneId = splitClosingPane.id;
+  splitCloseHost._tabbedApps = new Map([
+    [splitClosingId, splitClosingApp],
+    [splitRemainingId, splitRemainingApp]
+  ]);
+  splitCloseHost._childListeners = new Map();
+  splitCloseHost._originalPositions = new Map();
+  splitCloseHost._detachingApps = new Set();
+  splitCloseHost._observedChildren = new Map();
+  splitCloseHost._childResizeObserver = null;
+  splitCloseHost._paneContentElements = new Map([
+    [splitClosingPane.id, {}],
+    [splitRemainingPane.id, {}]
+  ]);
+  splitCloseHost._renderWorkspace = () => { splitWorkspaceRenders += 1; };
+  splitCloseHost._scheduleLayout = () => { splitLayoutSchedules += 1; };
+  splitCloseHost._updateWorkspaceActivation = () => true;
+  splitCloseHost.persistLayout = () => Promise.resolve();
+  splitCloseHost._closeWhenEmpty = () => {};
+  splitCloseHost.release(splitClosingId, { closeWhenEmpty: false });
+  assert.equal(splitWorkspaceRenders, 0, "closing a single-tab split pane does not rebuild the workspace");
+  assert.equal(splitLayoutSchedules, 1, "the surviving subtree is measured on the next animation frame");
+  assert.equal(promotedSplitSubtree, splitRemainingPaneElement, "the surviving split subtree is promoted without being recreated");
+  assert.equal(splitCloseHost._layoutTree, splitRemainingPane, "the layout tree collapses to the surviving pane");
+  assert.equal(splitCloseHost._activePaneId, splitRemainingPane.id, "the surviving pane becomes active");
+  assert.equal(splitCloseHost._paneContentElements.has(splitClosingPane.id), false, "the removed pane's geometry reference is discarded");
+  assert.equal(splitCloseHost._paneContentElements.has(splitRemainingPane.id), true, "the surviving pane keeps its live geometry reference");
+
+  splitCloseHost.element = splitBackup.element;
+  splitCloseHost._layoutTree = splitBackup.tree;
+  splitCloseHost._activePaneId = splitBackup.activePaneId;
+  splitCloseHost._tabbedApps = splitBackup.apps;
+  splitCloseHost._childListeners = splitBackup.listeners;
+  splitCloseHost._originalPositions = splitBackup.positions;
+  splitCloseHost._detachingApps = splitBackup.detaching;
+  splitCloseHost._observedChildren = splitBackup.observed;
+  splitCloseHost._childResizeObserver = splitBackup.resizeObserver;
+  splitCloseHost._paneContentElements = splitBackup.paneContentElements;
+  splitCloseHost._renderWorkspace = splitBackup.renderWorkspace;
+  splitCloseHost._scheduleLayout = splitBackup.scheduleLayout;
+  splitCloseHost.persistLayout = splitBackup.persistLayout;
+  splitCloseHost._closeWhenEmpty = splitBackup.closeWhenEmpty;
+  splitCloseHost._updateWorkspaceActivation = splitBackup.updateActivation;
+
   structuralCloseHost.element = structuralBackup.element;
   structuralCloseHost._layoutTree = structuralBackup.tree;
   structuralCloseHost._activePaneId = structuralBackup.activePaneId;

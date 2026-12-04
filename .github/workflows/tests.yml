@@ -13,6 +13,7 @@ on:
       - perf/reduce-redundant-layout-writes
       - perf/incremental-tab-activation
       - fix/applicationv2-popups-in-tabbed
+      - fix/ownership-based-interface-routing
 
 permissions:
   contents: read

@@ -2029,8 +2029,12 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
   const manualPopupApp = new env.ApplicationV2({ id: "manual-close-popup-app" });
   manualPopupApp.rendered = true;
   manualPopupApp.element = makeChildElement(false);
+  const nestedPopupApp = new env.ApplicationV2({ id: "manual-close-nested-popup-app" });
+  nestedPopupApp.rendered = true;
+  nestedPopupApp.element = makeChildElement(false);
   await manualCloseHost.renderChild(manualTabApp);
   await manualCloseHost.renderChild(manualPopupApp);
+  await manualPopupApp.renderChild(nestedPopupApp);
   manualCloseHost._tabbedApps.set(manualTabApp.id, manualTabApp);
   manualCloseHost._childListeners.set(manualTabApp.id, {
     app: manualTabApp,
@@ -2066,6 +2070,8 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
   assert.equal(manualTabApp.rendered, false);
   assert.equal(manualPopupApp.rendered, false,
     "pop-up ApplicationV2 children are closed along with tabbed applications");
+  assert.equal(nestedPopupApp.rendered, false,
+    "nested pop-up descendants are also closed when the Tabbed session ends");
   assert.equal(cleanupHostCalled, manualCloseHost,
     "the popup router receives a host-session cleanup request");
   assert.equal(manualCloseHost._tabbedApps.size, 0);

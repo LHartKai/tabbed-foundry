@@ -216,6 +216,7 @@ Hooks.once("setup", () => {
 
   integrationStatus.applied.fixType = patchFixType(mej);
   integrationStatus.applied.pageRenderPromise = patchEnhancedJournalSheetRender(mej);
+  integrationStatus.applyDuplicateTabsOrder = instance => patchRemoveDuplicateTabsForInstance(instance);
   integrationStatus.applied.duplicateTabsOrder = installDuplicateTabsOrderPatch();
   integrationStatus.applied.pageStyles = installPageStyleHook();
   integrationStatus.active = Object.values(integrationStatus.applied).every(Boolean);

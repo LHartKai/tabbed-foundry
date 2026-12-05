@@ -145,8 +145,8 @@ function installDuplicateTabsOrderPatch() {
   // package ID and target is rejected as a duplicate. The central wrapper
   // applies this instance-local patch before delegating to Foundry.
   const ApplicationV2 = foundry.applications?.api?.ApplicationV2;
-  const routerReady = game.modules.get(MODULE_ID)?.api?.popupCaptureInstalled;
-  return typeof ApplicationV2?.prototype?.render === "function" && routerReady !== false;
+  const routerReady = game[Symbol.for("tabbed-foundry.applicationv2-router-installed")] === true;
+  return typeof ApplicationV2?.prototype?.render === "function" && routerReady;
 }
 
 function installPageStyleHook() {

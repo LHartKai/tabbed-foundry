@@ -1207,24 +1207,23 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
   assert.equal(legacyElement.ownerDocument, thirdDocument.document, "ApplicationV1 is adopted into the detached Tabbed Document");
   assert.equal(legacyElement.classList.contains("tabbed-foundry-legacy-child"), true);
 
-  // If Foundry's front application is still an owned Tabbed child, the
-  // router can recover that owner for a primary-Document render even when the
-  // process-wide interaction context was cleared by a focus transition.
+  // A click in the main Foundry workspace invalidates a stale process-wide
+  // frontApp. A later native render must not be stolen by the last Tabbed child.
   firstDocument.dispatch("click", {});
   ApplicationV2.frontApp = existingJournal;
   const frontAppDialog = new DialogV2();
-  frontAppDialog.id = "primary-document-dialog-from-tabbed-front-app";
+  frontAppDialog.id = "primary-document-dialog-after-return-to-foundry";
   frontAppDialog.element = makeElement(doc);
   let frontAppNativeCalls = 0;
   const frontAppResult = await renderRegistration.fn.call(frontAppDialog, async function () {
     frontAppNativeCalls += 1;
-    this.rendered = true;
-    return this;
+    frontAppDialog.rendered = true;
+    return frontAppDialog;
   }, {});
   assert.equal(frontAppResult, frontAppDialog);
-  assert.equal(frontAppDialog.parent, host,
-    "primary-Document popups use the currently managed Tabbed front application when available");
-  assert.equal(frontAppNativeCalls, 0);
+  assert.equal(frontAppDialog.parent, null,
+    "a primary-Document popup remains native after the user returns to the main Foundry workspace");
+  assert.equal(frontAppNativeCalls, 1);
   ApplicationV2.frontApp = null;
 
   // A fresh click in a second detached session must outrank a stale global

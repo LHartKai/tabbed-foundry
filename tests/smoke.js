@@ -1058,6 +1058,9 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
   originalTab.parent = originalParent;
 
   const originalIdentity = env.context.getApplicationIdentity(originalTab);
+  const capturedRecreation = env.context.getSessionApplicationRecreation(originalTab);
+  assert.equal(capturedRecreation.type, "live-class",
+    "unregistered third-party classes are explicitly marked as requiring a live source or module factory");
   const sessionSnapshot = {
     version: 1,
     tree: {
@@ -1207,12 +1210,36 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
       identity: env.context.getApplicationIdentity(app),
       options: { uniqueId: app.options.uniqueId },
       tabName: app.tabName,
+      recreation: env.context.getSessionApplicationRecreation(app),
       tabGroups: null
     }))
   };
-  const nativeSessionHost = await api.openSession(nativeSessionSnapshot, "Native UI clones");
+  const serializedNativeSnapshot = vm.runInNewContext(
+    "JSON.parse(" + JSON.stringify(JSON.stringify(nativeSessionSnapshot)) + ")",
+    env.context
+  );
+  for (const sourceApp of nativeSources) {
+    await sourceApp.close();
+    env.ApplicationV2._instances.delete(sourceApp);
+  }
+
+  const hostPrototype = vm.runInNewContext("TabbedFoundryHost.prototype", env.context);
+  const originalPendingRestore = hostPrototype.restorePendingApplication;
+  let pendingRestoreCalls = 0;
+  hostPrototype.restorePendingApplication = async function (...args) {
+    pendingRestoreCalls += 1;
+    return originalPendingRestore.apply(this, args);
+  };
+  const nativeSessionHost = await api.openSession(serializedNativeSnapshot, "Native UI clones");
+  hostPrototype.restorePendingApplication = originalPendingRestore;
+  assert.equal(pendingRestoreCalls, 0,
+    "macro recreation adopts its captured factory instances without using live-layout pending restore");
   assert.equal(nativeSessionHost._tabbedApps.size, 2,
-    "macro sessions adopt recreated native Combat Tracker and Playlist Directory tabs");
+    "macro sessions recreate native Combat Tracker and Playlist Directory from captured factory descriptors");
+  assert.equal(serializedNativeSnapshot.apps.every(record =>
+    record.recreation?.type === "sidebar-tab" &&
+    typeof record.recreation.tabName === "string"
+  ), true, "the macro payload contains stable sidebar factory keys instead of relying on old application instances");
   for (const clone of nativeSessionHost._tabbedApps.values()) {
     assert.equal(clone.parent, nativeSessionHost,
       "a native sidebar clone is attached to the macro's Tabbed host");

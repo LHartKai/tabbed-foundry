@@ -119,7 +119,7 @@ function getActiveTabbedContext() {
   return context;
 }
 
-function getFrontApplicationOwnerContext() {
+function getFrontApplicationOwnerContext({ preferRecentInteraction = false } = {}) {
   const frontApp = ApplicationV2.frontApp ?? globalThis.ui?.activeWindow ?? null;
   const frontHost = frontApp
     ? (findHostInParentChain(frontApp) ?? applicationOwners.get(frontApp))
@@ -128,7 +128,7 @@ function getFrontApplicationOwnerContext() {
 
   // A captured interaction in a different Tabbed Document is stronger evidence
   // than a stale process-wide frontApp left behind by an Electron focus change.
-  if (activeContext && activeContext.host !== frontHost) {
+  if (preferRecentInteraction && activeContext && activeContext.host !== frontHost) {
     const managed = getManagedApplications(activeContext.host);
     const sourceApps = (activeContext.sourceApps ?? []).filter(app =>
       app?.rendered && managed.has(app) &&
@@ -234,7 +234,7 @@ function getOwnerContext(app) {
     // Foundry Document, frontApp still identifies the actual managed source
     // when available. Prefer it over the process-wide last interaction,
     // which can belong to a different BrowserWindow after focus changes.
-    const frontContext = getFrontApplicationOwnerContext();
+    const frontContext = getFrontApplicationOwnerContext({ preferRecentInteraction: true });
     if (frontContext) return frontContext;
 
     const activeContext = getActiveTabbedContext();

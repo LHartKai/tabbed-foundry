@@ -54,7 +54,7 @@ function getTabbedHosts() {
   if (!api) return [];
   const candidates = new Set(Array.isArray(api.instances) ? api.instances : []);
   if (api.host) candidates.add(api.host);
-  return [...candidates].filter(candidate => candidate?.rendered);
+  return [...candidates].filter(candidate => candidate?.rendered && !candidate?._sessionClosing);
 }
 
 function isTabbedHost(app) {

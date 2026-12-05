@@ -1563,14 +1563,14 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
   firstMacroHost._serializeLayout = originalSerializeLayout;
 
 
+  const hostsBeforeMacroExecution = new Set(api.instances);
   const beforeMacroExecution = api.instances.length;
   await vm.runInNewContext(createdMacro.command, env.context);
   await vm.runInNewContext(createdMacro.command, env.context);
-  const afterMacroHosts = api.instances.filter(instance =>
-    instance !== firstMacroHost && instance !== secondMacroHost
-  );
+  const afterMacroHosts = api.instances.filter(instance => !hostsBeforeMacroExecution.has(instance));
   assert.equal(api.instances.length, beforeMacroExecution + 2, "running the same macro twice creates two more independent hosts");
-  assert.equal(afterMacroHosts.length, 2);
+  assert.equal(afterMacroHosts.length, 2,
+    "only the two hosts created by the repeated macro executions are counted");
   assert.equal(new Set(api.instances.map(instance => instance.id)).size, api.instances.length, "all simultaneously active Tabbed hosts have unique IDs");
   assert.equal(originalTab.parent, originalParent, "repeated macro execution still leaves the original app in its original host");
   assert.deepEqual(env.context.game.settings.get("tabbed-foundry", "layoutState"), originalSavedLayout, "running the macro never overwrites the ordinary Tabbed layout");

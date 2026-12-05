@@ -1011,9 +1011,22 @@ class TabbedFoundryHost extends HandlebarsApplication {
     return task;
   }
 
+  _bindPopupRoutingDocument() {
+    // The popup router receives the exact host/document pair from the owner
+    // after detachWindow has completed. This is more reliable than resolving
+    // a host later from openDetachedWindow's windowId during Electron window
+    // transitions.
+    const doc = this.element?.ownerDocument ??
+      this.window?.element?.ownerDocument ??
+      this.window?.content?.ownerDocument ??
+      null;
+    game[Symbol.for("tabbed-foundry.bind-host-document")]?.(this, doc);
+  }
+
   async ensureDetachedWindow() {
     if (!this.rendered) await this.render({ force: true });
     if (this.window?.windowId) {
+      this._bindPopupRoutingDocument();
       this._setupLayoutObservers();
       this._scheduleLayout();
       return;
@@ -1022,6 +1035,7 @@ class TabbedFoundryHost extends HandlebarsApplication {
 
     this._detachingHostPromise = (async () => {
       if (!this.window?.windowId) await this.detachWindow({});
+      this._bindPopupRoutingDocument();
       this._setupLayoutObservers();
       this._scheduleLayout();
     })();

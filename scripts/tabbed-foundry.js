@@ -123,7 +123,7 @@ function uninstallCrossRealmElementCompatibility() {
 function getOpenApplications() {
   // Use the generic lifecycle registry as the first discovery source, then
   // retain Foundry's public registries as defensive fallbacks.
-  const apps = new Set(applicationLifecycle?.discoverApplications?.() ?? []);
+  const apps = new Set(applicationLifecycle?.refresh?.("tabbed-discovery") ?? []);
   for (const app of Object.values(ui?.windows ?? {}).filter(Boolean)) apps.add(app);
   try {
     const instances = ApplicationV2.instances?.();

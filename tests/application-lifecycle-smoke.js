@@ -139,8 +139,9 @@ function boot() {
   const first = new ApplicationV2({ id: "tracker", title: "Tracker" });
   assert.ok(manager.discoverApplications().includes(first),
     "discovery includes unrendered ApplicationV2 instances");
+  manager.refresh("test-discovery");
   assert.equal(manager.getAllById("tracker").length, 1,
-    "discovered instances are indexed by their Foundry application ID");
+    "refresh indexes discovered instances by their Foundry application ID");
   assert.equal(manager.getUniqueById("tracker"), first,
     "a unique application ID resolves to the original instance");
 

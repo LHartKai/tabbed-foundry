@@ -226,6 +226,25 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
   assert.equal(restoredCombatPopout.tabName, "combat");
   assert.equal(restoredCombatPopout.isPopout, true);
 
+  const combatMacroClone = await env.context.reopenSessionApplication({
+    id: "combat-popout",
+    className: "CombatTracker",
+    title: "Combat Tracker",
+    options: {},
+    tabName: "combat",
+    identity: {
+      key: "application:CombatTracker:combat:combat",
+      className: "CombatTracker",
+      moduleId: null,
+      configuredId: "combat",
+      uniqueId: "combat",
+      documentUuid: null
+    }
+  }, "combat-macro-test");
+  assert.ok(combatMacroClone instanceof env.ApplicationV2,
+    "macro session recreates CombatTracker as an ApplicationV2");
+  assert.equal(combatMacroClone.tabName, "combat");
+  assert.equal(combatMacroClone.options.uniqueId, "combat");
 
   const enumeratedApp = new env.ApplicationV2();
   assert.ok(

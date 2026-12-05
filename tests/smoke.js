@@ -67,6 +67,8 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
     }
     async close() {
       this.rendered = false;
+      if (this.parent?.children?.get(this.id) === this) this.parent.children.delete(this.id);
+      this.parent = null;
       for (const callback of this._eventListeners.get("close") ?? []) callback();
       return this;
     }
@@ -1939,6 +1941,124 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
   structuralCloseHost._scheduleLayout = structuralBackup.scheduleLayout;
   structuralCloseHost.persistLayout = structuralBackup.persistLayout;
   structuralCloseHost._closeWhenEmpty = structuralBackup.closeWhenEmpty;
+
+  // Closing a tab removes its visual tab immediately, without waiting for the
+  // ApplicationV2 close Promise (which may await module hooks or document work).
+  const responsiveCloseHost = vm.runInNewContext(
+    "new TabbedFoundryHost({}, { persistLayout: false })",
+    env.context
+  );
+  responsiveCloseHost.rendered = true;
+  const responsiveApp = new env.ApplicationV2({ id: "responsive-close-app" });
+  responsiveApp.rendered = true;
+  responsiveApp.element = makeChildElement(false);
+  responsiveApp.position = { width: 400, height: 300 };
+  responsiveApp.parent = responsiveCloseHost;
+  responsiveCloseHost.children.set(responsiveApp.id, responsiveApp);
+  const responsivePane = {
+    type: "pane",
+    id: "responsive-close-pane",
+    tabs: [responsiveApp.id],
+    activeId: responsiveApp.id
+  };
+  responsiveCloseHost._layoutTree = responsivePane;
+  responsiveCloseHost._activePaneId = responsivePane.id;
+  responsiveCloseHost._tabbedApps = new Map([[responsiveApp.id, responsiveApp]]);
+  responsiveCloseHost._childListeners = new Map();
+  responsiveCloseHost._originalPositions = new Map();
+  responsiveCloseHost._detachingApps = new Set();
+  responsiveCloseHost._renderWorkspace = () => {};
+  responsiveCloseHost.persistLayout = () => Promise.resolve();
+  let finishResponsiveClose;
+  let responsiveCloseStarted = false;
+  responsiveApp.close = () => {
+    responsiveCloseStarted = true;
+    return new Promise(resolve => {
+      finishResponsiveClose = () => {
+        responsiveApp.rendered = false;
+        if (responsiveApp.parent?.children?.get(responsiveApp.id) === responsiveApp) {
+          responsiveApp.parent.children.delete(responsiveApp.id);
+        }
+        responsiveApp.parent = null;
+        resolve(responsiveApp);
+      };
+    });
+  };
+  const responsiveClosePromise = responsiveCloseHost._closeTabApplication(responsiveApp);
+  assert.equal(responsiveCloseHost._tabbedApps.has(responsiveApp.id), false,
+    "the tab is removed from the layout synchronously when its close button is clicked");
+  assert.equal(responsiveCloseStarted, true,
+    "the application close begins immediately after the tab is removed");
+  assert.equal(responsiveCloseHost.rendered, true,
+    "the host remains available while the application close Promise is pending");
+  finishResponsiveClose();
+  await responsiveClosePromise;
+  assert.equal(responsiveCloseHost.rendered, false,
+    "closing the final tab closes its empty Tabbed host after the child finishes");
+
+  // Manually closing the host closes both tab applications and pop-up children,
+  // removes its session state, and clears the persisted snapshot after any
+  // in-flight settings write has settled.
+  const manualCloseHost = vm.runInNewContext(
+    "new TabbedFoundryHost({}, { persistLayout: true })",
+    env.context
+  );
+  manualCloseHost.rendered = true;
+  const manualTabApp = new env.ApplicationV2({ id: "manual-close-tab-app" });
+  manualTabApp.rendered = true;
+  manualTabApp.element = makeChildElement(false);
+  const manualPopupApp = new env.ApplicationV2({ id: "manual-close-popup-app" });
+  manualPopupApp.rendered = true;
+  manualPopupApp.element = makeChildElement(false);
+  await manualCloseHost.renderChild(manualTabApp);
+  await manualCloseHost.renderChild(manualPopupApp);
+  manualCloseHost._tabbedApps.set(manualTabApp.id, manualTabApp);
+  manualCloseHost._childListeners.set(manualTabApp.id, {
+    app: manualTabApp,
+    onRender() {},
+    onPosition() {},
+    onClose() {}
+  });
+  env.settings.set("tabbed-foundry.layoutState.value", {
+    version: 1,
+    tree: { type: "pane", id: "old-session", tabs: [manualTabApp.id], activeId: manualTabApp.id },
+    activePaneId: "old-session",
+    apps: [{ id: manualTabApp.id, className: "ApplicationV2" }]
+  });
+  let cleanupHostCalled = null;
+  env.context.game[Symbol.for("tabbed-foundry.close-host-session")] = async target => {
+    cleanupHostCalled = target;
+  };
+  let resolvePendingSettings;
+  manualCloseHost._persistQueue = new Promise(resolve => {
+    resolvePendingSettings = resolve;
+  });
+  let persistenceWaiterResolved = false;
+  manualCloseHost._persistWaiters.push(() => { persistenceWaiterResolved = true; });
+  let deferredTimerRan = false;
+  manualCloseHost._persistTimer = setTimeout(() => { deferredTimerRan = true; }, 1000);
+  const manualClosePromise = manualCloseHost.close();
+  assert.equal(manualCloseHost._sessionClosing, true,
+    "manual host close marks the session as closing before asynchronous cleanup");
+  assert.equal(manualCloseHost._tabbedApps.size, 1,
+    "the tab registry remains intact until child applications have been collected");
+  resolvePendingSettings();
+  await manualClosePromise;
+  assert.equal(manualTabApp.rendered, false);
+  assert.equal(manualPopupApp.rendered, false,
+    "pop-up ApplicationV2 children are closed along with tabbed applications");
+  assert.equal(cleanupHostCalled, manualCloseHost,
+    "the popup router receives a host-session cleanup request");
+  assert.equal(manualCloseHost._tabbedApps.size, 0);
+  assert.equal(manualCloseHost.children.size, 0);
+  assert.equal(manualCloseHost._childListeners.size, 0);
+  assert.equal(env.settings.get("tabbed-foundry.layoutState.value"), null,
+    "closing the host clears the persisted session instead of reopening it after F5");
+  assert.equal(persistenceWaiterResolved, true);
+  assert.equal(manualCloseHost._persistTimer, null);
+  assert.equal(deferredTimerRan, false,
+    "a deferred layout write cannot resurrect the closed session");
+  assert.equal(manualCloseHost.rendered, false);
 
   console.log("Tabbed Foundry smoke tests passed.");
 })().catch(error => {

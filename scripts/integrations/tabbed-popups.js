@@ -431,10 +431,17 @@ function bindHostDocument(targetHost, doc) {
     // rather than scanning every child with Element.contains() on each click.
     const tabElement = event.target?.closest?.(".tabbed-foundry-tab");
     const tabAppId = tabElement?.dataset?.appId;
-    if (tabAppId) {
-      const tabOwner = [...hosts].find(candidate =>
-        candidate?.rendered && getTabbedHosts().includes(candidate) &&
-        (candidate._tabbedApps?.has(tabAppId) || candidate.children?.has(tabAppId))
+    if (tabElement) {
+      const tabOwner = getTabbedHosts().find(candidate =>
+        (
+          hostDocumentRefs.get(candidate) === doc ||
+          candidate.element?.ownerDocument === doc
+        ) &&
+        (
+          !tabAppId ||
+          candidate._tabbedApps?.has(String(tabAppId)) ||
+          candidate.children?.has(String(tabAppId))
+        )
       );
       if (tabOwner) {
         const previous = interactionContexts.get(doc);

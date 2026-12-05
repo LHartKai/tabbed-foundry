@@ -167,13 +167,17 @@ function getSidebarTabName(record) {
   // of the native CombatTracker. Preserve the stable native sidebar identity
   // even though the runtime class name changes.
   const CombatTabClass = CONFIG.ui?.combat;
-  if (
+  const combatPrototype = CombatTabClass?.prototype;
+  const recordedClass = getOpenApplications().find(app =>
+    app instanceof ApplicationV2 && app.constructor?.name === className
+  )?.constructor;
+  const matchesCombatTab =
     typeof CombatTabClass === "function" &&
     (CombatTabClass.name === className ||
-      classExtends(CombatTabClass, Object.values(CONFIG.ui ?? {}).find(TabClass =>
-        typeof TabClass === "function" && TabClass.name === className
-      )))
-  ) return "combat";
+      classExtends(CombatTabClass, recordedClass) ||
+      (record?.tabName === "combat" && /combat.?tracker/i.test(className)) ||
+      (combatPrototype && /combat.?tracker/i.test(className)));
+  if (matchesCombatTab) return "combat";
 
   if (/combat.?tracker/i.test(className) || String(record?.id ?? "") === "combat") {
     return "combat";
@@ -609,7 +613,8 @@ async function reopenSessionApplication(record, sessionId) {
   const isCombatTabClass = resolvedTabName === "combat" &&
     typeof TabClass === "function" &&
     (TabClass.name === record.className ||
-      /combat.?tracker/i.test(String(record.className ?? "")));
+      /combat.?tracker/i.test(String(record.className ?? "")) ||
+      (record.tabName === "combat" && record.identity?.uniqueId === "combat"));
   if (typeof TabClass === "function" && (TabClass.name === record.className || isCombatTabClass)) {
     ApplicationClass = TabClass;
     options.uniqueId = record.identity?.uniqueId ?? resolvedTabName;

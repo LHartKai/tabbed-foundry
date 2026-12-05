@@ -195,6 +195,21 @@ async function boot({
     }
   }
 
+  // The duplicate-tab fix is exported to Tabbed's central ApplicationV2 router.
+  assert.equal(typeof state.applyDuplicateTabsOrder, "function");
+  const duplicateJournal = new EnhancedJournalMock();
+  duplicateJournal.tabs = [
+    { entityId: "journal-a", active: false },
+    { entityId: "journal-a", active: true },
+    { entityId: "journal-b", active: false }
+  ];
+  state.applyDuplicateTabsOrder(duplicateJournal);
+  assert.equal(duplicateJournal.tabs.length, 2);
+  assert.equal(duplicateJournal.tabs[0].active, true,
+    "MEJ's active duplicate survives the initialization-order compatibility patch");
+  assert.equal(env.registrations.length, 0,
+    "MEJ does not register a duplicate ApplicationV2.render wrapper");
+
   const enhancedJournal = new EnhancedJournal();
   await env.registrations[0].fn.call(
     enhancedJournal,

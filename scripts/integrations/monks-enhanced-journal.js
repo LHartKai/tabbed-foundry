@@ -15,6 +15,7 @@ const integrationStatus = {
     fixType: false,
     pageRenderPromise: false,
     duplicateTabsOrder: false,
+    navigationPromise: false,
     pageStyles: false
   }
 };
@@ -139,11 +140,41 @@ function patchRemoveDuplicateTabsForInstance(instance) {
   return instance.removeDuplicateTabs === patched;
 }
 
+function patchEnhancedJournalOpen(instance) {
+  const original = instance?.open;
+  if (typeof original !== "function") return false;
+  if (original[PATCH_MARKER]) return true;
+
+  // MEJ 14.02's static openJournalEntry() starts this async method but does
+  // not await it. Serialize all requests on the instance so Tabbed's awaited
+  // navigation cannot race an earlier, still-running MEJ navigation.
+  let navigationQueue = Promise.resolve();
+  const patchedOpen = function (...args) {
+    const invoke = () => Reflect.apply(original, this, args);
+    const navigation = navigationQueue.then(invoke, invoke);
+    navigationQueue = navigation.catch(() => undefined);
+    return navigation;
+  };
+
+  Object.defineProperty(patchedOpen, PATCH_MARKER, { value: true });
+  Object.defineProperty(patchedOpen, "original", { value: original });
+  instance.open = patchedOpen;
+  return instance.open === patchedOpen;
+}
+
 function installDuplicateTabsOrderPatch() {
   // ApplicationV2.prototype.render is already wrapped by Tabbed's central
   // popup/ownership router. Registering a second libWrapper with the same
   // package ID and target is rejected as a duplicate. The central wrapper
   // applies this instance-local patch before delegating to Foundry.
+  const ApplicationV2 = foundry.applications?.api?.ApplicationV2;
+  const routerReady = game[Symbol.for("tabbed-foundry.applicationv2-router-installed")] === true;
+  return typeof ApplicationV2?.prototype?.render === "function" && routerReady;
+}
+
+function installNavigationPromisePatch() {
+  // The same central render wrapper applies the instance patch before the
+  // EnhancedJournal is used by a create-entry or document-link workflow.
   const ApplicationV2 = foundry.applications?.api?.ApplicationV2;
   const routerReady = game[Symbol.for("tabbed-foundry.applicationv2-router-installed")] === true;
   return typeof ApplicationV2?.prototype?.render === "function" && routerReady;
@@ -217,7 +248,9 @@ Hooks.once("setup", () => {
   integrationStatus.applied.fixType = patchFixType(mej);
   integrationStatus.applied.pageRenderPromise = patchEnhancedJournalSheetRender(mej);
   integrationStatus.applyDuplicateTabsOrder = instance => patchRemoveDuplicateTabsForInstance(instance);
+  integrationStatus.applyNavigationPromise = instance => patchEnhancedJournalOpen(instance);
   integrationStatus.applied.duplicateTabsOrder = installDuplicateTabsOrderPatch();
+  integrationStatus.applied.navigationPromise = installNavigationPromisePatch();
   integrationStatus.applied.pageStyles = installPageStyleHook();
   integrationStatus.active = Object.values(integrationStatus.applied).every(Boolean);
 

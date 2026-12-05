@@ -799,6 +799,10 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
   const detachDiagnostics = env.context.game[Symbol.for("tabbed-foundry.get-detach-diagnostics")]();
   assert.equal(detachDiagnostics.last.decision, "tabbed");
   assert.equal(detachDiagnostics.last.reason, "captured-by-tabbed");
+  const explicitDetachHost = otherParentApp.parent;
+  await explicitDetachHost.close();
+  assert.equal(otherParentApp.rendered, false,
+    "the test closes the temporary host so later session-count assertions remain isolated");
 
   // The native root Sidebar must not be auto-grouped, even before it has a windowId.
   const nativeSidebar = new env.ApplicationV2();

@@ -105,6 +105,7 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
   class TokenTab extends PlaceableTab {}
   class RegionTab extends PlaceableTab {}
   class SceneControls extends ApplicationV2 {}
+  class PlaylistDirectory extends AbstractSidebarTab {}
 
   const nativeDetachMethod = ApplicationV2.prototype.detachWindow;
   const libWrapper = {
@@ -194,6 +195,7 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
     TokenTab,
     RegionTab,
     SceneControls,
+    PlaylistDirectory,
     ElementClass: context.Element,
     nativeDetachMethod,
     settings,
@@ -804,7 +806,7 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
   assert.equal(otherParentApp.rendered, false,
     "the test closes the temporary host so later session-count assertions remain isolated");
 
-  // The native root Sidebar must not be auto-grouped, even before it has a windowId.
+  // The root Sidebar is structural workspace UI and remains native.
   const nativeSidebar = new env.ApplicationV2();
   nativeSidebar.id = "native-root-sidebar";
   nativeSidebar.window.windowId = null;
@@ -815,35 +817,41 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
   assert.equal(nativeSidebar.parent, null,
     "the native root Sidebar is never adopted into a Tabbed host");
 
-  // Core sidebar tabs are not independent windows. This includes the separate
-  // PlaceableTab hierarchy used by TokenTab and RegionTab in Foundry v14.
-  const nativeTokenTab = new env.TokenTab();
-  nativeTokenTab.window.windowId = null;
-  assert.equal(await nativeCall(nativeTokenTab, { source: "native-token-tab" }), "native-detach");
-  assert.equal(nativeTokenTab.nativeCalls, 1);
-  assert.equal(nativeTokenTab.parent, null);
-  const nativeRegionTab = new env.RegionTab();
-  nativeRegionTab.window.windowId = null;
-  assert.equal(await nativeCall(nativeRegionTab, { source: "native-region-tab" }), "native-detach");
-  assert.equal(nativeRegionTab.nativeCalls, 1);
-  const nativeDirectory = new env.AbstractSidebarTab();
-  nativeDirectory.window.windowId = null;
-  assert.equal(await nativeCall(nativeDirectory, { source: "native-sidebar-tab" }), "native-detach");
-  assert.equal(nativeDirectory.nativeCalls, 1);
+  // Explicit detach is user intent. Native Foundry directories, Sidebar tabs,
+  // placeable panels, and CONFIG.ui applications must all be captured.
+  async function assertExplicitCoreDetachCaptured(app, source) {
+    app.window.windowId = null;
+    const result = await nativeCall(app, { source });
+    assert.equal(result, app, source + ": explicitly detached native applications are captured");
+    assert.equal(app.nativeCalls, undefined, source + ": native detach is not called");
+    const capturedHost = app.parent;
+    assert.equal(capturedHost?.constructor?.name, "TabbedFoundryHost",
+      source + ": the Tabbed host becomes the application parent");
+    await capturedHost.close();
+    assert.equal(app.rendered, false, source + ": cleanup closes the captured test application");
+  }
 
-  // CONFIG.ui also lists core UI classes outside the Sidebar hierarchy, such
-  // as SceneControls, Hotbar, navigation and pause.
+  const nativeTokenTab = new env.TokenTab();
+  await assertExplicitCoreDetachCaptured(nativeTokenTab, "native-token-tab");
+
+  const nativeRegionTab = new env.RegionTab();
+  await assertExplicitCoreDetachCaptured(nativeRegionTab, "native-region-tab");
+
+  const nativeDirectory = new env.AbstractSidebarTab();
+  await assertExplicitCoreDetachCaptured(nativeDirectory, "native-sidebar-tab");
+
+  env.context.CONFIG.ui.playlists = env.PlaylistDirectory;
+  const playlistDirectory = new env.PlaylistDirectory({
+    id: "playlists-popout",
+    title: "Playlist Directory"
+  });
+  playlistDirectory.id = "playlists-popout";
+  playlistDirectory.title = "Playlist Directory";
+  await assertExplicitCoreDetachCaptured(playlistDirectory, "playlist-directory");
+
   env.context.CONFIG.ui.controls = env.SceneControls;
   const nativeSceneControls = new env.SceneControls();
-  nativeSceneControls.window.windowId = null;
-  assert.equal(await nativeCall(nativeSceneControls, { source: "native-scene-controls" }), "native-detach");
-  assert.equal(nativeSceneControls.nativeCalls, 1);
-  assert.equal(nativeSceneControls.parent, null);
-
-  await assert.rejects(
-    bindingHost._adoptApplication(nativeTokenTab),
-    /Aplicações da interface nativa/
-  );
+  await assertExplicitCoreDetachCaptured(nativeSceneControls, "native-scene-controls");
 
   // A missing/inactive libWrapper must fail closed: no wrapper and no prototype edit.
   const noLibrary = await boot({ libWrapperActive: false });

@@ -280,16 +280,11 @@ function isNativeFoundryUIRecord(record) {
     )
   ) return true;
 
-  const recordClass = String(record?.className ?? "");
-  if (!recordClass) return false;
-  return getNativeFoundryUIApplicationClasses().some(TabClass => {
-    let prototype = TabClass.prototype;
-    while (prototype && prototype !== Object.prototype) {
-      if (prototype.constructor?.name === recordClass) return true;
-      prototype = Object.getPrototypeOf(prototype);
-    }
-    return false;
-  });
+  // A saved record for an ordinary core directory is valid: it exists in a
+  // Tabbed layout only because the user explicitly detached it. Classifying
+  // every CONFIG.ui application as non-restorable would lose those tabs on
+  // reload. Only the actual root Sidebar is structural workspace UI.
+  return false;
 }
 
 function getSidebarTabName(record) {
@@ -1228,8 +1223,11 @@ class TabbedFoundryHost extends HandlebarsApplication {
     if (!(app instanceof ApplicationV2) || app === this) {
       throw new TypeError("Tabbed Foundry só pode agrupar instâncias ApplicationV2.");
     }
-    if (isNativeFoundryUIApplication(app)) {
-      throw new Error("Aplicações da interface nativa do Foundry não podem ser agrupadas pelo Tabbed Foundry.");
+    // The main Sidebar is Foundry's structural workspace, not a detachable tab.
+    // Other native UI applications may be adopted after the user explicitly
+    // invokes detachWindow(); their class alone must not veto that request.
+    if (app === ui?.sidebar) {
+      throw new Error("A Sidebar principal do Foundry não pode ser agrupada pelo Tabbed Foundry.");
     }
 
     if (this._tabbedApps.has(app.id)) {
@@ -1449,7 +1447,7 @@ class TabbedFoundryHost extends HandlebarsApplication {
     const apps = getOpenApplications().filter(app =>
       app instanceof ApplicationV2 &&
       app !== this &&
-      !isNativeFoundryUIApplication(app)
+      (!isNativeFoundryUIApplication(app) || app.isPopout === true)
     );
     const isDirectoryPopout = ["ActorDirectory", "PlaylistDirectory"].includes(record.className);
     const savedSidebarTabName = record.identity?.uniqueId;
@@ -1602,7 +1600,12 @@ class TabbedFoundryHost extends HandlebarsApplication {
 
   async _restorePendingApplication(app, recordHint = null) {
     const pending = this._pendingRestore;
-    if (!pending || !(app instanceof ApplicationV2) || app === this || isNativeFoundryUIApplication(app)) return false;
+    if (
+      !pending ||
+      !(app instanceof ApplicationV2) ||
+      app === this ||
+      (isNativeFoundryUIApplication(app) && app.isPopout !== true)
+    ) return false;
     let record = recordHint && pending.apps.includes(recordHint) ? recordHint : null;
     if (record && app.constructor?.name !== record.className) return false;
     const identityMatches = record ? [] : pending.apps.filter(item =>
@@ -3040,8 +3043,9 @@ async function getOrCreateHost() {
 }
 
 async function captureApplication(app, options, nativeDetach) {
-  // Core Foundry UI applications belong to the native workspace.
-  if (isNativeFoundryUIApplication(app)) return nativeDetach();
+  // Only the root Sidebar is structural workspace UI. Native directories and
+  // other core applications are eligible when the user explicitly detaches them.
+  if (app === ui?.sidebar) return nativeDetach("native-root-sidebar");
   if (pendingCaptures.has(app)) return pendingCaptures.get(app);
 
   let target = null;
@@ -3144,9 +3148,9 @@ function installDetachInterceptor() {
           });
         }
 
-        // Native Sidebar tabs are part of Foundry's interface, not independent
-        // application windows for Tabbed to capture.
-        if (isNativeFoundryUIApplication(this)) return nativeDetach("native-foundry-ui");
+        // detachWindow() is the explicit user request to place this application
+        // in a separate window. Do not reject it solely because the application
+        // is a native Foundry directory or another CONFIG.ui application.
         if (!isAutoGroupingEnabled()) return nativeDetach("automatic-grouping-disabled");
         if (this.window?.windowId) return nativeDetach("application-already-has-window-id");
 

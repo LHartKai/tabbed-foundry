@@ -48,6 +48,7 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
   class TokenTab extends PlaceableTab {}
   class RegionTab extends PlaceableTab {}
   class SceneControls extends ApplicationV2 {}
+  class PlaylistDirectory extends AbstractSidebarTab {}
 
   class DialogV2 extends ApplicationV2 {
     static async confirm(options = {}) {
@@ -287,7 +288,7 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
       appv1: { api: { Application: ApplicationV1 } }
     },
     document: doc,
-    CONFIG: { ui: { controls: SceneControls } },
+    CONFIG: { ui: { controls: SceneControls, playlists: PlaylistDirectory } },
     ui: { sidebar: null, activeWindow: null },
     game: {
       modules: {
@@ -416,6 +417,27 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
   assert.equal(nativeSceneControlsRenderCalls, 1);
   assert.equal(nativeSceneControls.parent, null,
     "SceneControls remains in Foundry's canvas interface and is not routed into Tabbed");
+
+  // Native core directories stay in the workspace when merely rendered.
+  // They enter Tabbed only through the explicit detachWindow path tested in
+  // smoke.js, not through this automatic render router.
+  const nativePlaylistDirectory = new PlaylistDirectory();
+  nativePlaylistDirectory.id = "native-playlist-directory";
+  nativePlaylistDirectory.element = makeElement(doc);
+  let nativePlaylistRenderCalls = 0;
+  const nativePlaylistResult = await renderRegistration.fn.call(
+    nativePlaylistDirectory,
+    async function () {
+      nativePlaylistRenderCalls += 1;
+      nativePlaylistDirectory.rendered = true;
+      return nativePlaylistDirectory;
+    },
+    {}
+  );
+  assert.equal(nativePlaylistResult, nativePlaylistDirectory);
+  assert.equal(nativePlaylistRenderCalls, 1);
+  assert.equal(nativePlaylistDirectory.parent, null,
+    "PlaylistDirectory is not captured merely because it is rendered");
 
   // Exercise the real static helper shape used by Foundry modules, rather
   // than testing only direct construction and render().

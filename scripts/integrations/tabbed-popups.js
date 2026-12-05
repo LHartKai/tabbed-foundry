@@ -26,6 +26,8 @@ const legacyHostCleanup = new WeakSet();
 const pendingRoutes = new WeakMap();
 const contextMenuOwners = new WeakMap();
 const contextMenuElementOwners = new WeakMap();
+const managedApplicationsCache = new WeakMap();
+const cleanedHostSessions = new WeakSet();
 const documentBindings = new WeakMap();
 const documentBindingEntries = new Set();
 const documentHosts = new WeakMap();
@@ -89,7 +91,14 @@ function isNativeFoundryUIApplication(app) {
   });
 }
 
+function invalidateManagedApplicationsCache() {
+  for (const targetHost of getTabbedHosts()) managedApplicationsCache.delete(targetHost);
+}
+
 function getManagedApplications(targetHost) {
+  const cached = managedApplicationsCache.get(targetHost);
+  if (cached) return cached;
+
   const applications = new Set();
   const pending = [
     ...(targetHost?._tabbedApps?.values?.() ?? []),
@@ -102,6 +111,7 @@ function getManagedApplications(targetHost) {
     applications.add(app);
     for (const child of app.children?.values?.() ?? []) pending.push(child);
   }
+  managedApplicationsCache.set(targetHost, applications);
   return applications;
 }
 
@@ -299,15 +309,28 @@ function findSourceApplication(targetHost, doc, event) {
 
   const path = typeof event?.composedPath === "function" ? event.composedPath() : [];
   const targets = [...path];
-  if (event?.target) targets.push(event.target);
-  if ((event?.type === "keydown" || event?.type === "keyup") && doc.activeElement) {
+  if (event?.target && !targets.includes(event.target)) targets.push(event.target);
+  if ((event?.type === "keydown" || event?.type === "keyup") && doc.activeElement &&
+      !targets.includes(doc.activeElement)) {
     targets.push(doc.activeElement);
   }
 
+  // A real DOM composedPath already contains every ancestor up to the
+  // Document. Resolve application roots by identity instead of calling
+  // Element.contains() on every open sheet for every click. This matters for
+  // clicks on Tabbed chrome (including tab close buttons), which are not
+  // descendants of any managed application.
+  const applicationByElement = new Map(
+    applications.filter(app => app.element).map(app => [app.element, app])
+  );
   for (const node of targets) {
-    const exact = applications.find(app => app.element === node);
+    const exact = applicationByElement.get(node);
     if (exact) return exact;
   }
+
+  // Synthetic events without a composedPath need the slower containment
+  // fallback; native pointer and click events do not.
+  if (path.length) return null;
 
   const target = event?.target;
   const containing = applications.filter(app => app.element.contains?.(target));
@@ -396,13 +419,9 @@ function bindHostDocument(targetHost, doc) {
   if (!hostDocumentCleanup.has(targetHost)) {
     hostDocumentCleanup.add(targetHost);
     targetHost.addEventListener?.("close", () => {
-      const boundDocument = hostDocumentRefs.get(targetHost);
-      if (boundDocument) unbindHostFromDocument(targetHost, boundDocument);
-      for (const [id, owner] of detachedWindowHosts) {
-        if (owner === targetHost) detachedWindowHosts.delete(id);
-      }
-      boundHosts.delete(targetHost);
-      if (boundHosts.size === 0) unbindPrimaryWorkspaceDocument();
+      cleanupHostSession(targetHost).catch(error => {
+        console.warn("[" + MODULE_ID + "] Não foi possível finalizar a limpeza de roteamento da sessão.", error);
+      });
     }, { once: true });
   }
 
@@ -485,6 +504,52 @@ function unbindHostFromDocument(targetHost, doc) {
   }
   for (const [id, owner] of detachedWindowHosts) {
     if (owner === targetHost) detachedWindowHosts.delete(id);
+  }
+}
+
+async function cleanupHostSession(targetHost) {
+  if (!targetHost || cleanedHostSessions.has(targetHost)) return;
+  cleanedHostSessions.add(targetHost);
+
+  const managed = getManagedApplications(targetHost);
+  for (const app of managed) {
+    applicationOwners.delete(app);
+    applicationOriginContexts.delete(app);
+    removeLocalModalShield(app);
+    if (modalOptionOverrides.has(app)) restoreDialogModalOption(app);
+  }
+  managedApplicationsCache.delete(targetHost);
+
+  const documents = [...documentBindingEntries]
+    .filter(({ binding }) => binding.hosts.has(targetHost))
+    .map(({ doc }) => doc);
+  const knownDocument = hostDocumentRefs.get(targetHost);
+  if (knownDocument && !documents.includes(knownDocument)) documents.push(knownDocument);
+  for (const doc of documents) unbindHostFromDocument(targetHost, doc);
+
+  for (const [windowId, owner] of detachedWindowHosts) {
+    if (owner === targetHost) detachedWindowHosts.delete(windowId);
+  }
+  hostDocumentRefs.delete(targetHost);
+  documentHosts.delete?.(knownDocument);
+  boundHosts.delete(targetHost);
+  if (activeTabbedContext?.host === targetHost) activeTabbedContext = null;
+  if (boundHosts.size === 0) unbindPrimaryWorkspaceDocument();
+  lastInteractionWasPrimary = true;
+
+  const legacyApps = legacyApplicationsByHost.get(targetHost);
+  if (legacyApps) {
+    const closing = [...legacyApps].map(async app => {
+      legacyApplicationOwners.delete(app);
+      try {
+        if (app?.rendered) await app.close();
+      } catch (error) {
+        console.warn("[" + MODULE_ID + "] Uma janela legada não pôde ser fechada durante a limpeza da sessão.", error);
+      }
+    });
+    await Promise.allSettled(closing);
+    legacyApps.clear();
+    legacyApplicationsByHost.delete(targetHost);
   }
 }
 
@@ -885,6 +950,7 @@ function releaseModalShieldsForOrigin(targetHost, originContext) {
 
 function rememberOwnedApplication(app, targetHost, originContext = null) {
   if (!app || !targetHost) return;
+  managedApplicationsCache.delete(targetHost);
   applicationOwners.set(app, targetHost);
   if (originContext?.host === targetHost && originContext.sourceApps?.length) {
     // Persist the complete originating chain instead of only the immediately
@@ -1351,7 +1417,12 @@ function installLifecycleHooks() {
     if (host && win?.document) unbindHostFromDocument(host, win.document);
   });
 
+  Hooks.on("renderApplicationV2", app => {
+    invalidateManagedApplicationsCache();
+  });
+
   Hooks.on("closeApplicationV2", app => {
+    invalidateManagedApplicationsCache();
     applicationOwners.delete(app);
     applicationOriginContexts.delete(app);
     removeLocalModalShield(app);
@@ -1360,6 +1431,7 @@ function installLifecycleHooks() {
 }
 
 Hooks.once("init", () => {
+  game[Symbol.for("tabbed-foundry.close-host-session")] = cleanupHostSession;
   game[Symbol.for("tabbed-foundry.bind-host-document")] = (targetHost, doc) => {
     if (!targetHost?.rendered || !doc) return false;
     bindHostDocument(targetHost, doc);

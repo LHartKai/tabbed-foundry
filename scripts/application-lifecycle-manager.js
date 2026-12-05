@@ -24,6 +24,11 @@
       this._owners = new WeakMap();
       this._windows = new Map();
       this._subscribers = new Set();
+      this._replicasBySource = new WeakMap();
+      this._sourceByReplica = new WeakMap();
+      this._renderBridges = new WeakMap();
+      this._renderBridgeActive = new WeakSet();
+      this._pendingDocumentRefreshes = new WeakMap();
       this._started = false;
       this._sequence = 0;
       this._hookCallbacks = [];
@@ -49,6 +54,12 @@
         if (!this.isApplication(app)) return;
         this._markClosed(app, "close-hook");
       });
+
+      // Generic document hooks make document-backed applications refresh
+      // regardless of which system or module owns the document type.
+      this._onHook("createDocument", document => this._refreshDocumentApplications(document, "document-created"));
+      this._onHook("updateDocument", document => this._refreshDocumentApplications(document, "document-updated"));
+      this._onHook("deleteDocument", document => this._refreshDocumentApplications(document, "document-deleted"));
 
       this._onHook("openDetachedWindow", (id, win) => {
         this._registerWindow(id, win);
@@ -221,6 +232,7 @@
     _markClosed(app, reason) {
       const record = this.track(app, reason);
       if (!record) return;
+      this.unregisterReplica(app);
       record.state = "closed";
       record.rendered = false;
       record.lastEvent = "closed";
@@ -319,6 +331,210 @@
       return this._records.get(app) ?? this.track(app, "lookup");
     }
 
+    _getApplicationDocumentUuids(app) {
+      const uuids = new Set();
+      const add = value => {
+        if (!value || typeof value !== "object") return;
+        if (typeof value.uuid === "string" && value.uuid && typeof value.documentName === "string") {
+          uuids.add(value.uuid);
+        }
+      };
+
+      // These are common public ApplicationV2 document/context properties.
+      // Read them defensively because some subclasses expose accessors.
+      for (const key of ["document", "object", "viewed", "actor", "token", "scene", "combat", "journal", "entry"]) {
+        try {
+          add(app?.[key]);
+        } catch (_error) {
+          // An unavailable accessor must not break the global lifecycle observer.
+        }
+      }
+
+      // Also include direct document references held in own data properties,
+      // without traversing arbitrary object graphs or invoking getters.
+      try {
+        for (const descriptor of Object.values(Object.getOwnPropertyDescriptors(app))) {
+          if (Object.prototype.hasOwnProperty.call(descriptor, "value")) add(descriptor.value);
+        }
+      } catch (_error) {
+        // Proxy-backed applications may reject descriptor inspection.
+      }
+      return uuids;
+    }
+
+    _refreshDocumentApplications(document, reason) {
+      if (!document || typeof document.uuid !== "string" || !document.uuid) return;
+      const uuid = document.uuid;
+      const matches = this.getAll({ refresh: true }).filter(app =>
+        app.rendered &&
+        (this._owners.has(app) || this._sourceByReplica.has(app)) &&
+        this._getApplicationDocumentUuids(app).has(uuid)
+      );
+      for (const app of matches) this._scheduleDocumentRefresh(app, reason);
+      if (matches.length) {
+        this._notify("document-refresh-requested", {
+          documentUuid: uuid,
+          reason,
+          applications: matches
+        });
+      }
+    }
+
+    _scheduleDocumentRefresh(app, reason) {
+      if (this._pendingDocumentRefreshes.has(app)) return this._pendingDocumentRefreshes.get(app);
+      const refresh = Promise.resolve()
+        .then(() => {
+          if (!this.isApplication(app) || !app.rendered || typeof app.render !== "function") return null;
+          return app.render({ force: true });
+        })
+        .catch(error => {
+          console.warn("[Tabbed Foundry] Não foi possível atualizar uma aplicação vinculada ao documento " + reason + ".", {
+            application: app?.constructor?.name ?? "ApplicationV2",
+            id: app?.id ?? null,
+            error
+          });
+          return null;
+        })
+        .finally(() => this._pendingDocumentRefreshes.delete(app));
+      this._pendingDocumentRefreshes.set(app, refresh);
+      return refresh;
+    }
+
+    registerReplica(source, replica) {
+      if (!this.isApplication(source) || !this.isApplication(replica) || source === replica) {
+        return () => false;
+      }
+
+      const previousSource = this._sourceByReplica.get(replica);
+      if (previousSource && previousSource !== source) this.unregisterReplica(replica);
+
+      let replicas = this._replicasBySource.get(source);
+      if (!replicas) {
+        replicas = new Set();
+        this._replicasBySource.set(source, replicas);
+      }
+      replicas.add(replica);
+      this._sourceByReplica.set(replica, source);
+      this.track(source, "replica-source");
+      this.track(replica, "replica-instance");
+      this._ensureRenderBridge(source);
+      this._notify("replica-registered", {
+        app: source,
+        replica,
+        replicaCount: replicas.size
+      });
+
+      let active = true;
+      return () => {
+        if (!active) return false;
+        active = false;
+        return this.unregisterReplica(replica);
+      };
+    }
+
+    unregisterReplica(replica) {
+      if (!this.isApplication(replica)) return false;
+      const source = this._sourceByReplica.get(replica);
+      if (!source) return false;
+      this._sourceByReplica.delete(replica);
+      const replicas = this._replicasBySource.get(source);
+      replicas?.delete(replica);
+      if (!replicas?.size) {
+        this._replicasBySource.delete(source);
+        this._restoreRenderBridge(source);
+      }
+      this._notify("replica-unregistered", {
+        app: source,
+        replica,
+        replicaCount: replicas?.size ?? 0
+      });
+      return true;
+    }
+
+    _ensureRenderBridge(source) {
+      if (this._renderBridges.has(source) || typeof source?.render !== "function") return;
+      const originalRender = source.render;
+      const ownDescriptor = Object.getOwnPropertyDescriptor(source, "render");
+      if (
+        !Object.isExtensible(source) ||
+        (ownDescriptor && !ownDescriptor.configurable && !ownDescriptor.writable)
+      ) return;
+
+      const manager = this;
+      const bridge = function (...args) {
+        if (this !== source) return Reflect.apply(originalRender, this, args);
+        if (manager._renderBridgeActive.has(source)) {
+          return Reflect.apply(originalRender, this, args);
+        }
+
+        manager._renderBridgeActive.add(source);
+        let result;
+        try {
+          result = Reflect.apply(originalRender, this, args);
+        } catch (error) {
+          manager._renderBridgeActive.delete(source);
+          throw error;
+        }
+
+        const renderReplicas = async value => {
+          try {
+            const replicas = [...(manager._replicasBySource.get(source) ?? [])]
+              .filter(replica =>
+                manager.isApplication(replica) &&
+                replica.rendered &&
+                typeof replica.render === "function"
+              );
+            await Promise.allSettled(replicas.map(replica =>
+              Promise.resolve().then(() => replica.render(...args))
+            ));
+            return value;
+          } finally {
+            manager._renderBridgeActive.delete(source);
+          }
+        };
+
+        return result && typeof result.then === "function"
+          ? result.then(renderReplicas, error => {
+              manager._renderBridgeActive.delete(source);
+              throw error;
+            })
+          : renderReplicas(result);
+      };
+
+      try {
+        Object.defineProperty(source, "render", {
+          configurable: true,
+          enumerable: ownDescriptor?.enumerable ?? false,
+          writable: true,
+          value: bridge
+        });
+        this._renderBridges.set(source, { bridge, originalRender, ownDescriptor });
+      } catch (error) {
+        console.debug("[Tabbed Foundry] Não foi possível acompanhar renderizações de uma aplicação de referência.", error);
+      }
+    }
+
+    _restoreRenderBridge(source) {
+      const patch = this._renderBridges.get(source);
+      if (!patch || source.render !== patch.bridge) {
+        this._renderBridges.delete(source);
+        return false;
+      }
+
+      try {
+        if (patch.ownDescriptor) {
+          Object.defineProperty(source, "render", patch.ownDescriptor);
+        } else {
+          Reflect.deleteProperty(source, "render");
+        }
+      } catch (error) {
+        console.debug("[Tabbed Foundry] Não foi possível restaurar o método render original.", error);
+        return false;
+      }
+      this._renderBridges.delete(source);
+      return true;
+    }
+
     findReferences(app) {
       if (!this.isApplication(app)) return [];
       const references = [];
@@ -408,6 +624,11 @@
           .map(child => String(child.id)),
         lastEvent: record.lastEvent,
         lastReason: record.lastReason,
+        replicaCount: this._replicasBySource.get(app)?.size ?? 0,
+        isReplica: this._sourceByReplica.has(app),
+        sourceId: this._sourceByReplica.get(app)?.id == null
+          ? null
+          : String(this._sourceByReplica.get(app).id),
         lastSeenAt: record.lastSeenAt
       };
     }
@@ -510,6 +731,7 @@
         trackedInstances: snapshots.length,
         renderedInstances: snapshots.filter(record => record.rendered).length,
         detachedInstances: snapshots.filter(record => record.windowId).length,
+        replicaLinks: snapshots.reduce((count, record) => count + (record.replicaCount ?? 0), 0),
         knownWindows: [...this._windows.keys()],
         applications: snapshots
       };

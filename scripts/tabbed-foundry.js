@@ -5,6 +5,7 @@ const SETTING_LAYOUT_STATE = "layoutState";
 const { ApplicationV2, HandlebarsApplicationMixin } = foundry.applications.api;
 const HandlebarsApplication = HandlebarsApplicationMixin(ApplicationV2);
 const applicationLifecycle = globalThis[Symbol.for("tabbed-foundry.application-lifecycle")] ?? null;
+const macroApplicationSources = new WeakMap();
 
 let host = null;
 let workspaceAnchor = null;
@@ -40,54 +41,76 @@ let crossRealmElementPatches = [];
  * Patch both constructors while a Tabbed host exists, and restore their
  * original instanceof behaviour after the final host closes.
  */
-function installCrossRealmElementCompatibility() {
-  const constructors = [...new Set([
-    globalThis.Element,
-    globalThis.HTMLElement
-  ].filter(candidate => typeof candidate === "function"))];
-
+function installCrossRealmElementCompatibility(additionalView = null) {
+  const realms = [...new Set([globalThis, additionalView].filter(Boolean))];
+  const constructorNames = [
+    "Node", "Element", "HTMLElement", "SVGElement",
+    "HTMLButtonElement", "HTMLInputElement", "HTMLSelectElement",
+    "HTMLTextAreaElement", "HTMLFormElement", "HTMLAnchorElement",
+    "HTMLImageElement", "HTMLLabelElement", "HTMLDivElement",
+    "HTMLSpanElement", "HTMLLIElement", "HTMLUListElement",
+    "HTMLParagraphElement", "HTMLTableElement", "HTMLCanvasElement",
+    "HTMLVideoElement", "HTMLAudioElement",
+    "Event", "CustomEvent", "MouseEvent", "PointerEvent",
+    "DragEvent", "KeyboardEvent", "InputEvent", "FocusEvent", "SubmitEvent"
+  ];
   let installed = false;
-  for (const ElementConstructor of constructors) {
-    if (crossRealmElementPatches.some(patch => patch.constructor === ElementConstructor)) {
-      installed = true;
-      continue;
-    }
 
-    const originalDescriptor = Object.getOwnPropertyDescriptor(
-      ElementConstructor,
-      Symbol.hasInstance
-    );
-    const originalHasInstance = ElementConstructor[Symbol.hasInstance];
-    if (typeof originalHasInstance !== "function") continue;
+  for (const realm of realms) {
+    for (const constructorName of constructorNames) {
+      const Constructor = realm?.[constructorName];
+      if (typeof Constructor !== "function" ||
+          crossRealmElementPatches.some(patch => patch.constructor === Constructor)) {
+        if (typeof Constructor === "function") installed = true;
+        continue;
+      }
 
-    const constructorName = ElementConstructor.name;
-    const compatibleHasInstance = function (value) {
-      // Keep the same-realm case on the native fast path.
-      if (Reflect.apply(originalHasInstance, this, [value])) return true;
-      if (this !== ElementConstructor || value?.nodeType !== 1) return false;
+      const originalDescriptor = Object.getOwnPropertyDescriptor(Constructor, Symbol.hasInstance);
+      const originalHasInstance = Constructor[Symbol.hasInstance];
+      if (typeof originalHasInstance !== "function") continue;
 
-      const ownerConstructor = value.ownerDocument?.defaultView?.[constructorName];
-      return typeof ownerConstructor === "function" &&
-        ownerConstructor.prototype?.isPrototypeOf(value);
-    };
+      const compatibleHasInstance = function (value) {
+        if (Reflect.apply(originalHasInstance, this, [value])) return true;
+        if (this !== Constructor || !value || typeof value !== "object") return false;
 
-    try {
-      Object.defineProperty(ElementConstructor, Symbol.hasInstance, {
-        configurable: true,
-        value: compatibleHasInstance
-      });
-      crossRealmElementPatches.push({
-        constructor: ElementConstructor,
-        originalDescriptor,
-        compatibleHasInstance
-      });
-      installed = true;
-    } catch (error) {
-      console.warn(
-        "[" + MODULE_ID + "] Não foi possível habilitar verificações " +
-        constructorName + " entre janelas.",
-        error
-      );
+        const isNodeConstructor = constructorName === "Node";
+        const isEventConstructor = [
+          "Event", "CustomEvent", "MouseEvent", "PointerEvent",
+          "DragEvent", "KeyboardEvent", "InputEvent", "FocusEvent", "SubmitEvent"
+        ].includes(constructorName);
+        if (isNodeConstructor && !Number.isInteger(value.nodeType)) return false;
+        if (!isNodeConstructor && !isEventConstructor && value.nodeType !== 1) return false;
+        if (isEventConstructor && !("target" in value)) return false;
+
+        const ownerView = value.ownerDocument?.defaultView ??
+          value.target?.ownerDocument?.defaultView ??
+          value.view ??
+          null;
+        const ownerConstructor = ownerView?.[constructorName];
+        return typeof ownerConstructor === "function" &&
+          ownerConstructor.prototype?.isPrototypeOf(value) === true;
+      };
+
+      try {
+        Object.defineProperty(Constructor, Symbol.hasInstance, {
+          configurable: true,
+          value: compatibleHasInstance
+        });
+        crossRealmElementPatches.push({
+          realm,
+          constructorName,
+          constructor: Constructor,
+          originalDescriptor,
+          compatibleHasInstance
+        });
+        installed = true;
+      } catch (error) {
+        console.warn(
+          "[" + MODULE_ID + "] Não foi possível habilitar verificações entre janelas para " +
+          constructorName + ".",
+          error
+        );
+      }
     }
   }
   return installed;
@@ -96,7 +119,7 @@ function installCrossRealmElementCompatibility() {
 function uninstallCrossRealmElementCompatibility() {
   for (const patch of crossRealmElementPatches.splice(0).reverse()) {
     if (
-      globalThis[patch.constructor.name] === patch.constructor &&
+      patch.realm?.[patch.constructorName] === patch.constructor &&
       patch.constructor[Symbol.hasInstance] === patch.compatibleHasInstance
     ) {
       try {
@@ -233,6 +256,98 @@ function getApplicationIdentity(app) {
   }
 
   return { key, moduleId, className, configuredId, uniqueId, documentUuid };
+}
+
+function getSessionApplicationFingerprint(record) {
+  const recreation = record?.recreation ?? {};
+  const className = String(record?.className ?? "");
+  const uniqueId = recreation.uniqueId ??
+    recreation.options?.uniqueId ??
+    record?.identity?.uniqueId ??
+    null;
+  const documentUuid = recreation.documentUuid ??
+    record?.documentUuid ??
+    record?.identity?.documentUuid ??
+    null;
+
+  if (
+    recreation.type === "monks-enhanced-journal" ||
+    className === "EnhancedJournal" ||
+    String(record?.id ?? "") === "MonksEnhancedJournal"
+  ) return "singleton:monks-enhanced-journal:" + className;
+
+  if (recreation.type === "op2-panel") {
+    return "singleton:op2:" + String(recreation.opener ?? className);
+  }
+
+  const tabName = recreation.tabName ?? record?.tabName ?? null;
+  if (tabName && (recreation.type === "sidebar-tab" || uniqueId != null)) {
+    return "sidebar:" + String(tabName) +
+      ":" + String(uniqueId ?? tabName) +
+      ":" + className;
+  }
+
+  if (documentUuid) {
+    return "document:" + documentUuid + ":" + className + ":" + String(uniqueId ?? "");
+  }
+
+  if (recreation.type === "module-factory") {
+    let data;
+    try { data = JSON.stringify(recreation.data ?? null); }
+    catch (_error) { data = "[unserializable]"; }
+    return "factory:" + String(recreation.factoryId ?? "") + ":" +
+      className + ":" + String(uniqueId ?? "") + ":" + data;
+  }
+
+  const identity = record?.identity;
+  if (identity?.key && !String(identity.key).startsWith("runtime:")) {
+    return "identity:" + String(identity.key);
+  }
+
+  const configId = record?.configId ?? identity?.configuredId ?? recreation.options?.id;
+  if (configId != null) {
+    return "application:" + className + ":" + String(configId) + ":" + String(uniqueId ?? "");
+  }
+  return "runtime:" + String(record?.id ?? "");
+}
+
+function removeSessionApplicationFromTree(node, appId) {
+  if (!node) return null;
+  if (node.type === "pane") {
+    node.tabs = (node.tabs ?? []).filter(id => String(id) !== String(appId));
+    if (String(node.activeId ?? "") === String(appId)) {
+      node.activeId = node.tabs[0] ?? null;
+    }
+    return node;
+  }
+  if (node.type !== "split") return node;
+  node.first = removeSessionApplicationFromTree(node.first, appId);
+  node.second = removeSessionApplicationFromTree(node.second, appId);
+  if (!node.first) return node.second;
+  if (!node.second) return node.first;
+  return node;
+}
+
+function deduplicateSessionApplications(tree, records) {
+  const unique = [];
+  const fingerprints = new Map();
+  const duplicateIds = [];
+  for (const record of records ?? []) {
+    if (!record || record.id == null) continue;
+    const id = String(record.id);
+    const fingerprint = getSessionApplicationFingerprint(record);
+    const existing = fingerprints.get(fingerprint);
+    if (existing) {
+      if (existing.id !== id) duplicateIds.push(id);
+      continue;
+    }
+    fingerprints.set(fingerprint, record);
+    unique.push(record);
+  }
+
+  let normalizedTree = tree;
+  for (const id of duplicateIds) normalizedTree = removeSessionApplicationFromTree(normalizedTree, id);
+  return { tree: normalizedTree, records: unique, duplicateIds };
 }
 
 function getRecordIdentity(record) {
@@ -866,8 +981,12 @@ async function reopenSessionApplication(record, sessionId) {
   const recreation = record.recreation ?? null;
   const isMejRecord = isMonksEnhancedJournalRecord(record) ||
     recreation?.type === "monks-enhanced-journal";
-  const source = recreation?.type === "live-class" || !recreation
-    ? findSessionApplicationSource(record)
+  // Resolve a live source for every recreation strategy, not only live-class.
+  // Modules often keep the original ApplicationV2 in a public singleton such
+  // as ui.combat; the macro clone must receive refreshes initiated through it.
+  const source = findSessionApplicationSource(record);
+  const liveClassSource = recreation?.type === "live-class" || !recreation
+    ? source
     : null;
   // EnhancedJournal is the outer application; its saved document UUID points
   // to its internal JournalEntrySheet and must never be used to clone the tab.
@@ -936,8 +1055,8 @@ async function reopenSessionApplication(record, sessionId) {
   } else {
     // Compatibility path for older macros and third-party classes which do
     // not expose a serializable factory through a Foundry/module registry.
-    ApplicationClass = source?.constructor ?? null;
-    if (recreation?.type === "live-class" && !source) {
+    ApplicationClass = liveClassSource?.constructor ?? null;
+    if (recreation?.type === "live-class" && !liveClassSource) {
       console.warn(
         "[" + MODULE_ID + "] A guia " + record.title +
         " não possui uma fábrica pública; o macro precisa que a aplicação original ainda esteja aberta."
@@ -994,6 +1113,7 @@ async function reopenSessionApplication(record, sessionId) {
       );
       return null;
     }
+    if (source && source !== app) macroApplicationSources.set(app, source);
     if (isMejRecord) preserveMejSingletonOnSessionClone(app);
     if (record.tabGroups && typeof record.tabGroups === "object") {
       app._tabbedRestoredTabGroups = { ...record.tabGroups };
@@ -1114,6 +1234,7 @@ class TabbedFoundryHost extends HandlebarsApplication {
     this._dragApplicationCache = new WeakMap();
     this._macroRestoredRecordIds = new Set();
     this._macroAuxiliaryApplicationIds = new Set();
+    this._macroExpectedRecordCount = null;
     this._pendingRestore = null;
     this._pendingApplicationRestores = new WeakMap();
     this._restoreStarted = false;
@@ -1208,6 +1329,7 @@ class TabbedFoundryHost extends HandlebarsApplication {
       this._closingTabApplications.clear();
       this._macroRestoredRecordIds.clear();
       this._macroAuxiliaryApplicationIds.clear();
+      this._macroExpectedRecordCount = null;
       this._pendingRestore = null;
       this._pendingApplicationRestores = new WeakMap();
       this._paneContentElements.clear();
@@ -1432,6 +1554,7 @@ class TabbedFoundryHost extends HandlebarsApplication {
       this.window?.element?.ownerDocument ??
       this.window?.content?.ownerDocument ??
       null;
+    installCrossRealmElementCompatibility(doc?.defaultView ?? null);
     game[Symbol.for("tabbed-foundry.bind-host-document")]?.(this, doc);
   }
 
@@ -1623,11 +1746,19 @@ class TabbedFoundryHost extends HandlebarsApplication {
     for (const record of this._pendingRestore?.apps ?? []) {
       if (!records.has(record.id)) records.set(record.id, record);
     }
+
+    const normalized = deduplicateSessionApplications(tree, [...records.values()]);
+    if (normalized.duplicateIds.length) {
+      console.warn(
+        "[" + MODULE_ID + "][MACRO] Instâncias duplicadas da mesma aplicação foram consolidadas no snapshot.",
+        normalized.duplicateIds
+      );
+    }
     return {
       version: 1,
-      tree,
+      tree: normalized.tree,
       activePaneId: this._activePaneId,
-      apps: [...records.values()]
+      apps: normalized.records
     };
   }
 
@@ -1738,25 +1869,32 @@ class TabbedFoundryHost extends HandlebarsApplication {
 
     const tree = this._cloneLayoutNode(snapshot.tree);
     if (!tree) return;
+    const restoredRecords = snapshot.apps.filter(record => record && record.id).map(record => ({
+      id: String(record.id),
+      className: String(record.className ?? ""),
+      configId: record.configId == null ? null : String(record.configId),
+      title: String(record.title ?? ""),
+      documentUuid: record.documentUuid == null ? null : String(record.documentUuid),
+      identity: getRecordIdentity(record),
+      options: cloneSerializableValue(record.options ?? {}) ?? {},
+      tabName: record.tabName == null ? null : String(record.tabName),
+      recreation: cloneSerializableValue(record.recreation) ?? null,
+      tabGroups: cloneSerializableValue(record.tabGroups) ?? null
+    }));
+    const normalized = deduplicateSessionApplications(tree, restoredRecords);
+    if (normalized.duplicateIds.length) {
+      console.warn(
+        "[" + MODULE_ID + "] A restauração removeu registros duplicados da mesma aplicação.",
+        normalized.duplicateIds
+      );
+    }
     this._restoringLayout = true;
-    this._layoutTree = tree;
-    this._activePaneId = snapshot.activePaneId || this._firstPane()?.id || tree.id;
-    this._paneSequence = Math.max(this._paneSequence, ...this._collectLayoutIds(tree, "tabbed-pane-"));
-    this._splitSequence = Math.max(this._splitSequence, ...this._collectLayoutIds(tree, "tabbed-split-"));
-    this._pendingRestore = {
-      apps: snapshot.apps.filter(record => record && record.id).map(record => ({
-        id: String(record.id),
-        className: String(record.className ?? ""),
-        configId: record.configId == null ? null : String(record.configId),
-        title: String(record.title ?? ""),
-        documentUuid: record.documentUuid == null ? null : String(record.documentUuid),
-        identity: getRecordIdentity(record),
-        options: cloneSerializableValue(record.options ?? {}) ?? {},
-        tabName: record.tabName == null ? null : String(record.tabName),
-        recreation: cloneSerializableValue(record.recreation) ?? null,
-        tabGroups: cloneSerializableValue(record.tabGroups) ?? null
-      }))
-    };
+    this._layoutTree = normalized.tree;
+    this._activePaneId = snapshot.activePaneId || this._firstPane()?.id || this._layoutTree.id;
+    this._paneSequence = Math.max(this._paneSequence, ...this._collectLayoutIds(this._layoutTree, "tabbed-pane-"));
+    this._splitSequence = Math.max(this._splitSequence, ...this._collectLayoutIds(this._layoutTree, "tabbed-split-"));
+    this._pendingRestore = { apps: normalized.records };
+    if (cloneApplications) this._macroExpectedRecordCount = normalized.records.length;
     this._renderWorkspace();
     for (const record of [...(this._pendingRestore?.apps ?? [])]) {
       // A corrupted older layout may contain the native Foundry UI itself.
@@ -1878,11 +2016,15 @@ class TabbedFoundryHost extends HandlebarsApplication {
     try {
       await this._adoptApplication(app, {}, { preserveLayout: true });
 
+      const source = macroApplicationSources.get(app);
+      if (source) applicationLifecycle?.registerReplica?.(source, app);
+
       const savedTabGroups = record.tabGroups ?? {};
       for (const [group, tab] of Object.entries(savedTabGroups)) {
         if (typeof tab !== "string" || !tab || typeof app.changeTab !== "function") continue;
+        if (app.tabGroups?.[group] === tab) continue;
         try {
-          app.changeTab(tab, group, { force: true });
+          await app.changeTab(tab, group, { force: true });
         } catch (error) {
           console.warn(
             "[" + MODULE_ID + "] Não foi possível restaurar a guia interna '" + tab +
@@ -1898,6 +2040,8 @@ class TabbedFoundryHost extends HandlebarsApplication {
       this._renderWorkspace();
       return true;
     } catch (error) {
+      applicationLifecycle?.unregisterReplica?.(app);
+      macroApplicationSources.delete(app);
       this._replaceLayoutAppId(nextId, previousId);
       if (app.parent === this) {
         this.release(nextId, { restorePosition: false, closeWhenEmpty: false });
@@ -1982,8 +2126,9 @@ class TabbedFoundryHost extends HandlebarsApplication {
       const savedTabGroups = record.tabGroups ?? app._tabbedRestoredTabGroups ?? {};
       for (const [group, tab] of Object.entries(savedTabGroups)) {
         if (typeof tab !== "string" || !tab || typeof app.changeTab !== "function") continue;
+        if (app.tabGroups?.[group] === tab) continue;
         try {
-          app.changeTab(tab, group, { force: true });
+          await app.changeTab(tab, group, { force: true });
         } catch (error) {
           console.warn(
             "[" + MODULE_ID + "] Não foi possível restaurar a guia interna '" + tab +
@@ -3319,10 +3464,11 @@ async function openSessionSnapshot(snapshot, sessionName = "") {
     await instance.ensureDetachedWindow();
     await instance.restorePersistedLayout(snapshot, { cloneApplications: true });
     const restoredRecords = instance._macroRestoredRecordIds.size;
-    if (restoredRecords !== snapshot.apps.length) {
+    const expectedRecords = instance._macroExpectedRecordCount ?? snapshot.apps.length;
+    if (restoredRecords !== expectedRecords) {
       throw new Error(
         "A sessão recriou " + restoredRecords +
-        " de " + snapshot.apps.length + " guias salvas. A criação foi cancelada para não abrir uma sessão incompleta."
+        " de " + expectedRecords + " guias únicas salvas. A criação foi cancelada para não abrir uma sessão incompleta."
       );
     }
     // Additional applications intentionally detached by a module from one of

@@ -185,6 +185,10 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
     TypeError
   };
 
+  context.HTMLButtonElement = class HTMLButtonElement extends context.HTMLElement {};
+  context.SVGElement = class SVGElement extends context.Element {};
+  context.Event = class Event {};
+  context.MouseEvent = class MouseEvent extends context.Event {};
   vm.runInNewContext(source, context, { filename: "tabbed-foundry.js" });
   for (const callback of hooks.get("init") ?? []) await callback();
 
@@ -199,6 +203,10 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
     PlaylistDirectory,
     ElementClass: context.Element,
     HTMLElementClass: context.HTMLElement,
+    HTMLButtonClass: context.HTMLButtonElement,
+    SVGElementClass: context.SVGElement,
+    EventClass: context.Event,
+    MouseEventClass: context.MouseEvent,
     nativeDetachMethod,
     settings,
     registrations,
@@ -253,14 +261,25 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
   );
   class DetachedWindowElement {}
   class DetachedWindowHTMLElement extends DetachedWindowElement {}
-  const detachedButton = Object.create(DetachedWindowHTMLElement.prototype);
+  class DetachedWindowButton extends DetachedWindowHTMLElement {}
+  class DetachedWindowMouseEvent {}
+  const detachedButton = Object.create(DetachedWindowButton.prototype);
   detachedButton.nodeType = 1;
   detachedButton.ownerDocument = {
     defaultView: {
       Element: DetachedWindowElement,
-      HTMLElement: DetachedWindowHTMLElement
+      HTMLElement: DetachedWindowHTMLElement,
+      HTMLButtonElement: DetachedWindowButton,
+      MouseEvent: DetachedWindowMouseEvent
     }
   };
+  const detachedRealm = detachedButton.ownerDocument.defaultView;
+  env.context.installCrossRealmElementCompatibility(detachedRealm);
+  assert.equal(
+    detachedButton instanceof env.HTMLButtonClass,
+    true,
+    "HTMLButtonElement instanceof accepts real buttons from the detached window"
+  );
   assert.equal(
     detachedButton instanceof env.ElementClass,
     true,
@@ -271,6 +290,17 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
     true,
     "HTMLElement instanceof accepts genuine HTML elements from a detached Tabbed window"
   );
+
+  const detachedMouseEvent = Object.create(DetachedWindowMouseEvent.prototype);
+  detachedMouseEvent.target = detachedButton;
+  assert.equal(detachedMouseEvent instanceof env.MouseEventClass, true,
+    "MouseEvent instanceof accepts events originating in the detached window");
+
+  const primaryRealmElement = Object.create(env.HTMLElementClass.prototype);
+  primaryRealmElement.nodeType = 1;
+  primaryRealmElement.ownerDocument = { defaultView: env.context };
+  assert.equal(primaryRealmElement instanceof detachedRealm.HTMLElement, true,
+    "the detached window realm also recognizes genuine elements from the primary window");
 
   const forgedElement = {
     nodeType: 1,
@@ -1108,7 +1138,8 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
       this.tabGroups = { primary: "folders" };
       this.changedTabs = [];
     }
-    changeTab(tab, group, options = {}) {
+    async changeTab(tab, group, options = {}) {
+      await new Promise(resolve => setTimeout(resolve, 10));
       this.tabGroups[group] = tab;
       this.changedTabs.push({ tab, group, options });
     }
@@ -1169,6 +1200,11 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
   );
   const firstMacroHost = await api.openSession(macroSnapshot, "Sessão de teste");
   const secondMacroHost = await api.openSession(macroSnapshot, "Sessão de teste");
+  const firstMacroChildForTabRestore = [...firstMacroHost._tabbedApps.values()][0];
+  assert.equal(firstMacroChildForTabRestore.tabGroups.primary, "entries",
+    "macro creation waits for asynchronous internal tab restoration");
+  assert.equal(firstMacroChildForTabRestore.changedTabs.length, 1,
+    "the saved internal tab is restored exactly once");
   // Divider resize should measure the split once at pointerdown, then reuse
   // that measurement for every pointermove in the same resize interaction.
   const previousHostElement = firstMacroHost.element;
@@ -1315,6 +1351,91 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
   ), true, "the macro payload contains stable sidebar factory keys instead of relying on old application instances");
   assert.equal(nativeSessionHost._macroRestoredRecordIds.size, 2,
     "the macro session validates the two captured records independently of its total tab count");
+
+  // Macro clones retain a link to the original public singleton. A module
+  // that calls ui.combat.render() must also refresh the macro-hosted tracker.
+  const referenceSource = new ParanormalActionCombatTracker({
+    id: "combat-reference-source",
+    uniqueId: "combat"
+  });
+  referenceSource.title = "Combat Tracker";
+  referenceSource.tabName = "combat";
+  referenceSource.isPopout = true;
+  referenceSource.rendered = true;
+  env.context.ui.combat = referenceSource;
+  const referenceRecord = {
+    id: referenceSource.id,
+    className: referenceSource.constructor.name,
+    configId: referenceSource.options.id,
+    title: referenceSource.title,
+    documentUuid: null,
+    identity: env.context.getApplicationIdentity(referenceSource),
+    options: { uniqueId: referenceSource.options.uniqueId },
+    tabName: referenceSource.tabName,
+    recreation: env.context.getSessionApplicationRecreation(referenceSource),
+    tabGroups: null
+  };
+  const referenceSnapshot = {
+    version: 1,
+    tree: {
+      type: "pane",
+      id: "tabbed-pane-reference-replica",
+      tabs: [referenceRecord.id],
+      activeId: referenceRecord.id
+    },
+    activePaneId: "tabbed-pane-reference-replica",
+    apps: [referenceRecord]
+  };
+  const referenceMacroHost = await api.openSession(
+    vm.runInNewContext(
+      "JSON.parse(" + JSON.stringify(JSON.stringify(referenceSnapshot)) + ")",
+      env.context
+    ),
+    "Reference propagation test"
+  );
+  const referenceReplica = [...referenceMacroHost._tabbedApps.values()][0];
+  assert.ok(referenceReplica && referenceReplica !== referenceSource,
+    "the macro creates a distinct ApplicationV2 instance");
+  assert.equal(
+    api.applicationLifecycle.getSnapshot(referenceSource).replicaCount,
+    1,
+    "the lifecycle manager links the macro clone to the original UI singleton"
+  );
+  await referenceSource.render({ force: true });
+  assert.equal(referenceReplica.lastRenderOptions?.force, true,
+    "a render request sent to ui.combat also refreshes the macro-hosted tracker");
+  await referenceMacroHost.close();
+  await referenceSource.close();
+  delete env.context.ui.combat;
+
+  const duplicateSourceRecords = [
+    { ...serializedNativeSnapshot.apps[0], id: "combat-popout-duplicate-a" },
+    { ...serializedNativeSnapshot.apps[0], id: "combat-popout-duplicate-b" }
+  ];
+  const duplicateSnapshot = {
+    version: 1,
+    tree: {
+      type: "pane",
+      id: "tabbed-pane-duplicate-macro",
+      tabs: duplicateSourceRecords.map(record => record.id),
+      activeId: duplicateSourceRecords[1].id
+    },
+    activePaneId: "tabbed-pane-duplicate-macro",
+    apps: duplicateSourceRecords
+  };
+  const deduplicatedMacroHost = await api.openSession(
+    vm.runInNewContext(
+      "JSON.parse(" + JSON.stringify(JSON.stringify(duplicateSnapshot)) + ")",
+      env.context
+    ),
+    "Duplicate sidebar tab test"
+  );
+  assert.equal(deduplicatedMacroHost._tabbedApps.size, 1,
+    "a legacy macro containing the same sidebar tab twice recreates only one page");
+  assert.equal(deduplicatedMacroHost._macroExpectedRecordCount, 1,
+    "macro validation counts unique logical applications rather than duplicate records");
+  assert.equal(deduplicatedMacroHost._macroRestoredRecordIds.size, 1,
+    "duplicate logical records do not inflate the restored record count");
 
   // A module-created detachable owned by the Combat Tracker must remain in
   // that macro host. It must not leak into the user's ordinary Tabbed host.

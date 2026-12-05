@@ -58,6 +58,7 @@ function boot() {
       this.rendered = false;
       this.state = ApplicationV2.RENDER_STATES.NONE;
       this.window = {};
+      this.renderCount = 0;
       this._listeners = new Map();
       ApplicationV2._instances.add(this);
     }
@@ -73,6 +74,7 @@ function boot() {
       for (const callback of this._listeners.get(type) ?? []) callback(this);
     }
     async render() {
+      this.renderCount += 1;
       this.state = ApplicationV2.RENDER_STATES.RENDERING;
       this.dispatch("prerender");
       Hooks.call("preRenderApplication", this);
@@ -208,6 +210,41 @@ function boot() {
     "closed instances are removed from the live ID index");
   assert.equal(manager.getUniqueById("tracker"), second,
     "a remaining live instance can be uniquely resolved after another closes");
+
+  // A macro-restored clone is a replica of the original public instance.
+  // Updates initiated through the source's render() must refresh the clone too.
+  const sourceTracker = new ApplicationV2({ id: "source-tracker" });
+  const macroTracker = new ApplicationV2({ id: "macro-tracker" });
+  await sourceTracker.render();
+  await macroTracker.render();
+  const unregisterReplica = manager.registerReplica(sourceTracker, macroTracker);
+  const beforeReplicaRefresh = macroTracker.renderCount;
+  await sourceTracker.render({ force: true });
+  assert.equal(macroTracker.renderCount, beforeReplicaRefresh + 1,
+    "render calls on a public singleton source are propagated to its macro replica");
+  assert.equal(manager.getSnapshot(sourceTracker).replicaCount, 1,
+    "diagnostics expose active replicas of the source application");
+  assert.equal(manager.getSnapshot(macroTracker).isReplica, true,
+    "diagnostics identify the macro application as a replica");
+  assert.equal(unregisterReplica(), true,
+    "the replica registration can be removed cleanly");
+  const afterUnregister = macroTracker.renderCount;
+  await sourceTracker.render({ force: true });
+  assert.equal(macroTracker.renderCount, afterUnregister,
+    "unregistering a replica restores the original source render behaviour");
+
+  // Generic document hooks refresh document-backed apps without any module-
+  // specific integration or knowledge of the document class.
+  const viewedDocument = { uuid: "Actor.lifecycle-test", documentName: "Actor" };
+  const documentSheet = new ApplicationV2({ id: "document-sheet" });
+  documentSheet.viewed = viewedDocument;
+  manager.setOwner(documentSheet, new ApplicationV2({ id: "lifecycle-test-host" }));
+  await documentSheet.render();
+  const beforeDocumentRefresh = documentSheet.renderCount;
+  Hooks.call("updateDocument", viewedDocument, { name: "Updated" }, {}, "test-user");
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.equal(documentSheet.renderCount, beforeDocumentRefresh + 1,
+    "generic updateDocument hooks refresh applications that expose the updated document");
 
   const parent = new ApplicationV2({ id: "parent" });
   const child = new ApplicationV2({ id: "child" });

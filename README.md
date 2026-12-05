@@ -119,6 +119,36 @@ Se uma aplicação ficar presa ou a janela deixar de responder:
 2. Caso a janela Tabbed não responda, feche o Foundry Desktop completamente e abra-o novamente.
 3. Se estiver atualizando a partir de uma versão que substituía diretamente o método nativo, encerre todos os processos do Foundry antes de instalar esta versão. Isso remove qualquer interceptação antiga que ainda esteja na memória do processo.
 
+## Application Lifecycle Manager
+
+O Tabbed mantém um registro genérico das instâncias `ApplicationV2`, sem depender de classes, nomes ou APIs privadas de sistemas e módulos específicos.
+
+O gerenciador observa os Hooks públicos do Foundry (`preRenderApplication`, `renderApplicationV2`, `closeApplicationV2`, `createDocument`, `updateDocument`, `deleteDocument`, `openDetachedWindow` e `closeDetachedWindow`), os eventos das próprias aplicações e a enumeração pública `ApplicationV2.instances()`. A descoberta também percorre as relações nativas de aplicações pai/filho e os registros de UI do Foundry.
+
+A API está disponível em `game.modules.get("tabbed-foundry").api.applicationLifecycle`:
+
+```js
+const lifecycle = game.modules.get("tabbed-foundry")?.api?.applicationLifecycle;
+
+lifecycle?.refresh();
+console.table(lifecycle?.getDiagnostics()?.applications ?? []);
+
+const tracker = lifecycle?.getUniqueById("combat");
+const references = tracker ? lifecycle.findReferences(tracker) : [];
+```
+
+O registro fornece índice de instâncias por ID (sem presumir que IDs iguais representam o mesmo objeto), estado de renderização, relações pai/filho, associação com janelas destacadas, inspeção de referências públicas e diagnósticos.
+
+### Atualizações de aplicações recriadas por macros
+
+Quando um macro precisa recriar uma aplicação, o Tabbed procura a instância original correspondente e registra a nova instância como réplica. Chamadas a `render()` feitas na instância original são propagadas para as réplicas ainda abertas. Isso permite que atualizações iniciadas por módulos que continuam usando uma referência pública — por exemplo, uma referência no registro de UI — também atualizem a aplicação aberta pelo macro.
+
+Os Hooks genéricos de documentos também atualizam aplicações gerenciadas pelo Tabbed que expõem diretamente o documento alterado. Não é necessário registrar uma integração para cada tipo de documento.
+
+A restauração de macros consolida registros que representam a mesma aplicação lógica, usando identidade de documento, chave de aba, fábrica registrada ou identidade estável disponível. A restauração de abas internas aguarda cada operação assíncrona e evita reaplicar uma aba que já está ativa.
+
+O gerenciador é observacional em relação aos módulos externos: não troca referências globais deles, não altera seus documentos e não tenta inspecionar closures ou executar getters arbitrários. A propagação de renderizações não consegue sincronizar estado privado arbitrário entre duas instâncias; ela mantém as réplicas visuais atualizadas quando a instância original solicita uma renderização. Quando uma aplicação não expõe uma identidade estável ou uma instância original, a restauração continua limitada à estratégia de reconstrução disponível.
+
 ## Desenvolvimento
 
 Validação automatizada:

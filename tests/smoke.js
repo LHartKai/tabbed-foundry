@@ -793,7 +793,7 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
   assert.equal(explicitDetachResult, otherParentApp);
   assert.equal(otherParentApp.nativeCalls, undefined,
     "explicitly detached child apps do not fall back to native detach");
-  assert.equal(otherParentApp.parent?.id, "tabbed-foundry-host");
+  assert.equal(otherParentApp.parent?.constructor?.name, "TabbedFoundryHost");
   assert.equal(unrelatedParent.children.has(otherParentApp.id), false,
     "the previous parent no longer retains a stale child reference");
   const detachDiagnostics = env.moduleObjects.get("tabbed-foundry").api.getDetachDiagnostics();

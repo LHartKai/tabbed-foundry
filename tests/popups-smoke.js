@@ -1200,7 +1200,7 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
   // A fresh click in a second detached session must outrank a stale global
   // frontApp that still points at the first Tabbed host.
   ApplicationV2.frontApp = existingJournal;
-  firstDocument.dispatch("click", secondTarget, [secondTarget, secondChild.element]);
+  detachedMacroDocument.dispatch("click", delayedTarget, [delayedTarget, secondChild.element]);
   const staleFrontAppDialog = new DialogV2();
   staleFrontAppDialog.id = "primary-document-dialog-with-stale-front-app";
   staleFrontAppDialog.element = makeElement(doc);

@@ -192,7 +192,17 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
 (async () => {
   // The wrapper must be registered through libWrapper without replacing the
   // ApplicationV2 prototype method directly.
-  const env = await boot();
+  const env = await boot(); 
+  // Core Combat Tracker is restored by its native sidebar tab identity, not
+  // by an unstable window instance ID.
+  const combatTabClass = class CombatTracker extends env.ApplicationV2 {};
+  env.context.CONFIG.ui.combat = combatTabClass;
+  const combatSource = new combatTabClass({ id: "combat" });
+  combatSource.tabName = "combat";
+  combatSource.isPopout = true;
+  combatSource.renderPopout = async () => combatSource;
+  const combatRestored = env.context.game?.modules?.get?.("tabbed-foundry");
+
 
   const enumeratedApp = new env.ApplicationV2();
   assert.ok(

@@ -1,0 +1,457 @@
+/**
+ * Generic ApplicationV2 lifecycle and instance registry for Tabbed Foundry.
+ *
+ * This manager deliberately does not know about individual systems or modules.
+ * It observes Foundry's public lifecycle hooks and ApplicationV2 instance API,
+ * then maintains a canonical view of live application objects and their
+ * relationships. It never clones, re-renders, or otherwise takes control of
+ * an application on its own.
+ */
+(() => {
+  const MANAGER_SYMBOL = Symbol.for("tabbed-foundry.application-lifecycle");
+  if (globalThis[MANAGER_SYMBOL]) return;
+
+  const ApplicationV2 = foundry.applications?.api?.ApplicationV2;
+  if (typeof ApplicationV2 !== "function") {
+    console.error("[Tabbed Foundry] ApplicationLifecycleManager: ApplicationV2 não está disponível.");
+    return;
+  }
+
+  class ApplicationLifecycleManager {
+    constructor() {
+      this._records = new WeakMap();
+      this._byId = new Map();
+      this._owners = new WeakMap();
+      this._windows = new Map();
+      this._subscribers = new Set();
+      this._started = false;
+      this._sequence = 0;
+      this._hookCallbacks = [];
+    }
+
+    start() {
+      if (this._started) return this;
+      this._started = true;
+
+      this._onHook("preRenderApplication", app => {
+        if (!this.isApplication(app)) return;
+        const record = this.track(app, "pre-render");
+        this._update(record, "rendering");
+      });
+
+      this._onHook("renderApplicationV2", app => {
+        if (!this.isApplication(app)) return;
+        const record = this.track(app, "render-hook");
+        this._update(record, "rendered");
+      });
+
+      this._onHook("closeApplicationV2", app => {
+        if (!this.isApplication(app)) return;
+        this._markClosed(app, "close-hook");
+      });
+
+      this._onHook("openDetachedWindow", (id, win) => {
+        this._registerWindow(id, win);
+      });
+
+      this._onHook("closeDetachedWindow", (id, win) => {
+        this._unregisterWindow(id, win);
+      });
+
+      this._onHook("ready", () => this.refresh("ready"));
+      this.refresh("start");
+      return this;
+    }
+
+    _onHook(name, callback) {
+      Hooks.on(name, callback);
+      this._hookCallbacks.push({ name, callback });
+    }
+
+    stop() {
+      for (const { name, callback } of this._hookCallbacks) {
+        Hooks.off?.(name, callback);
+      }
+      this._hookCallbacks = [];
+      this._started = false;
+    }
+
+    isApplication(value) {
+      if (!value || typeof value !== "object") return false;
+      try {
+        return value instanceof ApplicationV2;
+      } catch (_error) {
+        return false;
+      }
+    }
+
+    _isClosed(app) {
+      const closedState = ApplicationV2.RENDER_STATES?.CLOSED;
+      return closedState !== undefined && app?.state === closedState;
+    }
+
+    _readWindowId(app) {
+      const id = app?.window?.windowId;
+      return id == null || id === "" ? null : String(id);
+    }
+
+    _readDocumentUuid(app) {
+      const uuid = app?.document?.uuid ?? app?.object?.uuid ?? null;
+      return typeof uuid === "string" && uuid ? uuid : null;
+    }
+
+    _makeRecord(app) {
+      return {
+        key: "application-" + (++this._sequence),
+        app,
+        id: String(app.id ?? ""),
+        className: app.constructor?.name ?? "ApplicationV2",
+        title: String(app.title ?? ""),
+        state: this._isClosed(app) ? "closed" : (app.rendered ? "rendered" : "created"),
+        rendered: Boolean(app.rendered),
+        parent: app.parent ?? null,
+        parentId: app.parent?.id == null ? null : String(app.parent.id),
+        owner: this._owners.get(app) ?? null,
+        windowId: this._readWindowId(app),
+        lastWindowId: this._readWindowId(app),
+        documentUuid: this._readDocumentUuid(app),
+        optionsId: app.options?.id == null ? null : String(app.options.id),
+        uniqueId: app.options?.uniqueId == null ? null : String(app.options.uniqueId),
+        lastEvent: "discovered",
+        lastReason: null,
+        lastSeenAt: Date.now(),
+        indexed: false,
+        listeners: null
+      };
+    }
+
+    _index(record) {
+      if (record.indexed || !record.id || record.state === "closed") return;
+      const instances = this._byId.get(record.id) ?? new Set();
+      instances.add(record);
+      this._byId.set(record.id, instances);
+      record.indexed = true;
+    }
+
+    _unindex(record) {
+      if (!record.indexed) return;
+      const instances = this._byId.get(record.id);
+      instances?.delete(record);
+      if (instances?.size === 0) this._byId.delete(record.id);
+      record.indexed = false;
+    }
+
+    _attachListeners(record) {
+      const app = record.app;
+      if (record.listeners || typeof app.addEventListener !== "function") return;
+
+      const onRender = () => {
+        const current = this.track(app, "application-render-event");
+        this._update(current, "rendered");
+      };
+      const onClose = () => this._markClosed(app, "application-close-event");
+      const onPosition = () => this._update(record, "position");
+      const onPreRender = () => this._update(record, "rendering");
+
+      try {
+        app.addEventListener("prerender", onPreRender);
+        app.addEventListener("render", onRender);
+        app.addEventListener("close", onClose);
+        app.addEventListener("position", onPosition);
+        record.listeners = { onRender, onClose, onPosition, onPreRender };
+      } catch (error) {
+        console.debug("[Tabbed Foundry] Não foi possível observar todos os eventos da aplicação.", error);
+      }
+    }
+
+    track(app, reason = "manual") {
+      if (!this.isApplication(app)) return null;
+      let record = this._records.get(app);
+      if (!record) {
+        record = this._makeRecord(app);
+        this._records.set(app, record);
+        this._attachListeners(record);
+      }
+
+      const previousId = record.id;
+      const nextId = String(app.id ?? "");
+      if (record.indexed && previousId !== nextId) {
+        const previousInstances = this._byId.get(previousId);
+        previousInstances?.delete(record);
+        if (previousInstances?.size === 0) this._byId.delete(previousId);
+        record.indexed = false;
+      }
+      record.id = nextId;
+      record.className = app.constructor?.name ?? record.className;
+      record.title = String(app.title ?? record.title);
+      record.rendered = Boolean(app.rendered);
+      record.parent = app.parent ?? null;
+      record.parentId = app.parent?.id == null ? null : String(app.parent.id);
+      record.owner = this._owners.get(app) ?? null;
+      record.documentUuid = this._readDocumentUuid(app);
+      record.optionsId = app.options?.id == null ? null : String(app.options.id);
+      record.uniqueId = app.options?.uniqueId == null ? null : String(app.options.uniqueId);
+
+      const currentWindowId = this._readWindowId(app);
+      if (currentWindowId) {
+        record.windowId = currentWindowId;
+        record.lastWindowId = currentWindowId;
+      } else {
+        record.windowId = null;
+      }
+
+      if (this._isClosed(app)) record.state = "closed";
+      else if (app.rendered) record.state = "rendered";
+      else if (record.state === "closed") record.state = "created";
+
+      record.lastReason = reason;
+      record.lastSeenAt = Date.now();
+      if (record.state === "closed") this._unindex(record);
+      else this._index(record);
+      return record;
+    }
+
+    _update(record, eventName) {
+      if (!record) return;
+      this.track(record.app, eventName);
+      record.lastEvent = eventName;
+      this._notify(eventName, record);
+    }
+
+    _markClosed(app, reason) {
+      const record = this.track(app, reason);
+      if (!record) return;
+      record.state = "closed";
+      record.rendered = false;
+      record.lastEvent = "closed";
+      record.lastReason = reason;
+      record.lastSeenAt = Date.now();
+      this._unindex(record);
+      this._notify("closed", record);
+    }
+
+    refresh(reason = "refresh") {
+      const applications = this.discoverApplications();
+      for (const app of applications) this.track(app, reason);
+      return applications;
+    }
+
+    discoverApplications() {
+      const applications = new Set();
+      const add = app => {
+        if (this.isApplication(app)) applications.add(app);
+      };
+
+      try {
+        const instances = ApplicationV2.instances?.();
+        if (instances && typeof instances[Symbol.iterator] === "function") {
+          for (const app of instances) add(app);
+        }
+      } catch (error) {
+        console.debug("[Tabbed Foundry] Falha ao enumerar ApplicationV2.instances().", error);
+      }
+
+      const registry = foundry.applications?.instances;
+      if (registry instanceof Map) {
+        for (const app of registry.values()) add(app);
+      } else if (registry && typeof registry === "object") {
+        for (const app of Object.values(registry)) add(app);
+      }
+
+      for (const app of Object.values(ui?.windows ?? {})) add(app);
+      add(ui?.sidebar);
+      for (const app of Object.values(ui?.sidebar?.tabs ?? {})) add(app);
+      for (const app of Object.values(ui?.sidebar?.popouts ?? {})) add(app);
+
+      // Walk the native parent/child graph as an additional source of truth.
+      // A module-owned child may not be present in a global UI registry.
+      const queue = [...applications];
+      const visited = new Set();
+      while (queue.length) {
+        const app = queue.shift();
+        if (!app || visited.has(app)) continue;
+        visited.add(app);
+        add(app.parent);
+        for (const child of app.children?.values?.() ?? []) add(child);
+        for (const child of app.children?.values?.() ?? []) {
+          if (!visited.has(child)) queue.push(child);
+        }
+        if (app.parent && !visited.has(app.parent)) queue.push(app.parent);
+      }
+
+      return [...applications];
+    }
+
+    setOwner(app, owner) {
+      if (!this.isApplication(app)) return false;
+      if (owner == null) this._owners.delete(app);
+      else this._owners.set(app, owner);
+      const record = this.track(app, "owner-change");
+      if (record) {
+        record.owner = owner ?? null;
+        record.lastEvent = "owner-change";
+        this._notify("owner-change", record);
+      }
+      return true;
+    }
+
+    clearOwner(app, expectedOwner = null) {
+      if (!this.isApplication(app)) return false;
+      const current = this._owners.get(app);
+      if (expectedOwner && current !== expectedOwner) return false;
+      this._owners.delete(app);
+      const record = this._records.get(app);
+      if (record) {
+        record.owner = null;
+        record.lastEvent = "owner-change";
+        this._notify("owner-change", record);
+      }
+      return true;
+    }
+
+    getOwner(app) {
+      if (!this.isApplication(app)) return null;
+      return this._owners.get(app) ?? null;
+    }
+
+    getRecord(app) {
+      if (!this.isApplication(app)) return null;
+      return this._records.get(app) ?? this.track(app, "lookup");
+    }
+
+    getSnapshot(app) {
+      const record = this.getRecord(app);
+      if (!record) return null;
+      const current = this._readWindowId(app);
+      return {
+        key: record.key,
+        id: String(app.id ?? ""),
+        className: app.constructor?.name ?? "ApplicationV2",
+        title: String(app.title ?? ""),
+        state: this._isClosed(app) ? "closed" : (app.rendered ? "rendered" : record.state),
+        rendered: Boolean(app.rendered),
+        parentId: app.parent?.id == null ? null : String(app.parent.id),
+        ownerId: record.owner?.id == null ? null : String(record.owner.id),
+        windowId: current,
+        lastWindowId: current ?? record.lastWindowId,
+        documentUuid: this._readDocumentUuid(app),
+        optionsId: app.options?.id == null ? null : String(app.options.id),
+        uniqueId: app.options?.uniqueId == null ? null : String(app.options.uniqueId),
+        childIds: [...(app.children?.values?.() ?? [])]
+          .filter(child => this.isApplication(child))
+          .map(child => String(child.id)),
+        lastEvent: record.lastEvent,
+        lastReason: record.lastReason,
+        lastSeenAt: record.lastSeenAt
+      };
+    }
+
+    getAll({ includeClosed = false, refresh = false } = {}) {
+      if (refresh) this.refresh("get-all");
+      const result = [];
+      const seen = new Set();
+      for (const records of this._byId.values()) {
+        for (const record of records) {
+          if (seen.has(record.app)) continue;
+          seen.add(record.app);
+          if (!includeClosed && (record.state === "closed" || this._isClosed(record.app))) continue;
+          result.push(record.app);
+        }
+      }
+      return result;
+    }
+
+    getAllById(id, { includeClosed = false } = {}) {
+      const key = String(id ?? "");
+      const records = this._byId.get(key);
+      if (!records) return [];
+      return [...records]
+        .filter(record => includeClosed || (record.state !== "closed" && !this._isClosed(record.app)))
+        .map(record => record.app);
+    }
+
+    getUniqueById(id, options = {}) {
+      const matches = this.getAllById(id, options);
+      return matches.length === 1 ? matches[0] : null;
+    }
+
+    findByDocumentUuid(uuid) {
+      if (typeof uuid !== "string" || !uuid) return [];
+      return this.getAll().filter(app => this._readDocumentUuid(app) === uuid);
+    }
+
+    findByWindowId(id) {
+      const key = String(id ?? "");
+      if (!key) return [];
+      const fromRegistry = this.getAll({ refresh: true })
+        .filter(app => this._readWindowId(app) === key);
+      if (fromRegistry.length) return fromRegistry;
+      const windowRecord = this._windows.get(key);
+      if (!windowRecord) return [];
+      return this.getAll().filter(app => {
+        const record = this._records.get(app);
+        return record?.lastWindowId === key;
+      });
+    }
+
+    _registerWindow(id, win) {
+      if (id == null || !win) return;
+      const key = String(id);
+      this._windows.set(key, { id: key, window: win, openedAt: Date.now() });
+      const matches = this.findByWindowId(key);
+      for (const app of matches) this._update(this._records.get(app), "window-opened");
+      this._notify("window-opened", { id: key, window: win, applications: matches });
+    }
+
+    _unregisterWindow(id, win) {
+      if (id == null) return;
+      const key = String(id);
+      const current = this._windows.get(key);
+      if (current && (!win || current.window === win)) this._windows.delete(key);
+      const matches = this.getAll({ includeClosed: true })
+        .filter(app => this._records.get(app)?.lastWindowId === key);
+      for (const app of matches) this._update(this._records.get(app), "window-closed");
+      this._notify("window-closed", { id: key, window: win ?? current?.window ?? null, applications: matches });
+    }
+
+    subscribe(callback) {
+      if (typeof callback !== "function") throw new TypeError("O observador precisa ser uma função.");
+      this._subscribers.add(callback);
+      return () => this._subscribers.delete(callback);
+    }
+
+    _notify(type, payload) {
+      const event = {
+        type,
+        application: payload?.app ?? null,
+        record: payload?.app ? this.getSnapshot(payload.app) : null,
+        payload,
+        timestamp: Date.now()
+      };
+      for (const callback of this._subscribers) {
+        try {
+          callback(event);
+        } catch (error) {
+          console.error("[Tabbed Foundry] Erro em observador do ciclo de vida.", error);
+        }
+      }
+    }
+
+    getDiagnostics() {
+      const applications = this.getAll({ includeClosed: true, refresh: true });
+      const snapshots = applications.map(app => this.getSnapshot(app)).filter(Boolean);
+      return {
+        started: this._started,
+        trackedInstances: snapshots.length,
+        renderedInstances: snapshots.filter(record => record.rendered).length,
+        detachedInstances: snapshots.filter(record => record.windowId).length,
+        knownWindows: [...this._windows.keys()],
+        applications: snapshots
+      };
+    }
+  }
+
+  const manager = new ApplicationLifecycleManager();
+  globalThis[MANAGER_SYMBOL] = manager;
+  Hooks.once("init", () => manager.start());
+})();

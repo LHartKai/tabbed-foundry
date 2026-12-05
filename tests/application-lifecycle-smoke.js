@@ -1,0 +1,211 @@
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const vm = require("node:vm");
+
+const sourcePath = path.join(__dirname, "..", "scripts", "application-lifecycle-manager.js");
+const source = fs.readFileSync(sourcePath, "utf8");
+
+function boot() {
+  const hooks = new Map();
+  const callbacks = (name) => hooks.get(name) ?? [];
+  const Hooks = {
+    on(name, callback) {
+      const list = hooks.get(name) ?? [];
+      list.push(callback);
+      hooks.set(name, list);
+      return callback;
+    },
+    once(name, callback) {
+      const wrapped = (...args) => {
+        const list = hooks.get(name) ?? [];
+        const index = list.indexOf(wrapped);
+        if (index >= 0) list.splice(index, 1);
+        return callback(...args);
+      };
+      this.on(name, wrapped);
+      return wrapped;
+    },
+    off(name, callback) {
+      const list = hooks.get(name) ?? [];
+      hooks.set(name, list.filter(item => item !== callback));
+    },
+    call(name, ...args) {
+      for (const callback of [...callbacks(name)]) callback(...args);
+    }
+  };
+
+  let idSequence = 0;
+  class ApplicationV2 {
+    static _instances = new Set();
+    static RENDER_STATES = {
+      CLOSED: -1,
+      CLOSING: -2,
+      ERROR: -3,
+      NONE: 0,
+      RENDERING: 1,
+      RENDERED: 2
+    };
+    static *instances() {
+      yield* this._instances;
+    }
+    constructor(options = {}) {
+      this.options = { ...options };
+      this.id = options.id ?? "app-" + (++idSequence);
+      this.title = options.title ?? this.constructor.name;
+      this.parent = null;
+      this.children = new Map();
+      this.rendered = false;
+      this.state = ApplicationV2.RENDER_STATES.NONE;
+      this.window = {};
+      this._listeners = new Map();
+      ApplicationV2._instances.add(this);
+    }
+    addEventListener(type, callback) {
+      const listeners = this._listeners.get(type) ?? new Set();
+      listeners.add(callback);
+      this._listeners.set(type, listeners);
+    }
+    removeEventListener(type, callback) {
+      this._listeners.get(type)?.delete(callback);
+    }
+    dispatch(type) {
+      for (const callback of this._listeners.get(type) ?? []) callback(this);
+    }
+    async render() {
+      this.state = ApplicationV2.RENDER_STATES.RENDERING;
+      this.dispatch("prerender");
+      Hooks.call("preRenderApplication", this);
+      this.rendered = true;
+      this.state = ApplicationV2.RENDER_STATES.RENDERED;
+      this.dispatch("render");
+      Hooks.call("renderApplicationV2", this, {}, {}, {});
+      return this;
+    }
+    async close() {
+      this.state = ApplicationV2.RENDER_STATES.CLOSING;
+      this.rendered = false;
+      this.state = ApplicationV2.RENDER_STATES.CLOSED;
+      this.dispatch("close");
+      Hooks.call("closeApplicationV2", this);
+      if (this.parent?.children?.get(this.id) === this) this.parent.children.delete(this.id);
+      this.parent = null;
+      return this;
+    }
+    setPosition(position) {
+      this.position = { ...position };
+      this.dispatch("position");
+    }
+    async renderChild(child) {
+      if (child.parent?.children?.get(child.id) === child) child.parent.children.delete(child.id);
+      this.children.set(child.id, child);
+      child.parent = this;
+      await child.render();
+      return child;
+    }
+  }
+
+  const context = {
+    foundry: { applications: { api: { ApplicationV2 } } },
+    Hooks,
+    ui: { windows: {}, sidebar: null },
+    console,
+    Date,
+    Symbol,
+    Map,
+    Set,
+    WeakMap,
+    Promise,
+    TypeError
+  };
+  vm.runInNewContext(source, context, { filename: "application-lifecycle-manager.js" });
+  Hooks.call("init");
+
+  return {
+    context,
+    Hooks,
+    ApplicationV2,
+    manager: context.globalThis?.[Symbol.for("tabbed-foundry.application-lifecycle")] ??
+      vm.runInNewContext("globalThis[Symbol.for('tabbed-foundry.application-lifecycle')]", context)
+  };
+}
+
+(async () => {
+  const env = boot();
+  const { manager, ApplicationV2, Hooks } = env;
+  assert.ok(manager, "the lifecycle manager is published under its stable symbol");
+  assert.equal(manager.getDiagnostics().started, true, "the manager starts during Foundry init");
+
+  const first = new ApplicationV2({ id: "tracker", title: "Tracker" });
+  assert.ok(manager.discoverApplications().includes(first),
+    "discovery includes unrendered ApplicationV2 instances");
+  assert.equal(manager.getAllById("tracker").length, 1,
+    "discovered instances are indexed by their Foundry application ID");
+  assert.equal(manager.getUniqueById("tracker"), first,
+    "a unique application ID resolves to the original instance");
+
+  const events = [];
+  const unsubscribe = manager.subscribe(event => events.push(event));
+  await first.render();
+  assert.equal(manager.getSnapshot(first).state, "rendered",
+    "render hooks update the canonical lifecycle state");
+  assert.ok(events.some(event => event.type === "rendered" && event.application === first),
+    "render lifecycle notifications include the exact application reference");
+  assert.equal(manager.getAllById("tracker").length, 1,
+    "hook and instance events do not create duplicate registry records");
+
+  first.setPosition({ left: 12, top: 34 });
+  assert.ok(events.some(event => event.type === "position"),
+    "position events are observed without patching the application class");
+
+  const second = new ApplicationV2({ id: "duplicate-id" });
+  second.id = first.id;
+  manager.track(second, "duplicate-id-test");
+  assert.equal(manager.getAllById("tracker").length, 2,
+    "the registry safely stores distinct instances even if IDs collide");
+  assert.equal(manager.getUniqueById("tracker"), null,
+    "ambiguous IDs are not silently resolved to the wrong instance");
+
+  const host = new ApplicationV2({ id: "tabbed-host" });
+  manager.setOwner(first, host);
+  assert.equal(manager.getOwner(first), host,
+    "the reference manager records the application owner without changing the parent");
+  manager.clearOwner(first, host);
+  assert.equal(manager.getOwner(first), null,
+    "owner metadata can be cleared without changing the application instance");
+
+  first.window.windowId = "detached-window-1";
+  const detachedWindow = { closed: false };
+  Hooks.call("openDetachedWindow", "detached-window-1", detachedWindow);
+  assert.deepEqual(manager.findByWindowId("detached-window-1"), [first],
+    "detached-window events associate a window with its actual ApplicationV2 instance");
+  Hooks.call("closeDetachedWindow", "detached-window-1", detachedWindow);
+  assert.equal(manager.getDiagnostics().knownWindows.includes("detached-window-1"), false,
+    "closed detached windows are removed from the window registry");
+
+  await first.close();
+  assert.equal(manager.getSnapshot(first).state, "closed",
+    "close hooks mark the original instance closed");
+  assert.equal(manager.getAllById("tracker").includes(first), false,
+    "closed instances are removed from the live ID index");
+  assert.equal(manager.getUniqueById("tracker"), second,
+    "a remaining live instance can be uniquely resolved after another closes");
+
+  const parent = new ApplicationV2({ id: "parent" });
+  const child = new ApplicationV2({ id: "child" });
+  await parent.renderChild(child);
+  const discovered = manager.discoverApplications();
+  assert.ok(discovered.includes(parent) && discovered.includes(child),
+    "discovery traverses native parent/child relationships");
+
+  unsubscribe();
+  assert.equal(manager.getDiagnostics().trackedInstances >= 3, true,
+    "diagnostics report active tracked instances");
+  assert.equal(events.every(event => event.timestamp > 0), true,
+    "lifecycle events include timestamps");
+
+  console.log("Application lifecycle manager smoke tests passed.");
+})().catch(error => {
+  console.error(error);
+  process.exitCode = 1;
+});

@@ -34,12 +34,14 @@ jobs:
 
       - name: Validate JavaScript syntax
         run: |
+          node --check scripts/application-lifecycle-manager.js
           node --check scripts/tabbed-foundry.js
           node --check scripts/integrations/tabbed-popups.js
           node --check scripts/integrations/monks-enhanced-journal.js
 
       - name: Run smoke tests
         run: |
+          node tests/application-lifecycle-smoke.js
           node tests/smoke.js
           node tests/popups-smoke.js
           node tests/mej-integration-smoke.js

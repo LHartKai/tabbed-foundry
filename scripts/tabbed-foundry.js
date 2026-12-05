@@ -4,6 +4,7 @@ const SETTING_LAYOUT_STATE = "layoutState";
 
 const { ApplicationV2, HandlebarsApplicationMixin } = foundry.applications.api;
 const HandlebarsApplication = HandlebarsApplicationMixin(ApplicationV2);
+const applicationLifecycle = globalThis[Symbol.for("tabbed-foundry.application-lifecycle")] ?? null;
 
 let host = null;
 let workspaceAnchor = null;
@@ -120,7 +121,10 @@ function uninstallCrossRealmElementCompatibility() {
 }
 
 function getOpenApplications() {
-  const apps = new Set(Object.values(ui?.windows ?? {}).filter(Boolean));
+  // Use the generic lifecycle registry as the first discovery source, then
+  // retain Foundry's public registries as defensive fallbacks.
+  const apps = new Set(applicationLifecycle?.discoverApplications?.() ?? []);
+  for (const app of Object.values(ui?.windows ?? {}).filter(Boolean)) apps.add(app);
   try {
     const instances = ApplicationV2.instances?.();
     if (instances && typeof instances[Symbol.iterator] === "function") {
@@ -157,7 +161,9 @@ function findOwningTabbedHost(app) {
       !current._sessionClosing
     ) return current;
 
-    const owner = applicationHostOwners.get(current);
+    const owner = applicationHostOwners.get(current) ??
+      applicationLifecycle?.getOwner?.(current) ??
+      null;
     if (owner instanceof TabbedFoundryHost && owner.rendered && !owner._sessionClosing) {
       return owner;
     }
@@ -1481,6 +1487,8 @@ class TabbedFoundryHost extends HandlebarsApplication {
 
     this._tabbedApps.set(app.id, app);
     applicationHostOwners.set(app, this);
+    applicationLifecycle?.track?.(app, "tabbed-adopt");
+    applicationLifecycle?.setOwner?.(app, this);
     if (macroAuxiliary && this._sessionId) {
       this._macroAuxiliaryApplicationIds.add(String(app.id));
     }
@@ -2942,6 +2950,8 @@ class TabbedFoundryHost extends HandlebarsApplication {
     this._originalPositions.delete(id);
     this._tabbedApps.delete(id);
     applicationHostOwners.delete(app);
+    applicationLifecycle?.clearOwner?.(app, this);
+    applicationLifecycle?.track?.(app, "tabbed-release");
     this._macroAuxiliaryApplicationIds.delete(String(id));
     this._removeFromLayout(id, keepEmptyRootPane ? paneId : null);
 
@@ -3257,7 +3267,8 @@ function getDetachDiagnostics() {
     automaticGroupingEnabled: isAutoGroupingEnabled(),
     hostCount: tabbedHosts.size,
     last: lastDetachDecision ? { ...lastDetachDecision } : null,
-    recent: detachDecisionHistory.map(entry => ({ ...entry }))
+    recent: detachDecisionHistory.map(entry => ({ ...entry })),
+    applicationLifecycle: applicationLifecycle?.getDiagnostics?.() ?? null
   };
 }
 
@@ -3577,6 +3588,7 @@ Hooks.once("ready", async () => {
   game.modules.get(MODULE_ID).api = {
     get host() { return host; },
     get workspaceAnchor() { return workspaceAnchor; },
+    get applicationLifecycle() { return applicationLifecycle; },
     get enabled() { return detachInterceptorInstalled && isAutoGroupingEnabled(); },
     get detachInterceptorInstalled() { return detachInterceptorInstalled; },
     get attachInterceptorInstalled() { return attachInterceptorInstalled; },

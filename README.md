@@ -124,8 +124,10 @@ Se uma aplicação ficar presa ou a janela deixar de responder:
 Validação automatizada:
 
 ```bash
+node --check scripts/application-lifecycle-manager.js
 node --check scripts/tabbed-foundry.js
 node --check scripts/integrations/monks-enhanced-journal.js
+node tests/application-lifecycle-smoke.js
 node tests/smoke.js
 node tests/mej-integration-smoke.js
 ```

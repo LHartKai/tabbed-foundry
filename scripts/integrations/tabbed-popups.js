@@ -82,6 +82,10 @@ function findHostInParentChain(app) {
   return null;
 }
 
+function isMonksEnhancedJournalApplication(app) {
+  return app?.id === "MonksEnhancedJournal" || app?.constructor?.name === "EnhancedJournal";
+}
+
 function getApplicationDocument(app) {
   return app?.element?.ownerDocument ??
     app?._element?.[0]?.ownerDocument ??
@@ -797,6 +801,14 @@ function installApplicationCapture() {
       "foundry.applications.api.ApplicationV2.prototype.render",
       function (wrapped, options = {}, legacyOptions = {}) {
         if (isTabbedHost(this)) return wrapped(options, legacyOptions);
+
+        // Monk's Enhanced Journal 14.02 calls removeDuplicateTabs before it
+        // initializes tabs.active. Apply the compatibility shim inside this
+        // existing central wrapper instead of registering another wrapper
+        // for ApplicationV2.prototype.render under the same module ID.
+        if (this?.id === "MonksEnhancedJournal" || this?.constructor?.name === "EnhancedJournal") {
+          game[Symbol.for("tabbed-foundry.integrations")]?.mejCompatibility?.applyDuplicateTabsOrder?.(this);
+        }
 
         const context = getOwnerContext(this);
         if (!context?.host || (this.parent && isManagedByHost(this, context.host))) {

@@ -65,7 +65,8 @@ function getApplicationIdentity(app) {
   const documentUuid = getApplicationDocumentUuid(app);
   const configuredId = app?.options?.id == null ? null : String(app.options.id);
   const uniqueId = app?.options?.uniqueId == null ? null : String(app.options.uniqueId);
-  const tabName = typeof app?.tabName === "string" &&
+  const tabName = app?.isPopout === true &&
+    typeof app.tabName === "string" &&
     typeof CONFIG.ui?.[app.tabName] === "function"
     ? app.tabName
     : null;
@@ -108,7 +109,7 @@ function getRecordIdentity(record) {
     configuredId: record?.configId == null ? null : String(record.configId),
     uniqueId: null,
     documentUuid: record?.documentUuid ?? null,
-    tabName: record?.tabName ?? null
+    tabName: null
   };
 }
 
@@ -154,10 +155,16 @@ function applicationMatchesIdentity(app, identity) {
 
 function getSidebarTabName(record) {
   const className = String(record?.className ?? "");
+  const identity = record?.identity ?? {};
   const savedTabNames = [
-    record?.tabName,
-    record?.identity?.tabName,
-    record?.identity?.uniqueId
+    identity.tabName,
+    record?.tabName &&
+      (identity.tabName === record.tabName || identity.uniqueId === record.tabName)
+      ? record.tabName
+      : null,
+    identity.uniqueId && CONFIG.ui?.[identity.uniqueId]?.name === className
+      ? identity.uniqueId
+      : null
   ].filter((name, index, names) =>
     typeof name === "string" && name && names.indexOf(name) === index
   );
@@ -176,9 +183,10 @@ function getSidebarTabName(record) {
 
   const liveMatches = getOpenApplications().filter(app =>
     app instanceof ApplicationV2 &&
+    app.isPopout === true &&
     app.constructor?.name === className &&
     typeof app.tabName === "string" &&
-    typeof CONFIG.ui?.[app.tabName] === "function" &&
+    CONFIG.ui?.[app.tabName] === app.constructor &&
     typeof app.renderPopout === "function"
   );
   const names = [...new Set(liveMatches.map(app => app.tabName))];
@@ -387,10 +395,11 @@ function getSerializableApplicationOptions(app) {
 }
 
 function findSessionApplicationSource(record) {
+  const sidebarTabName = isMonksEnhancedJournalRecord(record) ? null : getSidebarTabName(record);
   const apps = getOpenApplications().filter(app =>
     app instanceof ApplicationV2 &&
     (app.constructor?.name === record.className ||
-      (record.tabName && app.tabName === record.tabName))
+      (sidebarTabName && app.isPopout === true && app.tabName === sidebarTabName))
   );
   if (record.documentUuid) {
     const documentMatches = apps.filter(app => getApplicationDocumentUuid(app) === record.documentUuid);
@@ -594,7 +603,7 @@ async function reopenSessionApplication(record, sessionId) {
   // Registered sidebar tabs are recreated from the current CONFIG.ui
   // implementation. This supports systems and modules that replace a native
   // tab with a subclass without coupling Tabbed to any specific package.
-  const resolvedTabName = getSidebarTabName(record);
+  const resolvedTabName = isMejRecord ? null : getSidebarTabName(record);
   const TabClass = resolvedTabName ? CONFIG.ui?.[resolvedTabName] : null;
   if (typeof TabClass === "function") {
     ApplicationClass = TabClass;

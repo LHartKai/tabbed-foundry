@@ -1049,7 +1049,10 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
   }
   const unregisterModuleFactory = api.registerSessionApplicationFactory("test-module/panel", {
     matches: app => app instanceof ModuleFactoryPanel,
-    serialize: app => ({ panelMode: app.panelMode }),
+    serialize: app => vm.runInNewContext(
+      "({ panelMode: \"" + app.panelMode + "\" })",
+      env.context
+    ),
     recreate: (data, context) => new ModuleFactoryPanel({
       ...context.options,
       panelMode: data.panelMode

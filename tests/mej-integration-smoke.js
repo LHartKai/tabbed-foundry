@@ -207,6 +207,7 @@ async function boot({
     { entityId: "journal-b", active: false }
   ];
   state.applyDuplicateTabsOrder(duplicateJournal);
+  duplicateJournal.removeDuplicateTabs();
   assert.equal(duplicateJournal.tabs.length, 2);
   assert.equal(duplicateJournal.tabs[0].active, true,
     "MEJ's active duplicate survives the initialization-order compatibility patch");

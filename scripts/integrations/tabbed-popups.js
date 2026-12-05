@@ -8,7 +8,7 @@
  */
 const MODULE_ID = "tabbed-foundry";
 const POPUP_CLASS = "tabbed-foundry-popup";
-const ROUTER_BUILD = "2026-12-05-core-sidebar-exclusion-mej-inflight-navigation-resize-feedback-fix-v2";
+const ROUTER_BUILD = "2026-12-05-core-ui-sidebar-mej-inflight-navigation-primary-focus-guard-v3";
 const MEJ_PENDING_NAVIGATION = Symbol.for("tabbed-foundry.mej-pending-navigation");
 let lastRoutingDecision = null;
 
@@ -363,6 +363,7 @@ function restoreInteractionContext(context, doc) {
   const restored = { ...context, sourceApps };
   interactionContexts.set(doc, restored);
   activeTabbedContext = restored;
+  lastInteractionWasPrimary = false;
   return true;
 }
 
@@ -1021,7 +1022,14 @@ function installApplicationCapture() {
       MODULE_ID,
       "foundry.applications.api.ApplicationV2.prototype.render",
       function (wrapped, options = {}, legacyOptions = {}) {
-        if (isTabbedHost(this) || isNativeSidebarApplication(this)) {
+        if (isTabbedHost(this)) return wrapped(options, legacyOptions);
+        if (isNativeSidebarApplication(this)) {
+          lastRoutingDecision = {
+            build: ROUTER_BUILD,
+            type: "native",
+            application: this?.constructor?.name ?? "Unknown",
+            reason: "native-foundry-sidebar-application"
+          };
           return wrapped(options, legacyOptions);
         }
 

@@ -3,6 +3,7 @@ const MEJ_ID = "monks-enhanced-journal";
 const STANDALONE_COMPAT_ID = "mej-14-02-compat";
 const TARGET_MEJ_VERSION = "14.02";
 const PATCH_MARKER = Symbol.for("tabbed-foundry.mej-14-02-compat.v1");
+const MEJ_PENDING_NAVIGATION = Symbol.for("tabbed-foundry.mej-pending-navigation");
 const INTEGRATION_STATE = Symbol.for("tabbed-foundry.integrations");
 
 const integrationStatus = {
@@ -140,25 +141,66 @@ function patchRemoveDuplicateTabsForInstance(instance) {
   return instance.removeDuplicateTabs === patched;
 }
 
+function getMEJNavigationKeys(document) {
+  const keys = new Set();
+  if (document?.uuid) keys.add(String(document.uuid));
+  if (document?.id) keys.add(String(document.id));
+  const parent = document?.documentName === "JournalEntryPage"
+    ? document.parent
+    : null;
+  if (parent?.uuid) keys.add(String(parent.uuid));
+  if (parent?.id) keys.add(String(parent.id));
+  return [...keys];
+}
+
 function patchEnhancedJournalOpen(instance) {
   const original = instance?.open;
   if (typeof original !== "function") return false;
   if (original[PATCH_MARKER]) return true;
 
   // MEJ 14.02's static openJournalEntry() starts this async method but does
-  // not await it. Serialize all requests on the instance so Tabbed's awaited
-  // navigation cannot race an earlier, still-running MEJ navigation.
+  // not await it. Serialize distinct destinations, and coalesce a second
+  // request for the same JournalEntry while its first navigation is in flight.
   let navigationQueue = Promise.resolve();
-  const patchedOpen = function (...args) {
-    const invoke = () => Reflect.apply(original, this, args);
+  const pendingByDocument = new Map();
+  const getPendingNavigation = document => {
+    for (const key of getMEJNavigationKeys(document)) {
+      const pending = pendingByDocument.get(key);
+      if (pending) return pending;
+    }
+    return null;
+  };
+
+  const patchedOpen = function (document, ...args) {
+    const keys = getMEJNavigationKeys(document);
+    const existing = getPendingNavigation(document);
+    if (existing) return existing;
+
+    const invoke = () => Reflect.apply(original, this, [document, ...args]);
     const navigation = navigationQueue.then(invoke, invoke);
-    navigationQueue = navigation.catch(() => undefined);
+    for (const key of keys) pendingByDocument.set(key, navigation);
+
+    navigationQueue = navigation.then(
+      () => undefined,
+      () => undefined
+    );
+
+    const cleanup = () => {
+      for (const key of keys) {
+        if (pendingByDocument.get(key) === navigation) pendingByDocument.delete(key);
+      }
+    };
+    navigation.then(cleanup, cleanup);
     return navigation;
   };
 
   Object.defineProperty(patchedOpen, PATCH_MARKER, { value: true });
   Object.defineProperty(patchedOpen, "original", { value: original });
   instance.open = patchedOpen;
+  Object.defineProperty(instance, MEJ_PENDING_NAVIGATION, {
+    configurable: true,
+    value: getPendingNavigation
+  });
   return instance.open === patchedOpen;
 }
 

@@ -304,7 +304,7 @@
           applications.add(value);
           continue;
         }
-        if (depth >= 3 || value.nodeType || value.window === value) continue;
+        if (depth >= 5 || value.nodeType || value.window === value) continue;
         if (value instanceof Map) {
           let count = 0;
           for (const entry of value.values()) {

@@ -163,7 +163,14 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
       offsetHeight: 300,
       getBoundingClientRect() { return { width: 1100, height: 760 }; },
       setAttribute() {},
-      contains(value) { return acceptedTargets.has(value); },
+      contains(value) {
+        let current = value;
+        while (current) {
+          if (acceptedTargets.has(current)) return true;
+          current = current.parentElement;
+        }
+        return false;
+      },
       style: {
         values: new Map(),
         setProperty(name, value, priority) { this.values.set(name, { value, priority }); }
@@ -796,6 +803,33 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
   assert.equal(enhancedJournal.openedDocuments.at(-1).document, entryFromModal);
   assert.equal(host._tabbedApps.has(entryFromModalSheet.id), false,
     "a Journal created after a MEJ dialog does not become a separate Tabbed tab");
+
+  // In the real MEJ layout, the Journal sheet can be attached inside the
+  // EnhancedJournal application's DOM. The generic embedded-sheet detection
+  // must not pre-empt MEJ's own open() navigation for a newly-created entry.
+  firstDocument.dispatch("click", enhancedJournalTarget, [enhancedJournalTarget, enhancedJournal.element]);
+  const nestedEntryDocument = {
+    documentName: "JournalEntry",
+    id: "nested-entry-created-inside-mej",
+    uuid: "JournalEntry.nested-entry-created-inside-mej"
+  };
+  const nestedEntrySheet = new NewlyCreatedJournalEntrySheet();
+  nestedEntrySheet.id = "nested-entry-sheet-inside-mej";
+  nestedEntrySheet.document = nestedEntryDocument;
+  nestedEntrySheet.element = makeElement(doc);
+  nestedEntrySheet.element.parentElement = enhancedJournal.element;
+  const nestedEntryResult = await renderRegistration.fn.call(
+    nestedEntrySheet,
+    nativeRender,
+    { force: true }
+  );
+  assert.equal(nestedEntryResult, enhancedJournal,
+    "a Journal sheet nested in MEJ's DOM is delegated to EnhancedJournal.open()");
+  assert.equal(enhancedJournal.openedDocuments.at(-1).document, nestedEntryDocument);
+  assert.equal(nestedEntrySheet.parent, null);
+  assert.equal(host._tabbedApps.has(nestedEntrySheet.id), false,
+    "a nested Journal sheet is not adopted as a duplicate Tabbed tab");
+
   assert.equal(
     host.element.querySelector().children.some(child => child.className === "tabbed-foundry-modal-shield"),
     false,
@@ -1194,6 +1228,37 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
   assert.equal(reopenedPopupResult, reopenedPopup);
   assert.equal(reopenedPopup.parent, reopenedHost,
     "pop-ups keep routing correctly after Tabbed has been closed and reopened");
+
+  // The Tabbed Application can remain alive while Foundry detaches it again
+  // into a replacement BrowserWindow. Rebind by the opened Document even if
+  // windowId has not yet been copied back to the Application instance.
+  const firstDetachedId = reopenedHost.window.windowId;
+  const firstDetachedWindow = { document: lifecycleDocument.document };
+  reopenedHost.window.windowId = null;
+  for (const callback of hooks.get("closeDetachedWindow") ?? []) {
+    callback(firstDetachedId, firstDetachedWindow);
+  }
+  assert.equal(lifecycleDocument.listeners.has("click"), false,
+    "closing a detached host window removes the old Document listeners");
+
+  const replacementDocument = makeDocument();
+  reopenedHost.element.ownerDocument = replacementDocument.document;
+  reopenedChild.element = makeElement(replacementDocument.document, [reopenedTarget]);
+  const replacementWindow = { document: replacementDocument.document };
+  for (const callback of hooks.get("openDetachedWindow") ?? []) {
+    callback("window-id-not-yet-assigned", replacementWindow);
+  }
+  assert.ok(replacementDocument.listeners.has("click"),
+    "a replacement detached Document is bound even before its windowId is available");
+  reopenedHost.window.windowId = "tabbed-window-reopened-again";
+  replacementDocument.dispatch("click", reopenedTarget, [reopenedTarget, reopenedChild.element]);
+  const replacementPopup = new DialogV2();
+  replacementPopup.id = "popup-after-window-redetach";
+  replacementPopup.element = makeElement(replacementDocument.document);
+  const replacementPopupResult = await renderRegistration.fn.call(replacementPopup, nativeRender, {});
+  assert.equal(replacementPopupResult, replacementPopup);
+  assert.equal(replacementPopup.parent, reopenedHost,
+    "pop-ups remain routable after the same Tabbed host detaches into a new BrowserWindow");
 
   console.log("Tabbed Foundry global popup routing smoke tests passed.");
 })().catch(error => {

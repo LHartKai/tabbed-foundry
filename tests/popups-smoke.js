@@ -829,6 +829,32 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
   assert.equal(throwingJournalSheet.parent, host);
   assert.equal(host._tabbedApps.get(throwingJournalSheet.id), throwingJournalSheet);
 
+  // The same two-step MEJ flow must work when the final JournalEntry sheet
+  // is constructed in a separate Document. The active front app is the
+  // intermediate dialog, whose recorded origin chain leads back to MEJ.
+  ApplicationV2.frontApp = createEntryDialog;
+  const entryFromForeignDocument = {
+    documentName: "JournalEntry",
+    id: "entry-created-in-foreign-document",
+    uuid: "JournalEntry.entry-created-in-foreign-document"
+  };
+  const entryFromForeignSheet = new NewlyCreatedJournalEntrySheet();
+  entryFromForeignSheet.id = "entry-created-in-foreign-document-sheet";
+  entryFromForeignSheet.document = entryFromForeignDocument;
+  const foreignEntryDocument = makeDocument();
+  entryFromForeignSheet.element = makeElement(foreignEntryDocument.document);
+  const entryFromForeignResult = await renderRegistration.fn.call(
+    entryFromForeignSheet,
+    nativeRender,
+    { force: true }
+  );
+  assert.equal(entryFromForeignResult, enhancedJournal,
+    "a new Journal created in another Document still follows its originating MEJ tab");
+  assert.equal(enhancedJournal.openedDocuments.at(-1).document, entryFromForeignDocument);
+  assert.equal(entryFromForeignSheet.parent, null,
+    "MEJ-owned Journal navigation does not create a second native or Tabbed sheet");
+  ApplicationV2.frontApp = null;
+
   // The MEJ navigation must not leave Tabbed's interaction context or routing
   // queue blocked. A subsequent click in the same host can still open a modal.
   firstDocument.dispatch("click", enhancedJournalTarget, [enhancedJournalTarget, enhancedJournal.element]);
@@ -923,7 +949,32 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
   assert.equal(delayedResult, delayedDialog);
   assert.equal(delayedDialog.parent, secondHost, "a pending operation remains bound to its own Document and host");
 
+  // A module may construct its popup in a separate, currently unregistered
+  // Document. If Foundry still identifies the active front application as a
+  // child of a Tabbed host, retain that concrete ownership instead of
+  // prematurely treating the popup as native.
+  ApplicationV2.frontApp = thirdChild;
+  const transientPopupDocument = makeDocument();
+  const transientCrossWindowPopup = new DialogV2();
+  transientCrossWindowPopup.id = "transient-cross-window-popup";
+  transientCrossWindowPopup.element = makeElement(transientPopupDocument.document);
+  let transientPopupNativeCalls = 0;
+  const transientPopupResult = await renderRegistration.fn.call(
+    transientCrossWindowPopup,
+    async function () {
+      transientPopupNativeCalls += 1;
+      this.rendered = true;
+      return this;
+    },
+    { force: true }
+  );
+  assert.equal(transientPopupResult, transientCrossWindowPopup);
+  assert.equal(transientCrossWindowPopup.parent, thirdHost,
+    "an unregistered cross-window popup follows the active Tabbed front application");
+  assert.equal(transientPopupNativeCalls, 0);
+
   // A truly native document must not inherit ownership from either Tabbed host.
+  ApplicationV2.frontApp = null;
   const nativeDocumentContext = makeDocument();
   const nativeDialog = new DialogV2();
   nativeDialog.id = "unowned-native-dialog";

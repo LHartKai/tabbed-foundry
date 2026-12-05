@@ -810,18 +810,15 @@ async function routeApplication(app, targetHost, options, originContext, nativeR
     return nativeRender();
   }
 
-  if (!embedded && !internalNavigation) {
-    const navigation = findInternalNavigationOwner(app, originContext);
-    if (navigation) {
-      try {
-        const navigationResult = await routeInternalNavigation(app, navigation);
-        if (navigationResult) return navigationResult;
-      } catch (error) {
-        console.error(
-          "[" + MODULE_ID + "] A navegação interna da aplicação falhou; usando a abertura normal no Tabbed Foundry.",
-          error
-        );
-      }
+  if (!embedded && internalNavigation && !internalNavigation.verifyMEJNavigation) {
+    try {
+      const navigationResult = await routeInternalNavigation(app, internalNavigation);
+      if (navigationResult) return navigationResult;
+    } catch (error) {
+      console.error(
+        "[" + MODULE_ID + "] A navegação interna da aplicação falhou; usando a abertura normal no Tabbed Foundry.",
+        error
+      );
     }
   }
 

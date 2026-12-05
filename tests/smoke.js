@@ -226,6 +226,51 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
   assert.equal(restoredCombatPopout.tabName, "combat");
   assert.equal(restoredCombatPopout.isPopout, true);
 
+  // Generic third-party sidebar replacement: the saved class name is old,
+  // but tabName still identifies the current CONFIG.ui implementation.
+  class OriginalInventorySidebar extends env.ApplicationV2 {
+    constructor(options = {}) {
+      super(options);
+      this.tabName = "inventory";
+      this.isPopout = false;
+    }
+    async renderPopout() {
+      const popout = new CustomInventorySidebar({ id: "inventory-custom-popout" });
+      popout.tabName = "inventory";
+      popout.isPopout = true;
+      popout.rendered = true;
+      return popout;
+    }
+  }
+  class CustomInventorySidebar extends OriginalInventorySidebar {}
+  env.context.CONFIG.ui.inventory = CustomInventorySidebar;
+  const inventoryRecord = {
+    id: "inventory-old-popout",
+    className: "OriginalInventorySidebar",
+    title: "Inventory",
+    tabName: "inventory",
+    identity: {
+      key: "sidebar:inventory",
+      className: "OriginalInventorySidebar",
+      tabName: "inventory",
+      uniqueId: "inventory"
+    }
+  };
+  assert.equal(
+    env.context.getSidebarTabName(inventoryRecord),
+    "inventory",
+    "a saved tabName resolves a replacement class with a different name"
+  );
+  const restoredInventoryPopout = await env.context.reopenKnownApplication(inventoryRecord);
+  assert.ok(restoredInventoryPopout instanceof CustomInventorySidebar,
+    "the current CONFIG.ui class is used to reopen a replaced sidebar tab");
+  assert.equal(restoredInventoryPopout.tabName, "inventory");
+  assert.equal(
+    env.context.getApplicationIdentity(restoredInventoryPopout).key,
+    "sidebar:inventory",
+    "registered sidebar tabs use class-independent persistent identity"
+  );
+
   // The OP2 tracker intentionally subclasses the registered native CombatTracker.
   class ParanormalActionCombatTracker extends CombatTracker {}
   env.context.CONFIG.ui.combat = ParanormalActionCombatTracker;

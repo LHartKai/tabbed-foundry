@@ -446,10 +446,17 @@ function bindPrimaryWorkspaceDocument() {
   primaryDocumentBinding = { document: doc, listener };
 }
 
-function findHostForWindow(windowId) {
+function findHostForWindow(windowId, doc = null) {
   const boundHost = detachedWindowHosts.get(windowId);
   if (boundHost) return boundHost;
-  return getTabbedHosts().find(candidate => candidate.window?.windowId === windowId) ?? null;
+
+  const hosts = getTabbedHosts();
+  return hosts.find(candidate => candidate.window?.windowId === windowId) ??
+    (doc ? hosts.find(candidate =>
+      candidate.element?.ownerDocument === doc ||
+      candidate.window?.element?.ownerDocument === doc ||
+      candidate.window?.content?.ownerDocument === doc
+    ) : null);
 }
 
 function isEmbeddedApplicationOfContext(app, context) {
@@ -768,6 +775,31 @@ async function routeApplication(app, targetHost, options, originContext, nativeR
     return nativeRender();
   }
 
+  // MEJ can render a newly-created Journal sheet inside its own DOM. That
+  // makes the sheet look "embedded" to the generic ownership test, but the
+  // journal is still meant to be navigated through EnhancedJournal.open().
+  // Resolve and perform this explicit owner contract before the generic
+  // embedded-sheet shortcut can adopt the sheet as a second Tabbed tab.
+  const internalNavigation = findInternalNavigationOwner(app, originContext);
+  if (internalNavigation?.verifyMEJNavigation) {
+    try {
+      const navigationResult = await routeInternalNavigation(app, internalNavigation);
+      if (navigationResult) {
+        releaseModalShieldsForOrigin(targetHost, originContext);
+        return navigationResult;
+      }
+      console.warn(
+        "[" + MODULE_ID + "] O Monk's Enhanced Journal não confirmou a navegação para o Journal criado; a ficha seguirá pelo roteamento normal do Tabbed Foundry.",
+        { source: internalNavigation.sourceApp, document: internalNavigation.targetDocument }
+      );
+    } catch (error) {
+      console.error(
+        "[" + MODULE_ID + "] A navegação interna do Journal falhou; usando a abertura normal no Tabbed Foundry.",
+        error
+      );
+    }
+  }
+
   const embedded = isEmbeddedApplicationOfContext(app, originContext);
   if (isManagedByHost(app, targetHost) && !embedded) return nativeRender();
 
@@ -777,26 +809,15 @@ async function routeApplication(app, targetHost, options, originContext, nativeR
     return nativeRender();
   }
 
-  if (!embedded) {
+  if (!embedded && !internalNavigation) {
     const navigation = findInternalNavigationOwner(app, originContext);
     if (navigation) {
       try {
         const navigationResult = await routeInternalNavigation(app, navigation);
-        if (navigationResult) {
-          if (navigation.verifyMEJNavigation) {
-            releaseModalShieldsForOrigin(targetHost, originContext);
-          }
-          return navigationResult;
-        }
-        if (navigation.verifyMEJNavigation) {
-          console.warn(
-            "[" + MODULE_ID + "] O Monk's Enhanced Journal não confirmou a navegação para o Journal criado; a ficha será aberta como uma aba normal do Tabbed Foundry.",
-            { source: navigation.sourceApp, document: navigation.targetDocument }
-          );
-        }
+        if (navigationResult) return navigationResult;
       } catch (error) {
         console.error(
-          "[" + MODULE_ID + "] A navegação interna do Journal falhou; usando a abertura normal no Tabbed Foundry.",
+          "[" + MODULE_ID + "] A navegação interna da aplicação falhou; usando a abertura normal no Tabbed Foundry.",
           error
         );
       }
@@ -1166,12 +1187,12 @@ function installLifecycleHooks() {
   });
 
   Hooks.on("openDetachedWindow", (windowId, win) => {
-    const host = findHostForWindow(windowId);
+    const host = findHostForWindow(windowId, win?.document);
     if (host) bindHostDocumentIfReady(host, win?.document);
   });
 
   Hooks.on("closeDetachedWindow", (windowId, win) => {
-    const host = findHostForWindow(windowId);
+    const host = findHostForWindow(windowId, win?.document);
     if (host && win?.document) unbindHostFromDocument(host, win.document);
   });
 
@@ -1228,6 +1249,17 @@ Hooks.once("ready", () => {
     popupCaptureInstalled,
     legacyCaptureInstalled,
     contextMenuCaptureInstalled,
+    boundDocuments: [...documentBindingEntries].map(({ doc, binding }) => ({
+      url: doc?.URL ?? null,
+      hostIds: [...binding.hosts].map(boundHost => boundHost?.id ?? null),
+      listenerTypes: INTERACTION_EVENTS.filter(type =>
+        (doc?.addEventListener && binding.listener) && true
+      )
+    })),
+    detachedWindowHostIds: [...detachedWindowHosts.entries()].map(([windowId, owner]) => ({
+      windowId,
+      hostId: owner?.id ?? null
+    })),
     lastDecision: lastRoutingDecision ? { ...lastRoutingDecision } : null
   });
   console.info("[" + MODULE_ID + "] Interface ownership router loaded.", {

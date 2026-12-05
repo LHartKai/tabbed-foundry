@@ -953,7 +953,7 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
   // Document. If Foundry still identifies the active front application as a
   // child of a Tabbed host, retain that concrete ownership instead of
   // prematurely treating the popup as native.
-  ApplicationV2.frontApp = thirdChild;
+  ApplicationV2.frontApp = createEntryDialog;
   const transientPopupDocument = makeDocument();
   const transientCrossWindowPopup = new DialogV2();
   transientCrossWindowPopup.id = "transient-cross-window-popup";
@@ -969,7 +969,7 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
     { force: true }
   );
   assert.equal(transientPopupResult, transientCrossWindowPopup);
-  assert.equal(transientCrossWindowPopup.parent, thirdHost,
+  assert.equal(transientCrossWindowPopup.parent, host,
     "an unregistered cross-window popup follows the active Tabbed front application");
   assert.equal(transientPopupNativeCalls, 0);
 

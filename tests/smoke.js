@@ -192,16 +192,39 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
 (async () => {
   // The wrapper must be registered through libWrapper without replacing the
   // ApplicationV2 prototype method directly.
-  const env = await boot(); 
-  // Core Combat Tracker is restored by its native sidebar tab identity, not
-  // by an unstable window instance ID.
-  const combatTabClass = class CombatTracker extends env.ApplicationV2 {};
-  env.context.CONFIG.ui.combat = combatTabClass;
-  const combatSource = new combatTabClass({ id: "combat" });
-  combatSource.tabName = "combat";
-  combatSource.isPopout = true;
-  combatSource.renderPopout = async () => combatSource;
-  const combatRestored = env.context.game?.modules?.get?.("tabbed-foundry");
+  const env = await boot();
+
+  // CombatTracker is a core AbstractSidebarTab (ApplicationV2) registered at
+  // CONFIG.ui.combat. Macro restore must use its stable native tab identity.
+  class CombatTracker extends env.ApplicationV2 {
+    constructor(options = {}) {
+      super(options);
+      this.tabName = "combat";
+      this.isPopout = false;
+    }
+    async renderPopout() {
+      const popout = new CombatTracker({ id: "combat-popout" });
+      popout.tabName = "combat";
+      popout.isPopout = true;
+      popout.rendered = true;
+      return popout;
+    }
+  }
+  env.context.CONFIG.ui.combat = CombatTracker;
+  env.context.ui.sidebar = { popouts: {}, tabs: {} };
+  assert.equal(
+    env.context.getSidebarTabName({ className: "CombatTracker", id: "combat" }),
+    "combat",
+    "CombatTracker resolves to the native combat sidebar tab"
+  );
+  const restoredCombatPopout = await env.context.reopenKnownApplication({
+    className: "CombatTracker",
+    id: "combat",
+    title: "Combat Tracker"
+  });
+  assert.ok(restoredCombatPopout instanceof env.ApplicationV2);
+  assert.equal(restoredCombatPopout.tabName, "combat");
+  assert.equal(restoredCombatPopout.isPopout, true);
 
 
   const enumeratedApp = new env.ApplicationV2();

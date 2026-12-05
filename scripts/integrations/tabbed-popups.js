@@ -426,6 +426,27 @@ function bindHostDocument(targetHost, doc) {
     const menuOwner = getMenuOwnerFromEvent(event, doc);
     if (menuOwner && restoreInteractionContext(menuOwner, doc)) return;
 
+    // Tab labels and close buttons live in the Tabbed chrome, not inside the
+    // child application DOM. Resolve their owner directly from data-app-id
+    // rather than scanning every child with Element.contains() on each click.
+    const tabElement = event.target?.closest?.(".tabbed-foundry-tab");
+    const tabAppId = tabElement?.dataset?.appId;
+    if (tabAppId) {
+      const tabOwner = [...hosts].find(candidate =>
+        candidate?.rendered && getTabbedHosts().includes(candidate) &&
+        (candidate._tabbedApps?.has(tabAppId) || candidate.children?.has(tabAppId))
+      );
+      if (tabOwner) {
+        const previous = interactionContexts.get(doc);
+        setInteractionContext(
+          tabOwner,
+          previous?.host === tabOwner ? previous.sourceApps?.[0] ?? null : null,
+          doc
+        );
+        return;
+      }
+    }
+
     let matched = null;
     for (const host of hosts) {
       if (!host?.rendered || !getTabbedHosts().includes(host)) continue;

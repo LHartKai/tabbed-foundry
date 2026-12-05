@@ -796,7 +796,7 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
   assert.equal(otherParentApp.parent?.constructor?.name, "TabbedFoundryHost");
   assert.equal(unrelatedParent.children.has(otherParentApp.id), false,
     "the previous parent no longer retains a stale child reference");
-  const detachDiagnostics = env.moduleObjects.get("tabbed-foundry").api.getDetachDiagnostics();
+  const detachDiagnostics = env.context.game[Symbol.for("tabbed-foundry.get-detach-diagnostics")]();
   assert.equal(detachDiagnostics.last.decision, "tabbed");
   assert.equal(detachDiagnostics.last.reason, "captured-by-tabbed");
 
@@ -838,7 +838,7 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
 
   await assert.rejects(
     bindingHost._adoptApplication(nativeTokenTab),
-    /Aplicações nativas da Sidebar/
+    /Aplicações da interface nativa/
   );
 
   // A missing/inactive libWrapper must fail closed: no wrapper and no prototype edit.

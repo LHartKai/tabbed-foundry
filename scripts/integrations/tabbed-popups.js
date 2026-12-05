@@ -555,8 +555,13 @@ function didMEJNavigateToDocument(sourceApp, targetDocument) {
   const expectedEntityId = entity?.uuid;
   if (!expectedEntityId) return false;
 
-  const activeTab = sourceApp?.tabs?.find?.(tab => tab?.active) ??
-    sourceApp?.tabs?.active?.(false) ??
+  // MEJ 14.02 defines tabs.active(findone = true). Passing false
+  // suppresses its fallback to the first tab when no explicit active flag
+  // has been restored yet, which can incorrectly make a successful open()
+  // look like a failed navigation. Use the same default contract as MEJ.
+  const activeTab = sourceApp?.tabs?.active?.() ??
+    sourceApp?.tabs?.find?.(tab => tab?.active) ??
+    sourceApp?.tabs?.[0] ??
     null;
   if (!activeTab || activeTab.entityId !== expectedEntityId) return false;
 

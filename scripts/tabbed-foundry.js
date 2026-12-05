@@ -223,7 +223,7 @@ function applicationMatchesIdentity(app, identity) {
   );
 }
 
-function getNativeSidebarTabClasses() {
+function getNativeFoundryUIApplicationClasses() {
   const sidebarAPI = foundry.applications?.sidebar;
   const tabAPI = sidebarAPI?.tabs;
   const classes = new Set([
@@ -237,7 +237,7 @@ function getNativeSidebarTabClasses() {
   );
 }
 
-function isNativeSidebarApplication(app) {
+function isNativeFoundryUIApplication(app) {
   if (!(app instanceof ApplicationV2)) return false;
   const sidebar = ui?.sidebar;
   if (app === sidebar) return true;
@@ -249,9 +249,9 @@ function isNativeSidebarApplication(app) {
     Object.values(sidebar?.popouts ?? {}).includes(app)
   ) return true;
 
-  // Foundry v14 exposes its native Sidebar tabs through these base classes.
+  // Foundry v14 exposes its native Foundry UI applications through these base classes.
   // PlaceableTab covers TokenTab, RegionTab, and all other placeable panels.
-  for (const TabClass of getNativeSidebarTabClasses()) {
+  for (const TabClass of getNativeFoundryUIApplicationClasses()) {
     try {
       if (app instanceof TabClass) return true;
     } catch (_error) {
@@ -261,7 +261,7 @@ function isNativeSidebarApplication(app) {
   return false;
 }
 
-function isNativeSidebarRecord(record) {
+function isNativeFoundryUIRecord(record) {
   const sidebar = ui?.sidebar;
   if (
     sidebar instanceof ApplicationV2 &&
@@ -274,7 +274,7 @@ function isNativeSidebarRecord(record) {
 
   const recordClass = String(record?.className ?? "");
   if (!recordClass) return false;
-  return getNativeSidebarTabClasses().some(TabClass => {
+  return getNativeFoundryUIApplicationClasses().some(TabClass => {
     let prototype = TabClass.prototype;
     while (prototype && prototype !== Object.prototype) {
       if (prototype.constructor?.name === recordClass) return true;
@@ -1114,7 +1114,7 @@ class TabbedFoundryHost extends HandlebarsApplication {
     if (!(app instanceof ApplicationV2) || app === this) {
       throw new TypeError("Tabbed Foundry só pode agrupar instâncias ApplicationV2.");
     }
-    if (isNativeSidebarApplication(app)) {
+    if (isNativeFoundryUIApplication(app)) {
       throw new Error("Aplicações nativas da Sidebar do Foundry não podem ser agrupadas pelo Tabbed Foundry.");
     }
 
@@ -1326,7 +1326,7 @@ class TabbedFoundryHost extends HandlebarsApplication {
     const apps = getOpenApplications().filter(app =>
       app instanceof ApplicationV2 &&
       app !== this &&
-      !isNativeSidebarApplication(app)
+      !isNativeFoundryUIApplication(app)
     );
     const isDirectoryPopout = ["ActorDirectory", "PlaylistDirectory"].includes(record.className);
     const savedSidebarTabName = record.identity?.uniqueId;
@@ -1386,9 +1386,9 @@ class TabbedFoundryHost extends HandlebarsApplication {
     };
     this._renderWorkspace();
     for (const record of [...(this._pendingRestore?.apps ?? [])]) {
-      // A corrupted older layout may contain the native root Sidebar itself.
+      // A corrupted older layout may contain the native Foundry UI itself.
       // Discard that stale record instead of restoring the workspace into Tabbed.
-      if (isNativeSidebarRecord(record)) {
+      if (isNativeFoundryUIRecord(record)) {
         this._removeLayoutAppId(record.id);
         this._pendingRestore.apps = this._pendingRestore.apps.filter(item => item !== record);
         continue;
@@ -1479,7 +1479,7 @@ class TabbedFoundryHost extends HandlebarsApplication {
 
   async _restorePendingApplication(app, recordHint = null) {
     const pending = this._pendingRestore;
-    if (!pending || !(app instanceof ApplicationV2) || app === this || isNativeSidebarApplication(app)) return false;
+    if (!pending || !(app instanceof ApplicationV2) || app === this || isNativeFoundryUIApplication(app)) return false;
     let record = recordHint && pending.apps.includes(recordHint) ? recordHint : null;
     if (record && app.constructor?.name !== record.className) return false;
     const identityMatches = record ? [] : pending.apps.filter(item =>
@@ -2838,7 +2838,7 @@ async function getOrCreateHost() {
 
 async function captureApplication(app, options, nativeDetach) {
   // The core Sidebar and its tab applications belong to Foundry's workspace.
-  if (isNativeSidebarApplication(app)) return nativeDetach();
+  if (isNativeFoundryUIApplication(app)) return nativeDetach();
   if (pendingCaptures.has(app)) return pendingCaptures.get(app);
 
   let target = null;
@@ -2939,7 +2939,7 @@ function installDetachInterceptor() {
 
         // Native Sidebar tabs are part of Foundry's interface, not independent
         // application windows for Tabbed to capture.
-        if (isNativeSidebarApplication(this)) return nativeDetach();
+        if (isNativeFoundryUIApplication(this)) return nativeDetach();
 
         // A disabled setting, already-detached applications, and applications
         // owned by another ApplicationV2 parent always retain native behaviour.
@@ -2988,7 +2988,7 @@ Hooks.once("init", () => {
     default: null
   });
 
-  game[Symbol.for("tabbed-foundry.is-native-sidebar-application")] = isNativeSidebarApplication;
+  game[Symbol.for("tabbed-foundry.is-native-sidebar-application")] = isNativeFoundryUIApplication;
   installDetachInterceptor();
   installAttachInterceptor();
   Hooks.on("renderApplicationV2", (app) => {

@@ -155,7 +155,7 @@ function getFrontApplicationOwnerContext({ preferRecentInteraction = false } = {
   // user has moved back to the main Foundry workspace. Once that primary
   // interaction is observed, it invalidates frontApp as an ownership signal
   // until a new interaction is captured inside a Tabbed-owned Document.
-  if (preferRecentInteraction && lastInteractionWasPrimary) return null;
+  if (lastInteractionWasPrimary) return null;
 
   const frontApp = ApplicationV2.frontApp ?? globalThis.ui?.activeWindow ?? null;
   const frontHost = frontApp

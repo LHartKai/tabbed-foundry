@@ -775,6 +775,11 @@ async function routeApplication(app, targetHost, options, originContext, nativeR
     return nativeRender();
   }
 
+  const embedded = isEmbeddedApplicationOfContext(app, originContext);
+  if (isManagedByHost(app, targetHost) && !embedded) return nativeRender();
+
+  if (app.rendered && !embedded && !app.parent) return nativeRender();
+
   // MEJ can render a newly-created Journal sheet inside its own DOM. That
   // makes the sheet look "embedded" to the generic ownership test, but the
   // journal is still meant to be navigated through EnhancedJournal.open().
@@ -800,10 +805,6 @@ async function routeApplication(app, targetHost, options, originContext, nativeR
     }
   }
 
-  const embedded = isEmbeddedApplicationOfContext(app, originContext);
-  if (isManagedByHost(app, targetHost) && !embedded) return nativeRender();
-
-  if (app.rendered && !embedded && !app.parent) return nativeRender();
   if (app.parent && isManagedByHost(app.parent, targetHost)) {
     rememberOwnedApplication(app, targetHost, originContext);
     return nativeRender();
@@ -1252,9 +1253,8 @@ Hooks.once("ready", () => {
     boundDocuments: [...documentBindingEntries].map(({ doc, binding }) => ({
       url: doc?.URL ?? null,
       hostIds: [...binding.hosts].map(boundHost => boundHost?.id ?? null),
-      listenerTypes: INTERACTION_EVENTS.filter(type =>
-        (doc?.addEventListener && binding.listener) && true
-      )
+      listenerCount: INTERACTION_EVENTS.length,
+      listenerInstalled: Boolean(binding.listener)
     })),
     detachedWindowHostIds: [...detachedWindowHosts.entries()].map(([windowId, owner]) => ({
       windowId,

@@ -780,10 +780,25 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
   assert.equal(await nativeCall(alreadyDetachedApp, { source: "already-detached" }), "native-detach");
   assert.equal(alreadyDetachedApp.nativeCalls, 1);
 
-  // Apps owned by another ApplicationV2 parent are not stolen by Tabbed Foundry.
-  const otherParentApp = makeApp({ parent: {} });
-  assert.equal(await nativeCall(otherParentApp, { source: "other-parent" }), "native-detach");
-  assert.equal(otherParentApp.nativeCalls, 1);
+  // An explicit detach from another ApplicationV2 parent is still captured.
+  // The new host becomes the parent and the old parent's stale child entry is removed.
+  const otherParentApp = new env.ApplicationV2({ id: "explicit-detach-from-other-parent" });
+  otherParentApp.window.windowId = null;
+  const unrelatedParent = {
+    id: "unrelated-application-parent",
+    children: new Map([[otherParentApp.id, otherParentApp]])
+  };
+  otherParentApp.parent = unrelatedParent;
+  const explicitDetachResult = await nativeCall(otherParentApp, { source: "explicit-detach-from-other-parent" });
+  assert.equal(explicitDetachResult, otherParentApp);
+  assert.equal(otherParentApp.nativeCalls, undefined,
+    "explicitly detached child apps do not fall back to native detach");
+  assert.equal(otherParentApp.parent?.id, "tabbed-foundry-host");
+  assert.equal(unrelatedParent.children.has(otherParentApp.id), false,
+    "the previous parent no longer retains a stale child reference");
+  const detachDiagnostics = env.moduleObjects.get("tabbed-foundry").api.getDetachDiagnostics();
+  assert.equal(detachDiagnostics.last.decision, "tabbed");
+  assert.equal(detachDiagnostics.last.reason, "captured-by-tabbed");
 
   // The native root Sidebar must not be auto-grouped, even before it has a windowId.
   const nativeSidebar = new env.ApplicationV2();

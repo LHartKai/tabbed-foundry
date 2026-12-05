@@ -182,6 +182,15 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
       id,
       rendered: true,
       window: { windowId },
+      _listeners: new Map(),
+      addEventListener(type, callback) {
+        const listeners = this._listeners.get(type) ?? [];
+        listeners.push(callback);
+        this._listeners.set(type, listeners);
+      },
+      dispatchAppEvent(type, ...args) {
+        for (const callback of [...(this._listeners.get(type) ?? [])]) callback(...args);
+      },
       element: { ownerDocument: doc },
       _tabbedApps: new Map(),
       children: new Map(),
@@ -674,6 +683,15 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
       this.tabs = [];
       this.rejectNextNavigation = false;
       this.throwNextNavigation = false;
+      this.leaveActiveFlagNextNavigation = false;
+    }
+    _setTabs(tabs) {
+      this.tabs = tabs;
+      this.tabs.active = (findone = true) => {
+        let tab = this.tabs.find(candidate => candidate.active);
+        if (findone && tab === undefined && this.tabs.length > 0) tab = this.tabs[0];
+        return tab;
+      };
     }
     async open(document, newtab, options) {
       this.openedDocuments.push({ document, newtab, options });
@@ -686,11 +704,13 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
         return false;
       }
       const entity = document.documentName === "JournalEntryPage" ? document.parent : document;
-      this.tabs = [{
+      const keepActiveFlagOff = this.leaveActiveFlagNextNavigation;
+      this.leaveActiveFlagNextNavigation = false;
+      this._setTabs([{
         entityId: entity.uuid,
         pageId: document.documentName === "JournalEntryPage" ? document.id : undefined,
-        active: true
-      }];
+        active: !keepActiveFlagOff
+      }]);
       this.document = document;
     }
   }
@@ -789,6 +809,72 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
     false,
     "closing the modal dialog removes the Tabbed-local shield"
   );
+
+  // MEJ 14.02's tabs.active() defaults to the first tab when no explicit
+  // active flag has been restored. The router must not call active(false).
+  enhancedJournal.leaveActiveFlagNextNavigation = true;
+  firstDocument.dispatch("click", enhancedJournalTarget, [enhancedJournalTarget, enhancedJournal.element]);
+  const fallbackActiveDocument = {
+    documentName: "JournalEntry",
+    id: "fallback-active-entry",
+    uuid: "JournalEntry.fallback-active-entry"
+  };
+  const fallbackActiveSheet = new NewlyCreatedJournalEntrySheet();
+  fallbackActiveSheet.id = "fallback-active-journal-sheet";
+  fallbackActiveSheet.document = fallbackActiveDocument;
+  fallbackActiveSheet.element = makeElement(doc);
+  const fallbackActiveResult = await renderRegistration.fn.call(
+    fallbackActiveSheet,
+    nativeRender,
+    { force: true }
+  );
+  assert.equal(fallbackActiveResult, enhancedJournal,
+    "a successful MEJ navigation is accepted through its tabs.active() fallback");
+  assert.equal(enhancedJournal.tabs[0].active, false,
+    "the fixture reproduces MEJ's fallback active tab without an active flag");
+  assert.equal(host._tabbedApps.has(fallbackActiveSheet.id), false);
+
+  // A create flow can cross an intermediate DialogV2 and then construct its
+  // JournalEntry sheet in a separate, not-yet-registered Document. Preserve
+  // the front dialog's full origin chain and return the entry to MEJ.
+  firstDocument.dispatch("click", enhancedJournalTarget, [enhancedJournalTarget, enhancedJournal.element]);
+  const foreignCreateDialog = new DialogV2();
+  foreignCreateDialog.id = "mej-create-entry-foreign-dialog";
+  foreignCreateDialog.options = { modal: true };
+  const foreignCreateTarget = {};
+  foreignCreateDialog.element = makeElement(doc, [foreignCreateTarget]);
+  const foreignCreateResult = await renderRegistration.fn.call(
+    foreignCreateDialog,
+    nativeRender,
+    { force: true }
+  );
+  assert.equal(foreignCreateResult, foreignCreateDialog);
+  assert.equal(foreignCreateDialog.parent, host);
+  firstDocument.dispatch("click", foreignCreateTarget, [foreignCreateTarget, foreignCreateDialog.element]);
+  ApplicationV2.frontApp = foreignCreateDialog;
+
+  const entryFromForeignDocument = {
+    documentName: "JournalEntry",
+    id: "entry-created-in-foreign-document",
+    uuid: "JournalEntry.entry-created-in-foreign-document"
+  };
+  const entryFromForeignSheet = new NewlyCreatedJournalEntrySheet();
+  entryFromForeignSheet.id = "entry-created-in-foreign-document-sheet";
+  entryFromForeignSheet.document = entryFromForeignDocument;
+  const foreignEntryDocument = makeDocument();
+  entryFromForeignSheet.element = makeElement(foreignEntryDocument.document);
+  const entryFromForeignResult = await renderRegistration.fn.call(
+    entryFromForeignSheet,
+    nativeRender,
+    { force: true }
+  );
+  assert.equal(entryFromForeignResult, enhancedJournal,
+    "a new Journal created in another Document still follows its originating MEJ tab");
+  assert.equal(enhancedJournal.openedDocuments.at(-1).document, entryFromForeignDocument);
+  assert.equal(entryFromForeignSheet.parent, null,
+    "MEJ-owned Journal navigation does not create a second Tabbed sheet");
+  assert.equal(host._tabbedApps.has(entryFromForeignSheet.id), false);
+  ApplicationV2.frontApp = null;
 
   // MEJ can resolve open() without switching tabs when a nested subsheet
   // refuses to close. In that case, the new Journal sheet must not disappear.
@@ -1066,6 +1152,48 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
   }
   assert.equal(detachedMacroDocument.listeners.has("click"), false);
   assert.ok(firstDocument.listeners.has("click"), "closing one detached host does not remove another host's interaction listener");
+
+  const lifecycleDocument = makeDocument();
+  const closingHost = makeHost("tabbed-close-reopen", lifecycleDocument.document, "tabbed-window-reopen");
+  allHosts.push(closingHost);
+  for (const callback of hooks.get("renderApplicationV2") ?? []) {
+    callback(closingHost, { ownerDocument: lifecycleDocument.document });
+  }
+  assert.ok(lifecycleDocument.listeners.has("click"),
+    "a newly opened Tabbed host binds interaction listeners to its detached Document");
+
+  const closingWindow = { document: lifecycleDocument.document };
+  closingHost.rendered = false;
+  const closingHostIndex = allHosts.indexOf(closingHost);
+  if (closingHostIndex >= 0) allHosts.splice(closingHostIndex, 1);
+  closingHost.dispatchAppEvent("close");
+  for (const callback of hooks.get("closeDetachedWindow") ?? []) {
+    callback("tabbed-window-reopen", closingWindow);
+  }
+  assert.equal(lifecycleDocument.listeners.has("click"), false,
+    "the host close lifecycle removes its listeners even after it leaves the public host registry");
+
+  const reopenedHost = makeHost("tabbed-reopened", lifecycleDocument.document, "tabbed-window-reopen");
+  const reopenedTarget = {};
+  const reopenedChild = new ApplicationV2();
+  reopenedChild.id = "reopened-host-child";
+  reopenedChild.rendered = true;
+  reopenedChild.element = makeElement(lifecycleDocument.document, [reopenedTarget]);
+  reopenedHost._tabbedApps.set(reopenedChild.id, reopenedChild);
+  allHosts.push(reopenedHost);
+  for (const callback of hooks.get("renderApplicationV2") ?? []) {
+    callback(reopenedHost, { ownerDocument: lifecycleDocument.document });
+  }
+  assert.ok(lifecycleDocument.listeners.has("click"),
+    "reopening Tabbed reattaches a fresh interaction listener to the reused Document");
+  lifecycleDocument.dispatch("click", reopenedTarget, [reopenedTarget, reopenedChild.element]);
+  const reopenedPopup = new DialogV2();
+  reopenedPopup.id = "popup-after-tabbed-reopen";
+  reopenedPopup.element = makeElement(lifecycleDocument.document);
+  const reopenedPopupResult = await renderRegistration.fn.call(reopenedPopup, nativeRender, {});
+  assert.equal(reopenedPopupResult, reopenedPopup);
+  assert.equal(reopenedPopup.parent, reopenedHost,
+    "pop-ups keep routing correctly after Tabbed has been closed and reopened");
 
   console.log("Tabbed Foundry global popup routing smoke tests passed.");
 })().catch(error => {

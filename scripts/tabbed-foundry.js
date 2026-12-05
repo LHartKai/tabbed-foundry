@@ -223,13 +223,65 @@ function applicationMatchesIdentity(app, identity) {
   );
 }
 
+function getNativeSidebarTabClasses() {
+  const sidebarAPI = foundry.applications?.sidebar;
+  const tabAPI = sidebarAPI?.tabs;
+  const classes = new Set([
+    sidebarAPI?.AbstractSidebarTab,
+    tabAPI?.PlaceableTab,
+    ...Object.values(tabAPI ?? {}),
+    ...Object.values(CONFIG.ui ?? {})
+  ]);
+  return [...classes].filter(candidate =>
+    typeof candidate === "function" && candidate.prototype
+  );
+}
+
+function isNativeSidebarApplication(app) {
+  if (!(app instanceof ApplicationV2)) return false;
+  const sidebar = ui?.sidebar;
+  if (app === sidebar) return true;
+
+  // Sidebar owns its registered tabs and pop-outs independently of whether
+  // Foundry currently exposes their parent link.
+  if (
+    Object.values(sidebar?.tabs ?? {}).includes(app) ||
+    Object.values(sidebar?.popouts ?? {}).includes(app)
+  ) return true;
+
+  // Foundry v14 exposes its native Sidebar tabs through these base classes.
+  // PlaceableTab covers TokenTab, RegionTab, and all other placeable panels.
+  for (const TabClass of getNativeSidebarTabClasses()) {
+    try {
+      if (app instanceof TabClass) return true;
+    } catch (_error) {
+      // Ignore non-standard registry entries without disrupting native render.
+    }
+  }
+  return false;
+}
+
 function isNativeSidebarRecord(record) {
   const sidebar = ui?.sidebar;
-  if (!(sidebar instanceof ApplicationV2) || record?.className !== sidebar.constructor?.name) {
+  if (
+    sidebar instanceof ApplicationV2 &&
+    record?.className === sidebar.constructor?.name &&
+    (
+      String(record?.id ?? "") === String(sidebar.id) ||
+      applicationMatchesIdentity(sidebar, getRecordIdentity(record))
+    )
+  ) return true;
+
+  const recordClass = String(record?.className ?? "");
+  if (!recordClass) return false;
+  return getNativeSidebarTabClasses().some(TabClass => {
+    let prototype = TabClass.prototype;
+    while (prototype && prototype !== Object.prototype) {
+      if (prototype.constructor?.name === recordClass) return true;
+      prototype = Object.getPrototypeOf(prototype);
+    }
     return false;
-  }
-  return String(record?.id ?? "") === String(sidebar.id) ||
-    applicationMatchesIdentity(sidebar, getRecordIdentity(record));
+  });
 }
 
 function getSidebarTabName(record) {
@@ -806,9 +858,7 @@ class TabbedFoundryHost extends HandlebarsApplication {
     this._dragEscapeHandler = null;
     this._boundLayout = () => this._scheduleLayout();
     this._resizeObserver = null;
-    this._childResizeObserver = null;
     this._observedView = null;
-    this._observedChildren = new Map();
     this._layoutFrame = null;
     this._layoutFrameView = null;
     this._dividerCleanup = null;
@@ -1064,6 +1114,9 @@ class TabbedFoundryHost extends HandlebarsApplication {
     if (!(app instanceof ApplicationV2) || app === this) {
       throw new TypeError("Tabbed Foundry só pode agrupar instâncias ApplicationV2.");
     }
+    if (isNativeSidebarApplication(app)) {
+      throw new Error("Aplicações nativas da Sidebar do Foundry não podem ser agrupadas pelo Tabbed Foundry.");
+    }
 
     if (this._tabbedApps.has(app.id)) {
       const pane = this._findPaneForApp(app.id);
@@ -1089,7 +1142,6 @@ class TabbedFoundryHost extends HandlebarsApplication {
     const onRender = () => {
       this._decorateChild(app);
       this._applyOptionalIntegrations(app);
-      this._observeChild(app);
       this._scheduleLayout();
     };
     const onPosition = () => this._scheduleLayout();
@@ -1110,7 +1162,6 @@ class TabbedFoundryHost extends HandlebarsApplication {
       await this.renderChild(app, options);
       this._decorateChild(app);
       this._applyOptionalIntegrations(app);
-      this._observeChild(app);
       this._renderWorkspace();
       this._scheduleLayout();
       if (!this._restoringLayout) this.persistLayout();
@@ -1272,7 +1323,11 @@ class TabbedFoundryHost extends HandlebarsApplication {
   }
 
   _findRestorableApplication(record) {
-    const apps = getOpenApplications().filter(app => app instanceof ApplicationV2 && app !== this);
+    const apps = getOpenApplications().filter(app =>
+      app instanceof ApplicationV2 &&
+      app !== this &&
+      !isNativeSidebarApplication(app)
+    );
     const isDirectoryPopout = ["ActorDirectory", "PlaylistDirectory"].includes(record.className);
     const savedSidebarTabName = record.identity?.uniqueId;
     const isRegisteredSidebarPopout =
@@ -1424,7 +1479,7 @@ class TabbedFoundryHost extends HandlebarsApplication {
 
   async _restorePendingApplication(app, recordHint = null) {
     const pending = this._pendingRestore;
-    if (!pending || !(app instanceof ApplicationV2) || app === this || app === ui?.sidebar) return false;
+    if (!pending || !(app instanceof ApplicationV2) || app === this || isNativeSidebarApplication(app)) return false;
     let record = recordHint && pending.apps.includes(recordHint) ? recordHint : null;
     if (record && app.constructor?.name !== record.className) return false;
     const identityMatches = record ? [] : pending.apps.filter(item =>
@@ -1608,30 +1663,13 @@ class TabbedFoundryHost extends HandlebarsApplication {
       this._resizeObserver = new view.ResizeObserver(this._boundLayout);
       this._resizeObserver.observe(content);
     }
-    if (!this._childResizeObserver && typeof view.ResizeObserver === "function") {
-      this._childResizeObserver = new view.ResizeObserver(() => this._scheduleLayout());
-    }
-    // The host can move to a different Electron document when it is detached.
-    // Re-observe existing children with the ResizeObserver from that document.
-    for (const app of this._tabbedApps.values()) this._observeChild(app);
-  }
-
-  _observeChild(app) {
-    const element = app?.element;
-    if (!element || !this._childResizeObserver) return;
-    const previous = this._observedChildren.get(app.id);
-    if (previous === element) return;
-    if (previous) this._childResizeObserver.unobserve(previous);
-    this._childResizeObserver.observe(element);
-    this._observedChildren.set(app.id, element);
+    // Observe only the host content. Child dimensions are outputs of this
+    // layout engine; observing them creates a feedback loop during resize.
   }
 
   _removeLayoutObservers() {
     this._resizeObserver?.disconnect();
     this._resizeObserver = null;
-    this._childResizeObserver?.disconnect();
-    this._childResizeObserver = null;
-    this._observedChildren.clear();
     this._observedView?.removeEventListener("resize", this._boundLayout);
     this._observedView = null;
     if (this._layoutFrame !== null) {
@@ -2398,10 +2436,6 @@ class TabbedFoundryHost extends HandlebarsApplication {
       this._childListeners.delete(id);
     }
 
-    const observed = this._observedChildren.get(id);
-    if (observed && this._childResizeObserver) this._childResizeObserver.unobserve(observed);
-    this._observedChildren.delete(id);
-
     this._detachingApps.delete(id);
     this._clearChildPresentation(app);
 
@@ -2803,8 +2837,8 @@ async function getOrCreateHost() {
 }
 
 async function captureApplication(app, options, nativeDetach) {
-  // The core root Sidebar belongs to the primary workspace and is never a Tabbed tab.
-  if (app === ui?.sidebar) return nativeDetach();
+  // The core Sidebar and its tab applications belong to Foundry's workspace.
+  if (isNativeSidebarApplication(app)) return nativeDetach();
   if (pendingCaptures.has(app)) return pendingCaptures.get(app);
 
   let target = null;
@@ -2903,9 +2937,9 @@ function installDetachInterceptor() {
           });
         }
 
-        // The native root Sidebar is the workspace itself, not a detachable child
-        // that Tabbed may adopt. Keep it in the primary Foundry window.
-        if (this === ui?.sidebar) return nativeDetach();
+        // Native Sidebar tabs are part of Foundry's interface, not independent
+        // application windows for Tabbed to capture.
+        if (isNativeSidebarApplication(this)) return nativeDetach();
 
         // A disabled setting, already-detached applications, and applications
         // owned by another ApplicationV2 parent always retain native behaviour.
@@ -2954,6 +2988,7 @@ Hooks.once("init", () => {
     default: null
   });
 
+  game[Symbol.for("tabbed-foundry.is-native-sidebar-application")] = isNativeSidebarApplication;
   installDetachInterceptor();
   installAttachInterceptor();
   Hooks.on("renderApplicationV2", (app) => {

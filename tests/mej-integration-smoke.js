@@ -118,7 +118,13 @@ async function boot({
   assert.equal(state.active, true, "MEJ 14.02 integration is active");
   assert.deepEqual(
     { ...state.applied },
-    { fixType: true, pageRenderPromise: true, duplicateTabsOrder: true, pageStyles: true }
+    {
+      fixType: true,
+      pageRenderPromise: true,
+      duplicateTabsOrder: true,
+      navigationPromise: true,
+      pageStyles: true
+    }
   );
   assert.equal(env.registrations.length, 0,
     "MEJ compatibility does not register a second ApplicationV2.render wrapper");
@@ -201,6 +207,37 @@ async function boot({
   assert.equal(enhancedJournal.tabs.length, 2);
   assert.equal(enhancedJournal.tabs[0].active, true, "the active duplicate survives without tabs.active being initialized");
   assert.equal(typeof enhancedJournal.tabs.active, "function", "Monk initializes tabs.active after duplicate removal");
+
+  // MEJ 14.02 starts open() without awaiting it from openJournalEntry().
+  // Tabbed's instance patch must serialize a subsequent route request behind
+  // that still-running navigation rather than allowing the two to race.
+  let finishFirstNavigation;
+  const openOrder = [];
+  enhancedJournal.open = function (document) {
+    openOrder.push(document.id);
+    if (document.id === "first-navigation") {
+      return new Promise(resolve => {
+        finishFirstNavigation = () => {
+          this.lastOpenedDocument = document;
+          resolve(true);
+        };
+      });
+    }
+    this.lastOpenedDocument = document;
+    return Promise.resolve(true);
+  };
+  assert.equal(state.applyNavigationPromise(enhancedJournal), true);
+  const firstNavigation = enhancedJournal.open({ id: "first-navigation" });
+  await Promise.resolve();
+  const secondNavigation = enhancedJournal.open({ id: "tabbed-navigation" });
+  await Promise.resolve();
+  assert.deepEqual(openOrder, ["first-navigation"],
+    "a second MEJ navigation waits while its previous asynchronous open is still active");
+  finishFirstNavigation();
+  await Promise.all([firstNavigation, secondNavigation]);
+  assert.deepEqual(openOrder, ["first-navigation", "tabbed-navigation"]);
+  assert.equal(enhancedJournal.lastOpenedDocument.id, "tabbed-navigation",
+    "the awaited Tabbed navigation completes last and owns the active MEJ destination");
 
   // The page style hook is installed only for MEJ subsheets.
   const pageHook = (env.hooks.get("renderJournalPageSheet") ?? [])[0];

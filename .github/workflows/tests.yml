@@ -16,6 +16,7 @@ on:
       - perf/incremental-tab-activation
       - perf/smooth-close-and-coalesced-cleanup
       - fix/applicationv2-popups-in-tabbed
+      - restore/7d0c840
       - fix/ownership-based-interface-routing
 
 permissions:

@@ -1604,7 +1604,16 @@ class TabbedFoundryHost extends HandlebarsApplication {
       !pending ||
       !(app instanceof ApplicationV2) ||
       app === this ||
-      (isNativeFoundryUIApplication(app) && app.isPopout !== true)
+      (
+        isNativeFoundryUIApplication(app) &&
+        app.isPopout !== true &&
+        !(
+          recordHint &&
+          pending.apps.includes(recordHint) &&
+          this._sessionId &&
+          String(app.id).startsWith("tabbed-session-" + this._sessionId + "-")
+        )
+      )
     ) return false;
     let record = recordHint && pending.apps.includes(recordHint) ? recordHint : null;
     if (record && app.constructor?.name !== record.className) return false;

@@ -1163,6 +1163,79 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
   assert.equal(originalTab.parent, originalParent, "opening macro sessions never moves the original application");
   assert.deepEqual(env.context.game.settings.get("tabbed-foundry", "layoutState"), originalSavedLayout, "macro sessions do not overwrite the user's ordinary Tabbed layout");
 
+  // Session macros may recreate a registered Foundry sidebar tab as a fresh
+  // ApplicationV2 instance. Such clones are native UI classes by inheritance,
+  // but they are explicitly part of this macro session and must be adoptable.
+  class ParanormalActionCombatTracker extends env.AbstractSidebarTab {
+    constructor(options = {}) {
+      super(options);
+      this.title = "Combat Tracker";
+      this.tabName = "combat";
+    }
+  }
+  env.context.CONFIG.ui.combat = ParanormalActionCombatTracker;
+  env.context.CONFIG.ui.playlists = env.PlaylistDirectory;
+
+  const nativeSources = [
+    new ParanormalActionCombatTracker({ id: "combat-popout", uniqueId: "combat" }),
+    new env.PlaylistDirectory({ id: "playlists-popout", uniqueId: "playlists" })
+  ];
+  nativeSources[0].title = "Combat Tracker";
+  nativeSources[0].tabName = "combat";
+  nativeSources[1].title = "Playlist Directory";
+  nativeSources[1].tabName = "playlists";
+  for (const app of nativeSources) {
+    app.rendered = true;
+    app.isPopout = true;
+  }
+
+  const nativeSessionSnapshot = {
+    version: 1,
+    tree: {
+      type: "pane",
+      id: "tabbed-pane-native-session",
+      tabs: nativeSources.map(app => app.id),
+      activeId: nativeSources[0].id
+    },
+    activePaneId: "tabbed-pane-native-session",
+    apps: nativeSources.map(app => ({
+      id: app.id,
+      className: app.constructor.name,
+      configId: app.options.id,
+      title: app.title,
+      documentUuid: null,
+      identity: env.context.getApplicationIdentity(app),
+      options: { uniqueId: app.options.uniqueId },
+      tabName: app.tabName,
+      tabGroups: null
+    }))
+  };
+  const nativeSessionHost = await api.openSession(nativeSessionSnapshot, "Native UI clones");
+  assert.equal(nativeSessionHost._tabbedApps.size, 2,
+    "macro sessions adopt recreated native Combat Tracker and Playlist Directory tabs");
+  for (const clone of nativeSessionHost._tabbedApps.values()) {
+    assert.equal(clone.parent, nativeSessionHost,
+      "a native sidebar clone is attached to the macro's Tabbed host");
+    assert.match(clone.id, /^tabbed-session-/,
+      "a native sidebar clone receives a session-specific application ID");
+  }
+  await nativeSessionHost.close();
+
+  // The exception is limited to clones explicitly created for a macro session:
+  // an unrelated native sidebar application must still be rejected.
+  const guardHost = vm.runInNewContext(
+    "new TabbedFoundryHost({}, { persistLayout: false })",
+    env.context
+  );
+  guardHost._pendingRestore = { apps: [] };
+  const unrelatedNativeTab = new ParanormalActionCombatTracker({
+    id: "unrelated-native-combat",
+    uniqueId: "combat"
+  });
+  assert.equal(await guardHost.restorePendingApplication(unrelatedNativeTab), false,
+    "ordinary native sidebar applications are not admitted without a matching session clone record");
+  await guardHost.close();
+
   const frameButtons = firstMacroHost._getFrameButtons({});
   const macroButton = frameButtons.find(button => button.action === "create-session-macro");
   assert.ok(macroButton, "the Tabbed frame exposes a button to create a session macro");

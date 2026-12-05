@@ -196,6 +196,29 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
   // ApplicationV2 prototype method directly.
   const env = await boot();
 
+  // The host must bind its exact current Document into the popup router after
+  // detachment, rather than relying solely on Electron windowId lookup.
+  const hostDocument = { URL: "file:///tabbed-host-test" };
+  const binderCalls = [];
+  env.context.game[Symbol.for("tabbed-foundry.bind-host-document")] = (host, doc) => {
+    binderCalls.push({ host, doc });
+    return true;
+  };
+  const bindingHost = vm.runInNewContext(
+    "new TabbedFoundryHost({}, { persistLayout: false })",
+    env.context
+  );
+  bindingHost.rendered = true;
+  bindingHost.element = { ownerDocument: hostDocument };
+  bindingHost._setupLayoutObservers = () => {};
+  bindingHost._scheduleLayout = () => {};
+  await bindingHost.ensureDetachedWindow();
+  assert.equal(binderCalls.length, 1,
+    "ensureDetachedWindow explicitly binds the host Document after it is detached");
+  assert.equal(binderCalls[0].host, bindingHost);
+  assert.equal(binderCalls[0].doc, hostDocument);
+  await bindingHost.close();
+
   // Third-party handlers execute in the main JS realm while their DOM nodes
   // can belong to the detached Tabbed BrowserWindow. Their Element checks must
   // recognize genuine cross-window elements only while a Tabbed host exists.

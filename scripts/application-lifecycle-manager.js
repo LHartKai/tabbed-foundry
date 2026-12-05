@@ -365,9 +365,18 @@
           ? modules.values()
           : Object.values(modules ?? {});
         for (const module of entries) {
-          if (!module || !module.api) continue;
-          const moduleId = String(module.id ?? module.name ?? "unknown");
-          inspect(module.api, "game.modules[" + JSON.stringify(moduleId) + "].api");
+          if (!module || (typeof module !== "object" && typeof module !== "function")) continue;
+          const descriptors = Object.getOwnPropertyDescriptors(module);
+          const apiDescriptor = descriptors.api;
+          // Never invoke a module-defined getter merely to inspect references.
+          if (!apiDescriptor || !Object.prototype.hasOwnProperty.call(apiDescriptor, "value")) continue;
+          const moduleIdDescriptor = descriptors.id ?? descriptors.name;
+          const moduleId = String(
+            moduleIdDescriptor && Object.prototype.hasOwnProperty.call(moduleIdDescriptor, "value")
+              ? moduleIdDescriptor.value
+              : "unknown"
+          );
+          inspect(apiDescriptor.value, "game.modules[" + JSON.stringify(moduleId) + "].api");
         }
       } catch (_error) {
         // A non-standard module collection must not affect the lifecycle registry.

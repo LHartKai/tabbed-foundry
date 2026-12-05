@@ -346,27 +346,26 @@
       };
     }
 
-    getAll({ includeClosed = false, refresh = false } = {}) {
+    getAll({ refresh = false } = {}) {
       if (refresh) this.refresh("get-all");
       const result = [];
       const seen = new Set();
       for (const records of this._byId.values()) {
         for (const record of records) {
-          if (seen.has(record.app)) continue;
+          if (seen.has(record.app) || record.state === "closed" || this._isClosed(record.app)) continue;
           seen.add(record.app);
-          if (!includeClosed && (record.state === "closed" || this._isClosed(record.app))) continue;
           result.push(record.app);
         }
       }
       return result;
     }
 
-    getAllById(id, { includeClosed = false } = {}) {
+    getAllById(id) {
       const key = String(id ?? "");
       const records = this._byId.get(key);
       if (!records) return [];
       return [...records]
-        .filter(record => includeClosed || (record.state !== "closed" && !this._isClosed(record.app)))
+        .filter(record => record.state !== "closed" && !this._isClosed(record.app))
         .map(record => record.app);
     }
 
@@ -408,7 +407,7 @@
       const key = String(id);
       const current = this._windows.get(key);
       if (current && (!win || current.window === win)) this._windows.delete(key);
-      const matches = this.getAll({ includeClosed: true })
+      const matches = this.getAll()
         .filter(app => this._records.get(app)?.lastWindowId === key);
       for (const app of matches) this._update(this._records.get(app), "window-closed");
       this._notify("window-closed", { id: key, window: win ?? current?.window ?? null, applications: matches });
@@ -438,7 +437,7 @@
     }
 
     getDiagnostics() {
-      const applications = this.getAll({ includeClosed: true, refresh: true });
+      const applications = this.getAll({ refresh: true });
       const snapshots = applications.map(app => this.getSnapshot(app)).filter(Boolean);
       return {
         started: this._started,

@@ -178,8 +178,11 @@ function boot() {
   first.window.windowId = "detached-window-1";
   const detachedWindow = { closed: false };
   Hooks.call("openDetachedWindow", "detached-window-1", detachedWindow);
-  assert.deepEqual(manager.findByWindowId("detached-window-1"), [first],
-    "detached-window events associate a window with its actual ApplicationV2 instance");
+  const windowApplications = manager.findByWindowId("detached-window-1");
+  assert.equal(windowApplications.length, 1,
+    "detached-window events resolve exactly one matching application");
+  assert.equal(windowApplications[0], first,
+    "detached-window events return the original ApplicationV2 instance");
   Hooks.call("closeDetachedWindow", "detached-window-1", detachedWindow);
   assert.equal(manager.getDiagnostics().knownWindows.includes("detached-window-1"), false,
     "closed detached windows are removed from the window registry");

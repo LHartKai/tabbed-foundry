@@ -8,7 +8,8 @@
  */
 const MODULE_ID = "tabbed-foundry";
 const POPUP_CLASS = "tabbed-foundry-popup";
-const ROUTER_BUILD = "2026-12-05-mej-serialized-navigation-sidebar-exclusion-lazy-primary-listeners-v1";
+const ROUTER_BUILD = "2026-12-05-core-sidebar-exclusion-mej-inflight-navigation-resize-feedback-fix-v2";
+const MEJ_PENDING_NAVIGATION = Symbol.for("tabbed-foundry.mej-pending-navigation");
 let lastRoutingDecision = null;
 
 const { ApplicationV2, DialogV2 } = foundry.applications.api;
@@ -56,6 +57,35 @@ function getTabbedHosts() {
 
 function isTabbedHost(app) {
   return Boolean(app && getTabbedHosts().includes(app));
+}
+
+function isNativeSidebarApplication(app) {
+  if (!app || app === globalThis.ui?.sidebar) return Boolean(app);
+  const sharedPredicate = game[Symbol.for("tabbed-foundry.is-native-sidebar-application")];
+  if (typeof sharedPredicate === "function") {
+    try {
+      if (sharedPredicate(app)) return true;
+    } catch (_error) {
+      // Fall through to the native API checks below.
+    }
+  }
+
+  const sidebarAPI = foundry.applications?.sidebar;
+  const tabAPI = sidebarAPI?.tabs;
+  const classes = [
+    sidebarAPI?.AbstractSidebarTab,
+    tabAPI?.PlaceableTab,
+    ...Object.values(tabAPI ?? {}),
+    ...Object.values(CONFIG.ui ?? {})
+  ];
+  return classes.some(TabClass => {
+    if (typeof TabClass !== "function" || !TabClass.prototype) return false;
+    try {
+      return app instanceof TabClass;
+    } catch (_error) {
+      return false;
+    }
+  });
 }
 
 function getManagedApplications(targetHost) {
@@ -168,9 +198,8 @@ function getFrontApplicationOwnerContext({ preferRecentInteraction = false } = {
 }
 
 function getOwnerContext(app) {
-  // Foundry's root Sidebar must remain in the primary workspace, even if
-  // another Tabbed app was the last active interaction.
-  if (app === globalThis.ui?.sidebar) return null;
+  // Native Sidebar tabs and PlaceableTabs remain part of Foundry's workspace.
+  if (isNativeSidebarApplication(app)) return null;
 
   const parentHost = findHostInParentChain(app);
   if (parentHost) {
@@ -684,7 +713,16 @@ async function routeInternalNavigation(app, navigation) {
   if (navigation.type === "reuse") return navigation.sourceApp;
 
   const options = { ...(app?.options ?? {}) };
-  const result = await navigation.sourceApp.open(navigation.targetDocument, options.newtab, options);
+  // MEJ 14.02's static openJournalEntry() fires journal.open() without
+  // awaiting it. When that call already owns this document, wait for the
+  // existing Promise instead of invoking open() a second time (which can add
+  // a second MEJ tab for the same newly-created Journal Entry).
+  const pendingNavigation = navigation.verifyMEJNavigation
+    ? navigation.sourceApp[MEJ_PENDING_NAVIGATION]?.(navigation.targetDocument)
+    : null;
+  const result = pendingNavigation
+    ? await pendingNavigation
+    : await navigation.sourceApp.open(navigation.targetDocument, options.newtab, options);
   if (result === false) return null;
 
   // MEJ's open() can resolve without changing the visible tab when an
@@ -851,7 +889,12 @@ function isManagedByHost(app, targetHost) {
 }
 
 async function routeApplication(app, targetHost, options, originContext, nativeRender) {
-  if (!(app instanceof ApplicationV2) || !targetHost?.rendered || app === targetHost) {
+  if (
+    !(app instanceof ApplicationV2) ||
+    !targetHost?.rendered ||
+    app === targetHost ||
+    isNativeSidebarApplication(app)
+  ) {
     return nativeRender();
   }
 
@@ -961,7 +1004,9 @@ function installApplicationCapture() {
       MODULE_ID,
       "foundry.applications.api.ApplicationV2.prototype.render",
       function (wrapped, options = {}, legacyOptions = {}) {
-        if (isTabbedHost(this)) return wrapped(options, legacyOptions);
+        if (isTabbedHost(this) || isNativeSidebarApplication(this)) {
+          return wrapped(options, legacyOptions);
+        }
 
         // Monk's Enhanced Journal 14.02 calls removeDuplicateTabs before it
         // initializes tabs.active. Apply the compatibility shim inside this
@@ -1249,7 +1294,7 @@ function installLifecycleHooks() {
     // Recovery path for an ApplicationV2 that bypassed render() routing but
     // was still rendered into a Document owned by one Tabbed host.
     const host = getHostForDocument(doc);
-    if (app === globalThis.ui?.sidebar || !host || app?.parent || isManagedByHost(app, host)) return;
+    if (isNativeSidebarApplication(app) || !host || app?.parent || isManagedByHost(app, host)) return;
     if (!(app instanceof ApplicationV2)) return;
 
     Promise.resolve().then(async () => {

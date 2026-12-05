@@ -161,6 +161,7 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
     CONST: { DOCUMENT_OWNERSHIP_LEVELS: { NONE: 0, OWNER: 3 } },
     ui: { sidebar: null, notifications: { warn() {}, error() {}, info() {} } },
     console,
+    Element: class Element {},
     setTimeout,
     clearTimeout,
     WeakMap,
@@ -176,6 +177,7 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
   return {
     context,
     ApplicationV2,
+    ElementClass: context.Element,
     nativeDetachMethod,
     settings,
     registrations,
@@ -193,6 +195,42 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
   // The wrapper must be registered through libWrapper without replacing the
   // ApplicationV2 prototype method directly.
   const env = await boot();
+
+  // Third-party handlers execute in the main JS realm while their DOM nodes
+  // can belong to the detached Tabbed BrowserWindow. Their Element checks must
+  // recognize genuine cross-window elements only while a Tabbed host exists.
+  const crossRealmHost = vm.runInNewContext(
+    "new TabbedFoundryHost({}, { persistLayout: false })",
+    env.context
+  );
+  class DetachedWindowElement {}
+  const detachedButton = Object.create(DetachedWindowElement.prototype);
+  detachedButton.nodeType = 1;
+  detachedButton.ownerDocument = {
+    defaultView: { Element: DetachedWindowElement }
+  };
+  assert.equal(
+    detachedButton instanceof env.ElementClass,
+    true,
+    "Element instanceof accepts genuine elements from a detached Tabbed window"
+  );
+
+  const forgedElement = {
+    nodeType: 1,
+    ownerDocument: { defaultView: { Element: class ForeignElement {} } }
+  };
+  assert.equal(
+    forgedElement instanceof env.ElementClass,
+    false,
+    "cross-window compatibility does not accept plain objects that only imitate DOM elements"
+  );
+
+  await crossRealmHost.close();
+  assert.equal(
+    detachedButton instanceof env.ElementClass,
+    false,
+    "native Element instanceof behaviour is restored after the final Tabbed host closes"
+  );
 
   const enumeratedApp = new env.ApplicationV2();
   assert.ok(

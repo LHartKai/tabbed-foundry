@@ -902,7 +902,8 @@ class TabbedFoundryHost extends HandlebarsApplication {
         ...(this._tabbedApps?.values?.() ?? []),
         ...(this.children?.values?.() ?? [])
       ]);
-      const alreadyClosing = new Set(this._closingTabApplications.values());
+      const alreadyClosingIds = new Set(this._closingTabApplications.keys());
+      const closeTasks = [...this._closingTabApplications.values()];
 
       this._removeLayoutObservers();
       this._closeTabContextMenu();
@@ -929,9 +930,8 @@ class TabbedFoundryHost extends HandlebarsApplication {
         console.error("[" + MODULE_ID + "] Falha ao limpar o roteamento da sessão.", error);
       }
 
-      const closeTasks = [...alreadyClosing];
       for (const app of childApplications) {
-        if (!app || app === this || closeTasks.some(task => task?.application === app)) continue;
+        if (!app || app === this || alreadyClosingIds.has(String(app.id))) continue;
         if (!app.rendered || typeof app.close !== "function") continue;
         closeTasks.push(Promise.resolve().then(() => app.close({ force: true })));
       }

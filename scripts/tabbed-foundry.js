@@ -153,6 +153,10 @@ function getSidebarTabName(record) {
   );
   if (registered.length === 1) return registered[0][0];
 
+  if (/combat.?tracker/i.test(className) || String(record?.id ?? "") === "combat") {
+    return "combat";
+  }
+
   const liveMatches = getOpenApplications().filter(app =>
     app instanceof ApplicationV2 &&
     app.constructor?.name === className &&
@@ -569,10 +573,14 @@ async function reopenSessionApplication(record, sessionId) {
   // Core sidebar tabs can be created from CONFIG.ui even after their original
   // pop-out has been moved into another Tabbed instance.
   const tabName = record.tabName || getSidebarTabName(record);
-  const TabClass = tabName ? CONFIG.ui?.[tabName] : null;
+  const resolvedTabName = tabName ||
+    (/combat.?tracker/i.test(String(record.className ?? "")) || String(record.id ?? "") === "combat"
+      ? "combat"
+      : null);
+  const TabClass = resolvedTabName ? CONFIG.ui?.[resolvedTabName] : null;
   if (typeof TabClass === "function" && TabClass.name === record.className) {
     ApplicationClass = TabClass;
-    options.uniqueId = record.identity?.uniqueId ?? tabName;
+    options.uniqueId = record.identity?.uniqueId ?? resolvedTabName;
   }
 
   if (!ApplicationClass && document?.sheet instanceof ApplicationV2) {
@@ -1160,6 +1168,18 @@ class TabbedFoundryHost extends HandlebarsApplication {
       : apps;
     const exact = candidates.find(app => String(app.id) === record.id);
     if (exact) return exact;
+
+    // CombatTracker is a core Sidebar tab whose runtime instance ID is not
+    // stable across reloads. Resolve it by the native "combat" tab identity.
+    if (/combat.?tracker/i.test(String(record.className ?? "")) || String(record.id ?? "") === "combat") {
+      const combatMatches = apps.filter(app =>
+        app.tabName === "combat" ||
+        app.constructor?.name === "CombatTracker" ||
+        app.options?.id === "combat"
+      );
+      if (combatMatches.length === 1) return combatMatches[0];
+      if (combatMatches.length > 1) return null;
+    }
 
     const identity = getRecordIdentity(record);
     const identityMatches = candidates.filter(app => applicationMatchesIdentity(app, identity));

@@ -1040,6 +1040,8 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
   assert.equal(typeof api?.openSession, "function", "the public API exposes independent session opening");
   assert.equal(typeof api?.registerSessionApplicationFactory, "function",
     "modules can register a factory for applications that cannot be recreated from CONFIG.ui or a document UUID");
+  assert.equal(typeof api?.adoptAuxiliaryApplication, "function",
+    "modules can explicitly associate parentless auxiliary applications with their owning Tabbed tab");
 
   class ModuleFactoryPanel extends env.ApplicationV2 {
     constructor(options = {}) {
@@ -1316,10 +1318,18 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
   assert.equal(nativeSessionHost._macroAuxiliaryApplicationIds.has(auxiliaryTrackerPanel.id), true);
   assert.equal(nativeSessionHost._tabbedApps.size, 3,
     "a macro session can contain an auxiliary tab in addition to its two serialized tabs");
+
+  const parentlessAuxiliaryPanel = new env.ApplicationV2({ id: "tracker-parentless-auxiliary" });
+  await api.adoptAuxiliaryApplication(parentlessAuxiliaryPanel, clonedCombatTracker);
+  assert.equal(parentlessAuxiliaryPanel.parent, nativeSessionHost,
+    "a module can explicitly add a parentless detachable to its owning macro session");
+  assert.equal(nativeSessionHost._macroAuxiliaryApplicationIds.has(parentlessAuxiliaryPanel.id), true);
+  assert.equal(nativeSessionHost._tabbedApps.size, 4);
+
   for (const clone of nativeSessionHost._tabbedApps.values()) {
     assert.equal(clone.parent, nativeSessionHost,
       "a native sidebar clone is attached to the macro's Tabbed host");
-    if (clone !== auxiliaryTrackerPanel) {
+    if (clone !== auxiliaryTrackerPanel && clone !== parentlessAuxiliaryPanel) {
       assert.match(clone.id, /^tabbed-session-/,
         "a native sidebar clone receives a session-specific application ID");
     }

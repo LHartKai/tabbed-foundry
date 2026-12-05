@@ -160,6 +160,26 @@ function findOwningTabbedHost(app) {
   return null;
 }
 
+async function adoptAuxiliaryApplication(app, ownerApplication) {
+  if (!(app instanceof ApplicationV2)) {
+    throw new TypeError("A aplicação auxiliar precisa ser uma instância ApplicationV2.");
+  }
+  const ownerHost = findOwningTabbedHost(ownerApplication);
+  if (!ownerHost) {
+    throw new Error("A aplicação de origem não pertence a uma sessão do Tabbed Foundry.");
+  }
+  if (ownerHost._sessionClosing || !ownerHost.rendered) {
+    throw new Error("A sessão do Tabbed Foundry que deveria receber a aplicação auxiliar está sendo encerrada.");
+  }
+
+  await ownerHost._enqueueTransition(() =>
+    ownerHost._adoptApplication(app, {}, {
+      macroAuxiliary: Boolean(ownerHost._sessionId)
+    })
+  );
+  return app;
+}
+
 function setImportantStyleIfChanged(style, property, value) {
   if (
     style.getPropertyValue(property) === value &&
@@ -3567,6 +3587,9 @@ Hooks.once("ready", async () => {
     },
     registerSessionApplicationFactory(factoryId, factory) {
       return registerSessionApplicationFactory(factoryId, factory);
+    },
+    adoptAuxiliaryApplication(app, ownerApplication) {
+      return adoptAuxiliaryApplication(app, ownerApplication);
     },
     get instances() {
       return [...tabbedHosts];

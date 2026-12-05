@@ -4,6 +4,41 @@ Módulo experimental para Foundry VTT v14 que organiza aplicações `Application
 
 > **Prévia integrada — v1.3.3-beta.1.** Esta versão mantém o agrupamento baseado em libWrapper e incorpora uma integração opcional de compatibilidade para Monk's Enhanced Journal 14.02. Inclui a proteção do ciclo de desanexação nativa e ainda precisa de validação no Foundry Desktop v14.365.
 
+## Integração com módulos de terceiros
+
+O Tabbed Foundry associa automaticamente uma aplicação destacável à sessão proprietária quando ela é criada como filha de uma aplicação que já está dentro do Tabbed. Para módulos que criam janelas auxiliares sem relação `parent`, a API permite associá-las explicitamente:
+
+```js
+const tabbed = game.modules.get("tabbed-foundry")?.api;
+
+// ownerApplication é a aplicação do módulo que originou a janela auxiliar.
+await tabbed?.adoptAuxiliaryApplication(auxiliaryApp, ownerApplication);
+```
+
+Para que aplicações próprias de um módulo possam ser salvas em macros e recriadas sem depender da instância antiga, registre uma fábrica durante a inicialização do módulo:
+
+```js
+const tabbed = game.modules.get("tabbed-foundry")?.api;
+
+tabbed?.registerSessionApplicationFactory("meu-modulo/painel", {
+  matches: app => app instanceof MeuPainel,
+
+  // Retorne apenas dados serializáveis em JSON.
+  serialize: app => ({
+    actorUuid: app.actor?.uuid ?? null,
+    mode: app.mode
+  }),
+
+  // Crie uma instância nova usando o ID fornecido pelo Tabbed.
+  async recreate(data, { id, options }) {
+    const actor = data.actorUuid ? await fromUuid(data.actorUuid) : null;
+    return new MeuPainel({ ...options, id, actor, mode: data.mode });
+  }
+});
+```
+
+O módulo precisa estar ativo e registrar novamente a fábrica quando o macro for executado. A função de fábrica não é gravada no documento Macro; apenas os dados serializados são. Aplicações nativas e subclasses registradas em `CONFIG.ui`, como um Combat Tracker estendido, continuam usando a resolução automática do Foundry.
+
 ## Funcionalidades
 
 - Agrupamento automático de aplicações `ApplicationV2` destacadas a partir do workspace principal.

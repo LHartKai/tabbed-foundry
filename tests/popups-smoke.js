@@ -1178,7 +1178,13 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
     tabChromeChildContainsCalls += 1;
     return nativeChildContains(target);
   };
-  detachedMacroDocument.dispatch("click", {});
+  const tabChromeCloseTarget = {
+    dataset: {},
+    closest(selector) {
+      return selector === ".tabbed-foundry-tab" ? { dataset: { appId: secondChild.id } } : null;
+    }
+  };
+  detachedMacroDocument.dispatch("click", tabChromeCloseTarget);
   assert.equal(tabChromeChildContainsCalls, 0,
     "clicks on Tabbed chrome do not call contains() across every managed child application");
   const afterChromeDialog = new DialogV2();

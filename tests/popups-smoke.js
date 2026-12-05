@@ -691,6 +691,7 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
       this.rejectNextNavigation = false;
       this.throwNextNavigation = false;
       this.leaveActiveFlagNextNavigation = false;
+      this.leavePageIdNextNavigation = false;
     }
     _setTabs(tabs) {
       this.tabs = tabs;
@@ -712,10 +713,12 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
       }
       const entity = document.documentName === "JournalEntryPage" ? document.parent : document;
       const keepActiveFlagOff = this.leaveActiveFlagNextNavigation;
+      const keepPageIdOff = this.leavePageIdNextNavigation;
       this.leaveActiveFlagNextNavigation = false;
+      this.leavePageIdNextNavigation = false;
       this._setTabs([{
         entityId: entity.uuid,
-        pageId: document.documentName === "JournalEntryPage" ? document.id : undefined,
+        pageId: document.documentName === "JournalEntryPage" && !keepPageIdOff ? document.id : undefined,
         active: !keepActiveFlagOff
       }]);
       this.document = document;
@@ -867,6 +870,41 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
   assert.equal(enhancedJournal.tabs[0].active, false,
     "the fixture reproduces MEJ's fallback active tab without an active flag");
   assert.equal(host._tabbedApps.has(fallbackActiveSheet.id), false);
+
+  // MEJ 14.02 may reuse a tab whose entityId already matches the JournalEntry
+  // while retaining an older/empty pageId. That is still internal Journal
+  // ownership and must not produce a duplicate Tabbed sheet.
+  firstDocument.dispatch("click", enhancedJournalTarget, [enhancedJournalTarget, enhancedJournal.element]);
+  const existingJournalEntity = {
+    documentName: "JournalEntry",
+    id: "existing-page-entry",
+    uuid: "JournalEntry.existing-page-entry"
+  };
+  enhancedJournal._setTabs([{
+    entityId: existingJournalEntity.uuid,
+    pageId: "an-older-page",
+    active: true
+  }]);
+  enhancedJournal.leavePageIdNextNavigation = true;
+  const existingJournalPage = {
+    documentName: "JournalEntryPage",
+    id: "new-page-without-pageid",
+    uuid: "JournalEntry.existing-page-entry.JournalEntryPage.new-page-without-pageid",
+    parent: existingJournalEntity
+  };
+  const existingJournalPageSheet = new NewlyCreatedJournalEntrySheet();
+  existingJournalPageSheet.id = "existing-journal-page-sheet";
+  existingJournalPageSheet.document = existingJournalPage;
+  existingJournalPageSheet.element = makeElement(doc);
+  const existingPageResult = await renderRegistration.fn.call(
+    existingJournalPageSheet,
+    nativeRender,
+    { force: true }
+  );
+  assert.equal(existingPageResult, enhancedJournal,
+    "a matching MEJ JournalEntry remains internal even if pageId is not rewritten");
+  assert.equal(host._tabbedApps.has(existingJournalPageSheet.id), false,
+    "a page belonging to an already-open MEJ JournalEntry is not duplicated as a Tabbed tab");
 
   // A create flow can cross an intermediate DialogV2 and then construct its
   // JournalEntry sheet in a separate, not-yet-registered Document. Preserve
@@ -1132,6 +1170,26 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
   assert.equal(legacyElement.parentElement, legacyOverlay, "ApplicationV1 root is moved into the Tabbed host");
   assert.equal(legacyElement.ownerDocument, thirdDocument.document, "ApplicationV1 is adopted into the detached Tabbed Document");
   assert.equal(legacyElement.classList.contains("tabbed-foundry-legacy-child"), true);
+
+  // If Foundry's front application is still an owned Tabbed child, the
+  // router can recover that owner for a primary-Document render even when the
+  // process-wide interaction context was cleared by a focus transition.
+  firstDocument.dispatch("click", {});
+  ApplicationV2.frontApp = existingJournal;
+  const frontAppDialog = new DialogV2();
+  frontAppDialog.id = "primary-document-dialog-from-tabbed-front-app";
+  frontAppDialog.element = makeElement(doc);
+  let frontAppNativeCalls = 0;
+  const frontAppResult = await renderRegistration.fn.call(frontAppDialog, async function () {
+    frontAppNativeCalls += 1;
+    this.rendered = true;
+    return this;
+  }, {});
+  assert.equal(frontAppResult, frontAppDialog);
+  assert.equal(frontAppDialog.parent, host,
+    "primary-Document popups use the currently managed Tabbed front application when available");
+  assert.equal(frontAppNativeCalls, 0);
+  ApplicationV2.frontApp = null;
 
   // An interaction in the primary Foundry workspace clears the active Tabbed
   // owner so unrelated native windows are not accidentally captured.

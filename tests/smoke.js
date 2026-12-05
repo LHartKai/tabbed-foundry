@@ -1236,6 +1236,8 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
     "macro recreation adopts its captured factory instances without using live-layout pending restore");
   assert.equal(nativeSessionHost._tabbedApps.size, 2,
     "macro sessions recreate native Combat Tracker and Playlist Directory from captured factory descriptors");
+  assert.equal(nativeSources.every(sourceApp => sourceApp.rendered === false),
+    true, "macro recreation succeeds after the original sidebar pop-outs have been closed");
   assert.equal(serializedNativeSnapshot.apps.every(record =>
     record.recreation?.type === "sidebar-tab" &&
     typeof record.recreation.tabName === "string"

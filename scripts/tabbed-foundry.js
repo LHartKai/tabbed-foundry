@@ -1724,7 +1724,7 @@ class TabbedFoundryHost extends HandlebarsApplication {
     if (!(app instanceof ApplicationV2) || app === this || !record) {
       throw new TypeError("A aplicação recriada para o macro é inválida.");
     }
-    if (app.parent) {
+    if (app.parent && app.parent !== workspaceAnchor) {
       throw new Error("A aplicação recriada já pertence a outra janela.");
     }
 

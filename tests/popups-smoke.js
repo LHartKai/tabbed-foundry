@@ -387,8 +387,8 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
     nativePlaceables,
     async function () {
       nativePlaceablesRenderCalls += 1;
-      this.rendered = true;
-      return this;
+      nativePlaceables.rendered = true;
+      return nativePlaceables;
     },
     {}
   );

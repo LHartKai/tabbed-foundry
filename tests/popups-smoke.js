@@ -584,6 +584,30 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
   assert.equal(ownershipConfig.element.classList.contains("tabbed-foundry-popup"), true,
     "DocumentOwnershipConfig receives the popup styling class");
 
+  // FolderConfig is a DocumentSheetV2, but it is a folder create/edit form,
+  // not a document sheet that should become a new Tabbed tab.
+  class FolderConfig extends DocumentSheetV2 {}
+  for (const [id, label] of [
+    ["folder-config-create", "create-folder"],
+    ["folder-config-edit", "edit-folder"]
+  ]) {
+    firstDocument.dispatch("click", journalTarget, [journalTarget, journalDirectory.element]);
+    const folderConfig = new FolderConfig();
+    folderConfig.id = id;
+    folderConfig.element = makeElement(doc);
+    const folderConfigResult = await renderRegistration.fn.call(
+      folderConfig,
+      nativeRender,
+      { force: true }
+    );
+    assert.equal(folderConfigResult, folderConfig, label + " resolves to its original configuration form");
+    assert.equal(folderConfig.parent, host, label + " stays in the originating Tabbed window");
+    assert.equal(host.children.get(id), folderConfig, label + " is registered as an overlay child");
+    assert.equal(host._tabbedApps.has(id), false, label + " must not create a new Tabbed tab");
+    assert.equal(folderConfig.element.classList.contains("tabbed-foundry-popup"), true,
+      label + " receives popup styling");
+  }
+
   // Document sheets are new tabs, not floating overlays.
   firstDocument.dispatch("click", journalTarget, [journalTarget, journalDirectory.element]);
   class JournalEntrySheet extends DocumentSheetV2 {}

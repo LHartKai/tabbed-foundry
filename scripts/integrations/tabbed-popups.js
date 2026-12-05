@@ -848,6 +848,7 @@ const OVERLAY_APPLICATIONS = new Set([
   "PermissionConfig",
   "DocumentOwnershipConfig",
   "ShapeConfig",
+  "FolderConfig",
   "CombatTrackerConfig",
   "CompendiumArtConfig",
   "RollResolver"

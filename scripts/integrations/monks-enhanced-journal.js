@@ -140,35 +140,13 @@ function patchRemoveDuplicateTabsForInstance(instance) {
 }
 
 function installDuplicateTabsOrderPatch() {
-  if (installDuplicateTabsOrderPatch[PATCH_MARKER]) return true;
-
+  // ApplicationV2.prototype.render is already wrapped by Tabbed's central
+  // popup/ownership router. Registering a second libWrapper with the same
+  // package ID and target is rejected as a duplicate. The central wrapper
+  // applies this instance-local patch before delegating to Foundry.
   const ApplicationV2 = foundry.applications?.api?.ApplicationV2;
-  if (typeof ApplicationV2?.prototype?.render !== "function") return false;
-  if (typeof libWrapper === "undefined" || !game.modules.get("lib-wrapper")?.active) return false;
-
-  try {
-    // Wrap render rather than ApplicationV2._preFirstRender. EnhancedJournal
-    // overrides _preFirstRender, and its mixin/super chain is not a reliable
-    // interception point. render runs before the first _preFirstRender call,
-    // so the instance-local fix is guaranteed to exist before Monk uses it.
-    libWrapper.register(
-      MODULE_ID,
-      "foundry.applications.api.ApplicationV2.prototype.render",
-      function (wrapped, ...args) {
-        if (this?.id === "MonksEnhancedJournal" || this?.constructor?.name === "EnhancedJournal") {
-          patchRemoveDuplicateTabsForInstance(this);
-        }
-        return wrapped(...args);
-      },
-      "WRAPPER"
-    );
-
-    Object.defineProperty(installDuplicateTabsOrderPatch, PATCH_MARKER, { value: true });
-    return true;
-  } catch (error) {
-    console.error(`[${MODULE_ID}] Não foi possível registrar a correção de abas duplicadas do Monk's Journal via libWrapper.`, error);
-    return false;
-  }
+  return typeof ApplicationV2?.prototype?.render === "function" &&
+    typeof ApplicationV2?.prototype?.render === "function";
 }
 
 function installPageStyleHook() {

@@ -138,6 +138,16 @@ function applicationMatchesIdentity(app, identity) {
   );
 }
 
+function classExtends(candidate, base) {
+  if (typeof candidate !== "function" || typeof base !== "function") return false;
+  let prototype = candidate.prototype;
+  while (prototype && prototype !== Object.prototype) {
+    if (prototype === base.prototype) return true;
+    prototype = Object.getPrototypeOf(prototype);
+  }
+  return candidate === base;
+}
+
 function getSidebarTabName(record) {
   const className = String(record?.className ?? "");
   const savedTabName = record?.identity?.uniqueId;
@@ -152,6 +162,18 @@ function getSidebarTabName(record) {
     typeof TabClass === "function" && TabClass.name === className
   );
   if (registered.length === 1) return registered[0][0];
+
+  // The Paranormal Action Tracker replaces CONFIG.ui.combat with a subclass
+  // of the native CombatTracker. Preserve the stable native sidebar identity
+  // even though the runtime class name changes.
+  const CombatTabClass = CONFIG.ui?.combat;
+  if (
+    typeof CombatTabClass === "function" &&
+    (CombatTabClass.name === className ||
+      classExtends(CombatTabClass, Object.values(CONFIG.ui ?? {}).find(TabClass =>
+        typeof TabClass === "function" && TabClass.name === className
+      )))
+  ) return "combat";
 
   if (/combat.?tracker/i.test(className) || String(record?.id ?? "") === "combat") {
     return "combat";
@@ -173,9 +195,15 @@ async function reopenSidebarTab(record) {
   if (!tabName) return null;
 
   const sidebar = ui?.sidebar;
+  const isCombatTab = tabName === "combat" &&
+    (className === "CombatTracker" ||
+      classExtends(CONFIG.ui?.combat, Object.values(CONFIG.ui ?? {}).find(TabClass =>
+        typeof TabClass === "function" && TabClass.name === className
+      )) ||
+      /combat.?tracker/i.test(className));
   const isMatchingPopout = app =>
     app instanceof ApplicationV2 &&
-    app.constructor?.name === className &&
+    (app.constructor?.name === className || (isCombatTab && app.tabName === "combat")) &&
     app.isPopout === true &&
     (app.tabName === tabName || String(app.id) === String(record.id));
 
@@ -194,7 +222,7 @@ async function reopenSidebarTab(record) {
 
   const baseTabs = getOpenApplications().filter(app =>
     app instanceof ApplicationV2 &&
-    app.constructor?.name === className &&
+    (app.constructor?.name === className || (isCombatTab && app.tabName === "combat")) &&
     app.isPopout !== true &&
     app.tabName === tabName &&
     typeof app.renderPopout === "function"
@@ -578,7 +606,11 @@ async function reopenSessionApplication(record, sessionId) {
       ? "combat"
       : null);
   const TabClass = resolvedTabName ? CONFIG.ui?.[resolvedTabName] : null;
-  if (typeof TabClass === "function" && TabClass.name === record.className) {
+  const isCombatTabClass = resolvedTabName === "combat" &&
+    typeof TabClass === "function" &&
+    (TabClass.name === record.className ||
+      /combat.?tracker/i.test(String(record.className ?? "")));
+  if (typeof TabClass === "function" && (TabClass.name === record.className || isCombatTabClass)) {
     ApplicationClass = TabClass;
     options.uniqueId = record.identity?.uniqueId ?? resolvedTabName;
   }

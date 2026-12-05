@@ -1031,6 +1031,7 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
   const thirdChild = new ApplicationV2();
   thirdChild.id = "third-session-child";
   thirdChild.rendered = true;
+  thirdChild.parent = thirdHost;
   thirdChild.element = makeElement(thirdDocument.document, [thirdTarget]);
   thirdHost._tabbedApps.set(thirdChild.id, thirdChild);
   allHosts.push(thirdHost);

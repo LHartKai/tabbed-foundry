@@ -98,6 +98,11 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
     }
   }
 
+  class AbstractSidebarTab extends ApplicationV2 {}
+  class PlaceableTab extends ApplicationV2 {}
+  class TokenTab extends PlaceableTab {}
+  class RegionTab extends PlaceableTab {}
+
   const nativeDetachMethod = ApplicationV2.prototype.detachWindow;
   const libWrapper = {
     register(packageId, target, fn, type) {
@@ -119,6 +124,10 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
         api: {
           ApplicationV2,
           HandlebarsApplicationMixin: Base => Base
+        },
+        sidebar: {
+          AbstractSidebarTab,
+          tabs: { PlaceableTab, TokenTab, RegionTab }
         }
       }
     },
@@ -177,6 +186,10 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
   return {
     context,
     ApplicationV2,
+    AbstractSidebarTab,
+    PlaceableTab,
+    TokenTab,
+    RegionTab,
     ElementClass: context.Element,
     nativeDetachMethod,
     settings,
@@ -779,6 +792,27 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
   assert.equal(nativeSidebar.parent, null,
     "the native root Sidebar is never adopted into a Tabbed host");
 
+  // Core sidebar tabs are not independent windows. This includes the separate
+  // PlaceableTab hierarchy used by TokenTab and RegionTab in Foundry v14.
+  const nativeTokenTab = new env.TokenTab();
+  nativeTokenTab.window.windowId = null;
+  assert.equal(await nativeCall(nativeTokenTab, { source: "native-token-tab" }), "native-detach");
+  assert.equal(nativeTokenTab.nativeDetachCalls, 1);
+  assert.equal(nativeTokenTab.parent, null);
+  const nativeRegionTab = new env.RegionTab();
+  nativeRegionTab.window.windowId = null;
+  assert.equal(await nativeCall(nativeRegionTab, { source: "native-region-tab" }), "native-detach");
+  assert.equal(nativeRegionTab.nativeDetachCalls, 1);
+  const nativeDirectory = new env.AbstractSidebarTab();
+  nativeDirectory.window.windowId = null;
+  assert.equal(await nativeCall(nativeDirectory, { source: "native-sidebar-tab" }), "native-detach");
+  assert.equal(nativeDirectory.nativeDetachCalls, 1);
+
+  await assert.rejects(
+    bindingHost._adoptApplication(nativeTokenTab),
+    /Aplicações nativas da Sidebar/
+  );
+
   // A missing/inactive libWrapper must fail closed: no wrapper and no prototype edit.
   const noLibrary = await boot({ libWrapperActive: false });
   assert.equal(noLibrary.registrations.length, 0);
@@ -793,6 +827,8 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
   assert.match(source, /_enqueueTransition\(operation\)/, "state transitions are serialized");
   assert.match(source, /await existingHost\._transitionQueue/, "new captures wait for an active return transition");
   assert.match(source, /_layoutFrameView/, "animation frames are cancelled against their originating Electron view");
+  assert.doesNotMatch(source, /new view\.ResizeObserver\(\(\) => this\._scheduleLayout\(\)\)/,
+    "child ResizeObservers do not feed layout writes back into another layout pass");
   assert.match(source, /SETTING_LAYOUT_STATE/, "the workspace layout has a persistent client setting");
   assert.match(source, /game\.settings\.set\(MODULE_ID, SETTING_LAYOUT_STATE, snapshot\)/, "layout changes are saved as they happen");
   assert.match(source, /async restorePersistedLayout\(snapshot = undefined, \{ cloneApplications = false \} = \{\}\)/, "saved settings and explicit macro snapshots use the same layout restoration path");

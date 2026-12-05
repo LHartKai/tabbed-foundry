@@ -102,6 +102,7 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
   class PlaceableTab extends ApplicationV2 {}
   class TokenTab extends PlaceableTab {}
   class RegionTab extends PlaceableTab {}
+  class SceneControls extends ApplicationV2 {}
 
   const nativeDetachMethod = ApplicationV2.prototype.detachWindow;
   const libWrapper = {
@@ -190,6 +191,7 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
     PlaceableTab,
     TokenTab,
     RegionTab,
+    SceneControls,
     ElementClass: context.Element,
     nativeDetachMethod,
     settings,
@@ -807,6 +809,15 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
   nativeDirectory.window.windowId = null;
   assert.equal(await nativeCall(nativeDirectory, { source: "native-sidebar-tab" }), "native-detach");
   assert.equal(nativeDirectory.nativeCalls, 1);
+
+  // CONFIG.ui also lists core UI classes outside the Sidebar hierarchy, such
+  // as SceneControls, Hotbar, navigation and pause.
+  env.context.CONFIG.ui.controls = env.SceneControls;
+  const nativeSceneControls = new env.SceneControls();
+  nativeSceneControls.window.windowId = null;
+  assert.equal(await nativeCall(nativeSceneControls, { source: "native-scene-controls" }), "native-detach");
+  assert.equal(nativeSceneControls.nativeCalls, 1);
+  assert.equal(nativeSceneControls.parent, null);
 
   await assert.rejects(
     bindingHost._adoptApplication(nativeTokenTab),

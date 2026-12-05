@@ -102,6 +102,9 @@ async function boot({
     Promise
   };
 
+  // This unit test isolates the MEJ module and simulates the central router
+  // already installed by the earlier Tabbed integration script.
+  game[Symbol.for("tabbed-foundry.applicationv2-router-installed")] = true;
   vm.runInNewContext(source, context, { filename: "monks-enhanced-journal.js" });
   for (const callback of hooks.get("setup") ?? []) await callback();
 

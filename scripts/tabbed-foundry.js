@@ -183,10 +183,8 @@ function getSidebarTabName(record) {
 
   const liveMatches = getOpenApplications().filter(app =>
     app instanceof ApplicationV2 &&
-    app.isPopout === true &&
     app.constructor?.name === className &&
     typeof app.tabName === "string" &&
-    typeof CONFIG.ui?.[app.tabName] === "function" &&
     typeof app.renderPopout === "function"
   );
   const names = [...new Set(liveMatches.map(app => app.tabName))];
@@ -200,7 +198,6 @@ async function reopenSidebarTab(record) {
 
   const sidebar = ui?.sidebar;
   const TabClass = CONFIG.ui?.[tabName];
-  if (typeof TabClass !== "function") return null;
 
   // tabName is unique in CONFIG.ui and remains stable when another module
   // replaces the implementation class. The pop-out's current class name
@@ -239,7 +236,7 @@ async function reopenSidebarTab(record) {
     return null;
   }
 
-  if (!tab) {
+  if (!tab && typeof TabClass === "function") {
     try {
       tab = new TabClass();
     } catch (error) {
@@ -1187,9 +1184,7 @@ class TabbedFoundryHost extends HandlebarsApplication {
     const apps = getOpenApplications().filter(app => app instanceof ApplicationV2 && app !== this);
     const isDirectoryPopout = ["ActorDirectory", "PlaylistDirectory"].includes(record.className);
     const savedSidebarTabName = getSidebarTabName(record);
-    const isRegisteredSidebarPopout =
-      typeof savedSidebarTabName === "string" &&
-      typeof CONFIG.ui?.[savedSidebarTabName] === "function";
+    const isRegisteredSidebarPopout = typeof savedSidebarTabName === "string" && Boolean(savedSidebarTabName);
     const candidates = isRegisteredSidebarPopout
       ? apps.filter(app => app.isPopout === true && app.tabName === savedSidebarTabName)
       : isDirectoryPopout

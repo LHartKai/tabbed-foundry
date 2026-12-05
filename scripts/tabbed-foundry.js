@@ -235,10 +235,10 @@ async function reopenSidebarTab(record) {
     try {
       tab = new TabClass();
     } catch (error) {
-        console.warn(
-          "[" + MODULE_ID + "] Não foi possível instanciar a aba nativa " + tabName + ".",
-          error
-        );
+      console.warn(
+        "[" + MODULE_ID + "] Não foi possível instanciar a aba nativa " + tabName + ".",
+        error
+      );
       return null;
     }
   }

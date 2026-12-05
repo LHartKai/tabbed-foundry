@@ -2837,7 +2837,7 @@ async function getOrCreateHost() {
 }
 
 async function captureApplication(app, options, nativeDetach) {
-  // The core Sidebar and its tab applications belong to Foundry's workspace.
+  // Core Foundry UI applications belong to the native workspace.
   if (isNativeFoundryUIApplication(app)) return nativeDetach();
   if (pendingCaptures.has(app)) return pendingCaptures.get(app);
 
@@ -2988,7 +2988,7 @@ Hooks.once("init", () => {
     default: null
   });
 
-  game[Symbol.for("tabbed-foundry.is-native-sidebar-application")] = isNativeFoundryUIApplication;
+  game[Symbol.for("tabbed-foundry.is-native-foundry-ui-application")] = isNativeFoundryUIApplication;
   installDetachInterceptor();
   installAttachInterceptor();
   Hooks.on("renderApplicationV2", (app) => {

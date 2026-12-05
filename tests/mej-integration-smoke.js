@@ -239,6 +239,26 @@ async function boot({
   assert.equal(enhancedJournal.lastOpenedDocument.id, "tabbed-navigation",
     "the awaited Tabbed navigation completes last and owns the active MEJ destination");
 
+  // Static MEJ.openJournalEntry() calls journal.open() without awaiting it.
+  // When the resulting Journal sheet reaches Tabbed's router, it must await
+  // the existing in-flight open instead of invoking open() a second time.
+  const duplicatedTarget = {
+    id: "same-entry-page",
+    uuid: "JournalEntry.same-entry",
+    documentName: "JournalEntry"
+  };
+  const firstDuplicateRequest = enhancedJournal.open(duplicatedTarget);
+  const pendingLookup = enhancedJournal[Symbol.for("tabbed-foundry.mej-pending-navigation")];
+  assert.equal(typeof pendingLookup, "function");
+  assert.equal(pendingLookup(duplicatedTarget), firstDuplicateRequest,
+    "Tabbed can find and await MEJ's already-running Journal navigation");
+  const secondDuplicateRequest = enhancedJournal.open(duplicatedTarget);
+  assert.equal(secondDuplicateRequest, firstDuplicateRequest,
+    "repeated requests for the same in-flight JournalEntry share one Promise");
+  await secondDuplicateRequest;
+  assert.deepEqual(openOrder.slice(-1), ["same-entry-page"],
+    "MEJ open() is called only once for the same pending JournalEntry");
+
   // The page style hook is installed only for MEJ subsheets.
   const pageHook = (env.hooks.get("renderJournalPageSheet") ?? [])[0];
   assert.equal(typeof pageHook, "function");

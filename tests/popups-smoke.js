@@ -43,6 +43,11 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
       return this;
     }
   }
+  class AbstractSidebarTab extends ApplicationV2 {}
+  class PlaceableTab extends ApplicationV2 {}
+  class TokenTab extends PlaceableTab {}
+  class RegionTab extends PlaceableTab {}
+
   class DialogV2 extends ApplicationV2 {
     static async confirm(options = {}) {
       const dialog = new DialogV2();
@@ -272,10 +277,15 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
   };
   const context = {
     foundry: {
-      applications: { api: { ApplicationV2, DialogV2 }, ux: { ContextMenu } },
+      applications: {
+        api: { ApplicationV2, DialogV2 },
+        sidebar: { AbstractSidebarTab, tabs: { PlaceableTab, TokenTab, RegionTab } },
+        ux: { ContextMenu }
+      },
       appv1: { api: { Application: ApplicationV1 } }
     },
     document: doc,
+    CONFIG: { ui: {} },
     ui: { sidebar: null, activeWindow: null },
     game: {
       modules: {
@@ -366,6 +376,26 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
   assert.equal(host.children.get(confirmation.id), confirmation);
   assert.equal(confirmation.element.classList.contains("tabbed-foundry-popup"), true);
   assert.equal(confirmation.renderOptions.force, true);
+
+  // Foundry's own Sidebar tabs and placeable panels must remain native,
+  // even when the last interaction belonged to a Tabbed-managed application.
+  const nativePlaceables = new PlaceableTab();
+  nativePlaceables.id = "native-placeables-tab";
+  nativePlaceables.element = makeElement(doc);
+  let nativePlaceablesRenderCalls = 0;
+  const nativePlaceablesResult = await renderRegistration.fn.call(
+    nativePlaceables,
+    async function () {
+      nativePlaceablesRenderCalls += 1;
+      this.rendered = true;
+      return this;
+    },
+    {}
+  );
+  assert.equal(nativePlaceablesResult, nativePlaceables);
+  assert.equal(nativePlaceablesRenderCalls, 1);
+  assert.equal(nativePlaceables.parent, null,
+    "PlaceableTab stays in Foundry's own Sidebar instead of being adopted into Tabbed");
 
   // Exercise the real static helper shape used by Foundry modules, rather
   // than testing only direct construction and render().

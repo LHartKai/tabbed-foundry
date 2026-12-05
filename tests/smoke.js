@@ -252,6 +252,15 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
     "cross-window compatibility does not accept plain objects that only imitate DOM elements"
   );
 
+  // Same-realm Elements must short-circuit before any ownerDocument inspection.
+  const sameRealmElement = Object.create(env.ElementClass.prototype);
+  Object.defineProperty(sameRealmElement, "nodeType", { value: 1 });
+  Object.defineProperty(sameRealmElement, "ownerDocument", {
+    get() { throw new Error("same-realm fast path inspected ownerDocument"); }
+  });
+  assert.equal(sameRealmElement instanceof env.ElementClass, true,
+    "ordinary native Element checks use the original instanceof fast path");
+
   await crossRealmHost.close();
   assert.equal(
     detachedButton instanceof env.ElementClass,
@@ -758,6 +767,17 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
   const otherParentApp = makeApp({ parent: {} });
   assert.equal(await nativeCall(otherParentApp, { source: "other-parent" }), "native-detach");
   assert.equal(otherParentApp.nativeCalls, 1);
+
+  // The native root Sidebar must not be auto-grouped, even before it has a windowId.
+  const nativeSidebar = new env.ApplicationV2();
+  nativeSidebar.id = "native-root-sidebar";
+  nativeSidebar.window.windowId = null;
+  env.context.ui.sidebar = nativeSidebar;
+  assert.equal(await nativeCall(nativeSidebar, { source: "native-sidebar" }), "native-detach");
+  assert.equal(nativeSidebar.nativeCalls, 1,
+    "the native root Sidebar keeps Foundry's own detach behavior");
+  assert.equal(nativeSidebar.parent, null,
+    "the native root Sidebar is never adopted into a Tabbed host");
 
   // A missing/inactive libWrapper must fail closed: no wrapper and no prototype edit.
   const noLibrary = await boot({ libWrapperActive: false });

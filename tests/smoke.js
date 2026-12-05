@@ -226,6 +226,15 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
   assert.equal(restoredCombatPopout.tabName, "combat");
   assert.equal(restoredCombatPopout.isPopout, true);
 
+  // The OP2 tracker intentionally subclasses the registered native CombatTracker.
+  class ParanormalActionCombatTracker extends CombatTracker {}
+  env.context.CONFIG.ui.combat = ParanormalActionCombatTracker;
+  assert.equal(
+    env.context.getSidebarTabName({ className: "CombatTracker", id: "combat" }),
+    "combat",
+    "a CONFIG.ui.combat subclass retains the native combat sidebar identity"
+  );
+
   const combatMacroClone = await env.context.reopenSessionApplication({
     id: "combat-popout",
     className: "CombatTracker",

@@ -1,4 +1,6 @@
 name: Validate Tabbed Foundry
+# Validate cross-document ownership and legacy ApplicationV1 routing.
+# Ownership router regression suite covers nested third-party apps and composite-owner changes between tab interactions.
 
 on:
   pull_request:
@@ -12,6 +14,10 @@ on:
       - perf/batch-layout-geometry-reads
       - perf/reduce-redundant-layout-writes
       - perf/incremental-tab-activation
+      - perf/smooth-close-and-coalesced-cleanup
+      - fix/applicationv2-popups-in-tabbed
+      - restore/7d0c840
+      - fix/ownership-based-interface-routing
 
 permissions:
   contents: read

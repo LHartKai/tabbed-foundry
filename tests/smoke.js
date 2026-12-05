@@ -67,6 +67,8 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
     }
     async close() {
       this.rendered = false;
+      if (this.parent?.children?.get(this.id) === this) this.parent.children.delete(this.id);
+      this.parent = null;
       for (const callback of this._eventListeners.get("close") ?? []) callback();
       return this;
     }
@@ -98,6 +100,13 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
     }
   }
 
+  class AbstractSidebarTab extends ApplicationV2 {}
+  class PlaceableTab extends ApplicationV2 {}
+  class TokenTab extends PlaceableTab {}
+  class RegionTab extends PlaceableTab {}
+  class SceneControls extends ApplicationV2 {}
+  class PlaylistDirectory extends AbstractSidebarTab {}
+
   const nativeDetachMethod = ApplicationV2.prototype.detachWindow;
   const libWrapper = {
     register(packageId, target, fn, type) {
@@ -119,6 +128,10 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
         api: {
           ApplicationV2,
           HandlebarsApplicationMixin: Base => Base
+        },
+        sidebar: {
+          AbstractSidebarTab,
+          tabs: { PlaceableTab, TokenTab, RegionTab }
         }
       }
     },
@@ -161,6 +174,7 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
     CONST: { DOCUMENT_OWNERSHIP_LEVELS: { NONE: 0, OWNER: 3 } },
     ui: { sidebar: null, notifications: { warn() {}, error() {}, info() {} } },
     console,
+    Element: class Element {},
     setTimeout,
     clearTimeout,
     WeakMap,
@@ -176,6 +190,13 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
   return {
     context,
     ApplicationV2,
+    AbstractSidebarTab,
+    PlaceableTab,
+    TokenTab,
+    RegionTab,
+    SceneControls,
+    PlaylistDirectory,
+    ElementClass: context.Element,
     nativeDetachMethod,
     settings,
     registrations,
@@ -193,6 +214,78 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
   // The wrapper must be registered through libWrapper without replacing the
   // ApplicationV2 prototype method directly.
   const env = await boot();
+
+  // The host must bind its exact current Document into the popup router after
+  // detachment, rather than relying solely on Electron windowId lookup.
+  const hostDocument = { URL: "file:///tabbed-host-test" };
+  const binderCalls = [];
+  env.context.game[Symbol.for("tabbed-foundry.bind-host-document")] = (host, doc) => {
+    binderCalls.push({ host, doc });
+    return true;
+  };
+  const bindingHost = vm.runInNewContext(
+    "new TabbedFoundryHost({}, { persistLayout: false })",
+    env.context
+  );
+  bindingHost.rendered = true;
+  bindingHost.element = { ownerDocument: hostDocument };
+  bindingHost._setupLayoutObservers = () => {};
+  bindingHost._scheduleLayout = () => {};
+  bindingHost._removeLayoutObservers = () => {};
+  bindingHost._closeTabContextMenu = () => {};
+  bindingHost._finishDragSession = () => {};
+  bindingHost._stopDividerResize = () => {};
+  await bindingHost.ensureDetachedWindow();
+  assert.equal(binderCalls.length, 1,
+    "ensureDetachedWindow explicitly binds the host Document after it is detached");
+  assert.equal(binderCalls[0].host, bindingHost);
+  assert.equal(binderCalls[0].doc, hostDocument);
+  await bindingHost.close();
+
+  // Third-party handlers execute in the main JS realm while their DOM nodes
+  // can belong to the detached Tabbed BrowserWindow. Their Element checks must
+  // recognize genuine cross-window elements only while a Tabbed host exists.
+  const crossRealmHost = vm.runInNewContext(
+    "new TabbedFoundryHost({}, { persistLayout: false })",
+    env.context
+  );
+  class DetachedWindowElement {}
+  const detachedButton = Object.create(DetachedWindowElement.prototype);
+  detachedButton.nodeType = 1;
+  detachedButton.ownerDocument = {
+    defaultView: { Element: DetachedWindowElement }
+  };
+  assert.equal(
+    detachedButton instanceof env.ElementClass,
+    true,
+    "Element instanceof accepts genuine elements from a detached Tabbed window"
+  );
+
+  const forgedElement = {
+    nodeType: 1,
+    ownerDocument: { defaultView: { Element: class ForeignElement {} } }
+  };
+  assert.equal(
+    forgedElement instanceof env.ElementClass,
+    false,
+    "cross-window compatibility does not accept plain objects that only imitate DOM elements"
+  );
+
+  // Same-realm Elements must short-circuit before any ownerDocument inspection.
+  const sameRealmElement = Object.create(env.ElementClass.prototype);
+  Object.defineProperty(sameRealmElement, "nodeType", { value: 1 });
+  Object.defineProperty(sameRealmElement, "ownerDocument", {
+    get() { throw new Error("same-realm fast path inspected ownerDocument"); }
+  });
+  assert.equal(sameRealmElement instanceof env.ElementClass, true,
+    "ordinary native Element checks use the original instanceof fast path");
+
+  await crossRealmHost.close();
+  assert.equal(
+    detachedButton instanceof env.ElementClass,
+    false,
+    "native Element instanceof behaviour is restored after the final Tabbed host closes"
+  );
 
   const enumeratedApp = new env.ApplicationV2();
   assert.ok(
@@ -689,10 +782,76 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
   assert.equal(await nativeCall(alreadyDetachedApp, { source: "already-detached" }), "native-detach");
   assert.equal(alreadyDetachedApp.nativeCalls, 1);
 
-  // Apps owned by another ApplicationV2 parent are not stolen by Tabbed Foundry.
-  const otherParentApp = makeApp({ parent: {} });
-  assert.equal(await nativeCall(otherParentApp, { source: "other-parent" }), "native-detach");
-  assert.equal(otherParentApp.nativeCalls, 1);
+  // An explicit detach from another ApplicationV2 parent is still captured.
+  // The new host becomes the parent and the old parent's stale child entry is removed.
+  const otherParentApp = new env.ApplicationV2({ id: "explicit-detach-from-other-parent" });
+  otherParentApp.window.windowId = null;
+  const unrelatedParent = {
+    id: "unrelated-application-parent",
+    children: new Map([[otherParentApp.id, otherParentApp]])
+  };
+  otherParentApp.parent = unrelatedParent;
+  const explicitDetachResult = await nativeCall(otherParentApp, { source: "explicit-detach-from-other-parent" });
+  assert.equal(explicitDetachResult, otherParentApp);
+  assert.equal(otherParentApp.nativeCalls, undefined,
+    "explicitly detached child apps do not fall back to native detach");
+  assert.equal(otherParentApp.parent?.constructor?.name, "TabbedFoundryHost");
+  assert.equal(unrelatedParent.children.has(otherParentApp.id), false,
+    "the previous parent no longer retains a stale child reference");
+  const detachDiagnostics = env.context.game[Symbol.for("tabbed-foundry.get-detach-diagnostics")]();
+  assert.equal(detachDiagnostics.last.decision, "tabbed");
+  assert.equal(detachDiagnostics.last.reason, "captured-by-tabbed");
+  const explicitDetachHost = otherParentApp.parent;
+  await explicitDetachHost.close();
+  assert.equal(otherParentApp.rendered, false,
+    "the test closes the temporary host so later session-count assertions remain isolated");
+
+  // The root Sidebar is structural workspace UI and remains native.
+  const nativeSidebar = new env.ApplicationV2();
+  nativeSidebar.id = "native-root-sidebar";
+  nativeSidebar.window.windowId = null;
+  env.context.ui.sidebar = nativeSidebar;
+  assert.equal(await nativeCall(nativeSidebar, { source: "native-sidebar" }), "native-detach");
+  assert.equal(nativeSidebar.nativeCalls, 1,
+    "the native root Sidebar keeps Foundry's own detach behavior");
+  assert.equal(nativeSidebar.parent, null,
+    "the native root Sidebar is never adopted into a Tabbed host");
+
+  // Explicit detach is user intent. Native Foundry directories, Sidebar tabs,
+  // placeable panels, and CONFIG.ui applications must all be captured.
+  async function assertExplicitCoreDetachCaptured(app, source) {
+    app.window.windowId = null;
+    const result = await nativeCall(app, { source });
+    assert.equal(result, app, source + ": explicitly detached native applications are captured");
+    assert.equal(app.nativeCalls, undefined, source + ": native detach is not called");
+    const capturedHost = app.parent;
+    assert.equal(capturedHost?.constructor?.name, "TabbedFoundryHost",
+      source + ": the Tabbed host becomes the application parent");
+    await capturedHost.close();
+    assert.equal(app.rendered, false, source + ": cleanup closes the captured test application");
+  }
+
+  const nativeTokenTab = new env.TokenTab();
+  await assertExplicitCoreDetachCaptured(nativeTokenTab, "native-token-tab");
+
+  const nativeRegionTab = new env.RegionTab();
+  await assertExplicitCoreDetachCaptured(nativeRegionTab, "native-region-tab");
+
+  const nativeDirectory = new env.AbstractSidebarTab();
+  await assertExplicitCoreDetachCaptured(nativeDirectory, "native-sidebar-tab");
+
+  env.context.CONFIG.ui.playlists = env.PlaylistDirectory;
+  const playlistDirectory = new env.PlaylistDirectory({
+    id: "playlists-popout",
+    title: "Playlist Directory"
+  });
+  playlistDirectory.id = "playlists-popout";
+  playlistDirectory.title = "Playlist Directory";
+  await assertExplicitCoreDetachCaptured(playlistDirectory, "playlist-directory");
+
+  env.context.CONFIG.ui.controls = env.SceneControls;
+  const nativeSceneControls = new env.SceneControls();
+  await assertExplicitCoreDetachCaptured(nativeSceneControls, "native-scene-controls");
 
   // A missing/inactive libWrapper must fail closed: no wrapper and no prototype edit.
   const noLibrary = await boot({ libWrapperActive: false });
@@ -708,6 +867,8 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
   assert.match(source, /_enqueueTransition\(operation\)/, "state transitions are serialized");
   assert.match(source, /await existingHost\._transitionQueue/, "new captures wait for an active return transition");
   assert.match(source, /_layoutFrameView/, "animation frames are cancelled against their originating Electron view");
+  assert.doesNotMatch(source, /new view\.ResizeObserver\(\(\) => this\._scheduleLayout\(\)\)/,
+    "child ResizeObservers do not feed layout writes back into another layout pass");
   assert.match(source, /SETTING_LAYOUT_STATE/, "the workspace layout has a persistent client setting");
   assert.match(source, /game\.settings\.set\(MODULE_ID, SETTING_LAYOUT_STATE, snapshot\)/, "layout changes are saved as they happen");
   assert.match(source, /async restorePersistedLayout\(snapshot = undefined, \{ cloneApplications = false \} = \{\}\)/, "saved settings and explicit macro snapshots use the same layout restoration path");
@@ -885,8 +1046,6 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
       this.changedTabs.push({ tab, group, options });
     }
   }
-  env.context.CONFIG.ui.macroSessionTab = MacroSessionTab;
-
   const originalTab = new MacroSessionTab({
     id: "original-macro-session-tab",
     uniqueId: "macroSessionTab"
@@ -1425,6 +1584,514 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
   activationHost._renderWorkspace = activationBackup.renderWorkspace;
   activationHost.persistLayout = activationBackup.persistLayout;
 
+
+
+  // Closing one tab in a pane with remaining tabs should preserve the live
+  // workspace DOM instead of replacing every pane and event handler.
+  const closeHost = firstMacroHost;
+  const closeBackup = {
+    element: closeHost.element,
+    tree: closeHost._layoutTree,
+    activePaneId: closeHost._activePaneId,
+    apps: closeHost._tabbedApps,
+    listeners: closeHost._childListeners,
+    positions: closeHost._originalPositions,
+    detaching: closeHost._detachingApps,
+    observed: closeHost._observedChildren,
+    resizeObserver: closeHost._childResizeObserver,
+    renderWorkspace: closeHost._renderWorkspace,
+    scheduleLayout: closeHost._scheduleLayout,
+    persistLayout: closeHost.persistLayout,
+    closeWhenEmpty: closeHost._closeWhenEmpty
+  };
+  const closingId = "closing-tab-app";
+  const remainingId = "remaining-tab-app";
+  const closePane = {
+    type: "pane",
+    id: "close-pane",
+    tabs: [closingId, remainingId],
+    activeId: closingId
+  };
+  const closingTabElement = createTabElement(closingId, true);
+  const remainingTabElement = createTabElement(remainingId, false);
+  const renderedCloseTabs = [closingTabElement, remainingTabElement];
+  closingTabElement.remove = () => {
+    const index = renderedCloseTabs.indexOf(closingTabElement);
+    if (index >= 0) renderedCloseTabs.splice(index, 1);
+  };
+  const closePaneElement = {
+    dataset: { paneId: closePane.id },
+    classList: createClassList(["active"]),
+    querySelectorAll(selector) {
+      return selector === ".tabbed-foundry-tab" ? renderedCloseTabs : [];
+    }
+  };
+  const closeWorkspace = {
+    querySelectorAll(selector) {
+      return selector === ".tabbed-foundry-pane" ? [closePaneElement] : [];
+    }
+  };
+  const makeChildElement = hidden => {
+    const attributes = new Map();
+    const classes = createClassList();
+    return {
+      classList: {
+        contains: name => classes.contains(name),
+        add: name => classes.add(name),
+        remove: name => classes.remove(name)
+      },
+      style: { removeProperty() {} },
+      hidden,
+      getAttribute(name) { return attributes.get(name) ?? null; },
+      setAttribute(name, value) { attributes.set(name, value); },
+      removeAttribute(name) { attributes.delete(name); }
+    };
+  };
+  const closingApp = { id: closingId, rendered: false, element: makeChildElement(false) };
+  const remainingApp = { id: remainingId, rendered: true, element: makeChildElement(true) };
+  closeHost.element = {
+    querySelector(selector) {
+      return selector === "[data-tabbed-workspace]" ? closeWorkspace : null;
+    }
+  };
+  closeHost._layoutTree = closePane;
+  closeHost._activePaneId = closePane.id;
+  closeHost._tabbedApps = new Map([[closingId, closingApp], [remainingId, remainingApp]]);
+  closeHost._childListeners = new Map();
+  closeHost._originalPositions = new Map();
+  closeHost._detachingApps = new Set();
+  closeHost._observedChildren = new Map();
+  closeHost._childResizeObserver = null;
+  let closeWorkspaceRenders = 0;
+  let closeLayoutSchedules = 0;
+  closeHost._renderWorkspace = () => { closeWorkspaceRenders += 1; };
+  closeHost._scheduleLayout = () => { closeLayoutSchedules += 1; };
+  closeHost.persistLayout = () => Promise.resolve();
+  closeHost._closeWhenEmpty = () => {};
+  closeHost.release(closingId, { closeWhenEmpty: false });
+  assert.equal(closeWorkspaceRenders, 0, "closing one of multiple tabs does not rebuild the workspace");
+  assert.equal(closeLayoutSchedules, 0, "an in-place tab close does not schedule redundant geometry work");
+  assert.deepEqual(closePane.tabs, [remainingId], "the closed application is removed from the pane model");
+  assert.equal(closePane.activeId, remainingId, "closing the active tab selects the remaining tab");
+  assert.deepEqual(renderedCloseTabs, [remainingTabElement], "only the closed tab element is removed");
+  assert.equal(remainingTabElement.classList.contains("active"), true, "the remaining tab becomes active immediately");
+  assert.equal(remainingTabElement.button.getAttribute("aria-pressed"), "true");
+  assert.equal(remainingApp.element.hidden, false, "the remaining application becomes visible immediately");
+
+  closeHost.element = closeBackup.element;
+  closeHost._layoutTree = closeBackup.tree;
+  closeHost._activePaneId = closeBackup.activePaneId;
+  closeHost._tabbedApps = closeBackup.apps;
+  closeHost._childListeners = closeBackup.listeners;
+  closeHost._originalPositions = closeBackup.positions;
+  closeHost._detachingApps = closeBackup.detaching;
+  closeHost._observedChildren = closeBackup.observed;
+  closeHost._childResizeObserver = closeBackup.resizeObserver;
+  closeHost._renderWorkspace = closeBackup.renderWorkspace;
+  closeHost._scheduleLayout = closeBackup.scheduleLayout;
+  closeHost.persistLayout = closeBackup.persistLayout;
+  closeHost._closeWhenEmpty = closeBackup.closeWhenEmpty;
+
+  // Rapid layout updates are coalesced to the newest snapshot. A forced flush
+  // (used by the host close lifecycle) writes immediately and resolves waiters.
+  const persistHost = activationHost;
+  const persistBackup = {
+    persistEnabled: persistHost._persistLayoutToSettings,
+    restoring: persistHost._restoringLayout,
+    serialize: persistHost._serializeLayout,
+    queue: persistHost._persistQueue,
+    pending: persistHost._pendingPersistSnapshot,
+    timer: persistHost._persistTimer,
+    waiters: persistHost._persistWaiters
+  };
+  const originalSettingsSet = env.context.game.settings.set;
+  const persistedSnapshots = [];
+  env.context.game.settings.set = async (namespace, key, value) => {
+    if (namespace === "tabbed-foundry" && key === "layoutState") persistedSnapshots.push(value);
+    return originalSettingsSet(namespace, key, value);
+  };
+  let snapshotSequence = 0;
+  let serializeCalls = 0;
+  persistHost._persistLayoutToSettings = true;
+  persistHost._restoringLayout = false;
+  persistHost._persistQueue = Promise.resolve();
+  persistHost._pendingPersistSnapshot = null;
+  persistHost._persistTimer = null;
+  persistHost._persistWaiters = [];
+  persistHost._serializeLayout = () => {
+    serializeCalls += 1;
+    return { version: 1, sequence: ++snapshotSequence };
+  };
+  const firstPersist = persistHost.persistLayout();
+  const secondPersist = persistHost.persistLayout();
+  const thirdPersist = persistHost.persistLayout();
+  await Promise.all([firstPersist, secondPersist, thirdPersist]);
+  assert.equal(persistedSnapshots.length, 1, "three rapid persistence requests write only once");
+  assert.equal(serializeCalls, 1, "three rapid requests serialize the layout only once");
+  assert.equal(persistedSnapshots[0].sequence, 1, "the coalesced write snapshots the latest layout once");
+
+  const queuedPersist = persistHost.persistLayout();
+  const flushedPersist = persistHost.persistLayout({ flush: true });
+  await Promise.all([queuedPersist, flushedPersist]);
+  assert.equal(persistedSnapshots.length, 2, "a forced flush writes the pending snapshot immediately");
+  assert.equal(serializeCalls, 2, "a forced flush serializes once, without an earlier timer serialization");
+  assert.equal(persistedSnapshots[1].sequence, 2, "the forced flush persists the newest snapshot");
+  persistHost._persistLayoutToSettings = false;
+  await persistHost.persistLayout({ flush: true });
+  assert.equal(persistedSnapshots.length, 2, "disabled persistence does not write settings");
+  env.context.game.settings.set = originalSettingsSet;
+  persistHost._persistLayoutToSettings = persistBackup.persistEnabled;
+  persistHost._restoringLayout = persistBackup.restoring;
+  persistHost._serializeLayout = persistBackup.serialize;
+  persistHost._persistQueue = persistBackup.queue;
+  persistHost._pendingPersistSnapshot = persistBackup.pending;
+  persistHost._persistTimer = persistBackup.timer;
+  persistHost._persistWaiters = persistBackup.waiters;
+
+  // A DataTransfer object is enumerated only once during dragover. Drop-time
+  // validation is fresh, so cached candidates cannot become stale approvals.
+  const dragHost = firstMacroHost;
+  const dragCandidate = new env.ApplicationV2();
+  dragCandidate.id = "drag-cache-candidate";
+  let dragLookups = 0;
+  const originalFindApplicationById = env.context.findApplicationById;
+  env.context.findApplicationById = id => {
+    dragLookups += 1;
+    return id === dragCandidate.id ? dragCandidate : null;
+  };
+  const dragEvent = { dataTransfer: {} };
+  assert.equal(dragHost._canAcceptDraggedApplication(dragCandidate.id, dragEvent), true);
+  assert.equal(dragHost._canAcceptDraggedApplication(dragCandidate.id, dragEvent), true);
+  assert.equal(dragLookups, 1, "repeated dragover checks reuse the lookup for one drag");
+  assert.equal(dragHost._canAcceptDraggedApplication(dragCandidate.id, dragEvent, { fresh: true }), true);
+  assert.equal(dragLookups, 2, "drop validation performs a fresh application lookup");
+  env.context.findApplicationById = originalFindApplicationById;
+
+  // Removing the only tab from the root pane must not force a synchronous
+  // geometry read. The empty host can close on the following task, while the
+  // safe workspace rebuild path schedules layout for the next animation frame.
+  const structuralCloseHost = firstMacroHost;
+  const structuralBackup = {
+    element: structuralCloseHost.element,
+    tree: structuralCloseHost._layoutTree,
+    activePaneId: structuralCloseHost._activePaneId,
+    apps: structuralCloseHost._tabbedApps,
+    listeners: structuralCloseHost._childListeners,
+    positions: structuralCloseHost._originalPositions,
+    detaching: structuralCloseHost._detachingApps,
+    observed: structuralCloseHost._observedChildren,
+    resizeObserver: structuralCloseHost._childResizeObserver,
+    renderWorkspace: structuralCloseHost._renderWorkspace,
+    scheduleLayout: structuralCloseHost._scheduleLayout,
+    persistLayout: structuralCloseHost.persistLayout,
+    closeWhenEmpty: structuralCloseHost._closeWhenEmpty
+  };
+  const singleCloseId = "single-tab-to-close";
+  const singleClosePane = {
+    type: "pane",
+    id: "single-close-pane",
+    tabs: [singleCloseId],
+    activeId: singleCloseId
+  };
+  const singleCloseApp = {
+    id: singleCloseId,
+    rendered: false,
+    element: makeChildElement(false)
+  };
+  structuralCloseHost.element = {};
+  structuralCloseHost._layoutTree = singleClosePane;
+  structuralCloseHost._activePaneId = singleClosePane.id;
+  structuralCloseHost._tabbedApps = new Map([[singleCloseId, singleCloseApp]]);
+  structuralCloseHost._childListeners = new Map();
+  structuralCloseHost._originalPositions = new Map();
+  structuralCloseHost._detachingApps = new Set();
+  structuralCloseHost._observedChildren = new Map();
+  structuralCloseHost._childResizeObserver = null;
+  let structuralRenderOptions = null;
+  structuralCloseHost._renderWorkspace = options => { structuralRenderOptions = options; };
+  structuralCloseHost._scheduleLayout = () => {};
+  structuralCloseHost.persistLayout = () => Promise.resolve();
+  structuralCloseHost._closeWhenEmpty = () => {};
+  structuralCloseHost.release(singleCloseId, { closeWhenEmpty: false });
+  assert.equal(
+    structuralRenderOptions?.immediateLayout,
+    undefined,
+    "closing the only root tab does not synchronously remeasure the workspace"
+  );
+  // Closing the only tab in one side of a split promotes the surviving
+  // subtree in place. It must not replace the workspace or rebuild listeners.
+  const splitCloseHost = firstMacroHost;
+  const splitBackup = {
+    element: splitCloseHost.element,
+    tree: splitCloseHost._layoutTree,
+    activePaneId: splitCloseHost._activePaneId,
+    apps: splitCloseHost._tabbedApps,
+    listeners: splitCloseHost._childListeners,
+    positions: splitCloseHost._originalPositions,
+    detaching: splitCloseHost._detachingApps,
+    observed: splitCloseHost._observedChildren,
+    resizeObserver: splitCloseHost._childResizeObserver,
+    paneContentElements: splitCloseHost._paneContentElements,
+    renderWorkspace: splitCloseHost._renderWorkspace,
+    scheduleLayout: splitCloseHost._scheduleLayout,
+    persistLayout: splitCloseHost.persistLayout,
+    closeWhenEmpty: splitCloseHost._closeWhenEmpty,
+    updateActivation: splitCloseHost._updateWorkspaceActivation
+  };
+  const splitClosingId = "split-pane-closing-app";
+  const splitRemainingId = "split-pane-remaining-app";
+  const splitClosingPane = {
+    type: "pane",
+    id: "split-pane-closing",
+    tabs: [splitClosingId],
+    activeId: splitClosingId
+  };
+  const splitRemainingPane = {
+    type: "pane",
+    id: "split-pane-remaining",
+    tabs: [splitRemainingId],
+    activeId: splitRemainingId
+  };
+  const splitTree = {
+    type: "split",
+    id: "split-close-root",
+    direction: "horizontal",
+    ratio: 0.5,
+    first: splitClosingPane,
+    second: splitRemainingPane
+  };
+  const splitClosingPaneElement = {
+    dataset: { paneId: splitClosingPane.id },
+    parentElement: null
+  };
+  const splitRemainingPaneElement = {
+    dataset: { paneId: splitRemainingPane.id },
+    parentElement: null
+  };
+  const splitClass = createClassList(["tabbed-foundry-split"]);
+  let promotedSplitSubtree = null;
+  const splitFirstWrapper = {
+    classList: createClassList(["tabbed-foundry-split-child"]),
+    firstElementChild: splitClosingPaneElement
+  };
+  const splitSecondWrapper = {
+    classList: createClassList(["tabbed-foundry-split-child"]),
+    firstElementChild: splitRemainingPaneElement
+  };
+  const splitElement = {
+    classList: splitClass,
+    children: [splitFirstWrapper, {}, splitSecondWrapper],
+    replaceWith(node) { promotedSplitSubtree = node; }
+  };
+  splitFirstWrapper.parentElement = splitElement;
+  splitSecondWrapper.parentElement = splitElement;
+  splitClosingPaneElement.parentElement = splitFirstWrapper;
+  splitRemainingPaneElement.parentElement = splitSecondWrapper;
+  const splitWorkspace = {
+    querySelectorAll(selector) {
+      if (selector !== ".tabbed-foundry-pane") return [];
+      return [splitClosingPaneElement, splitRemainingPaneElement];
+    }
+  };
+  const splitClosingApp = {
+    id: splitClosingId,
+    rendered: false,
+    element: makeChildElement(false)
+  };
+  const splitRemainingApp = {
+    id: splitRemainingId,
+    rendered: true,
+    element: makeChildElement(true)
+  };
+  let splitWorkspaceRenders = 0;
+  let splitLayoutSchedules = 0;
+  splitCloseHost.element = {
+    querySelector(selector) {
+      return selector === "[data-tabbed-workspace]" ? splitWorkspace : null;
+    }
+  };
+  splitCloseHost._layoutTree = splitTree;
+  splitCloseHost._activePaneId = splitClosingPane.id;
+  splitCloseHost._tabbedApps = new Map([
+    [splitClosingId, splitClosingApp],
+    [splitRemainingId, splitRemainingApp]
+  ]);
+  splitCloseHost._childListeners = new Map();
+  splitCloseHost._originalPositions = new Map();
+  splitCloseHost._detachingApps = new Set();
+  splitCloseHost._observedChildren = new Map();
+  splitCloseHost._childResizeObserver = null;
+  splitCloseHost._paneContentElements = new Map([
+    [splitClosingPane.id, {}],
+    [splitRemainingPane.id, {}]
+  ]);
+  splitCloseHost._renderWorkspace = () => { splitWorkspaceRenders += 1; };
+  splitCloseHost._scheduleLayout = () => { splitLayoutSchedules += 1; };
+  splitCloseHost._updateWorkspaceActivation = () => true;
+  splitCloseHost.persistLayout = () => Promise.resolve();
+  splitCloseHost._closeWhenEmpty = () => {};
+  splitCloseHost.release(splitClosingId, { closeWhenEmpty: false });
+  assert.equal(splitWorkspaceRenders, 0, "closing a single-tab split pane does not rebuild the workspace");
+  assert.equal(splitLayoutSchedules, 1, "the surviving subtree is measured on the next animation frame");
+  assert.equal(promotedSplitSubtree, splitRemainingPaneElement, "the surviving split subtree is promoted without being recreated");
+  assert.equal(splitCloseHost._layoutTree, splitRemainingPane, "the layout tree collapses to the surviving pane");
+  assert.equal(splitCloseHost._activePaneId, splitRemainingPane.id, "the surviving pane becomes active");
+  assert.equal(splitCloseHost._paneContentElements.has(splitClosingPane.id), false, "the removed pane's geometry reference is discarded");
+  assert.equal(splitCloseHost._paneContentElements.has(splitRemainingPane.id), true, "the surviving pane keeps its live geometry reference");
+
+  splitCloseHost.element = splitBackup.element;
+  splitCloseHost._layoutTree = splitBackup.tree;
+  splitCloseHost._activePaneId = splitBackup.activePaneId;
+  splitCloseHost._tabbedApps = splitBackup.apps;
+  splitCloseHost._childListeners = splitBackup.listeners;
+  splitCloseHost._originalPositions = splitBackup.positions;
+  splitCloseHost._detachingApps = splitBackup.detaching;
+  splitCloseHost._observedChildren = splitBackup.observed;
+  splitCloseHost._childResizeObserver = splitBackup.resizeObserver;
+  splitCloseHost._paneContentElements = splitBackup.paneContentElements;
+  splitCloseHost._renderWorkspace = splitBackup.renderWorkspace;
+  splitCloseHost._scheduleLayout = splitBackup.scheduleLayout;
+  splitCloseHost.persistLayout = splitBackup.persistLayout;
+  splitCloseHost._closeWhenEmpty = splitBackup.closeWhenEmpty;
+  splitCloseHost._updateWorkspaceActivation = splitBackup.updateActivation;
+
+  structuralCloseHost.element = structuralBackup.element;
+  structuralCloseHost._layoutTree = structuralBackup.tree;
+  structuralCloseHost._activePaneId = structuralBackup.activePaneId;
+  structuralCloseHost._tabbedApps = structuralBackup.apps;
+  structuralCloseHost._childListeners = structuralBackup.listeners;
+  structuralCloseHost._originalPositions = structuralBackup.positions;
+  structuralCloseHost._detachingApps = structuralBackup.detaching;
+  structuralCloseHost._observedChildren = structuralBackup.observed;
+  structuralCloseHost._childResizeObserver = structuralBackup.resizeObserver;
+  structuralCloseHost._renderWorkspace = structuralBackup.renderWorkspace;
+  structuralCloseHost._scheduleLayout = structuralBackup.scheduleLayout;
+  structuralCloseHost.persistLayout = structuralBackup.persistLayout;
+  structuralCloseHost._closeWhenEmpty = structuralBackup.closeWhenEmpty;
+
+  // Closing a tab removes its visual tab immediately, without waiting for the
+  // ApplicationV2 close Promise (which may await module hooks or document work).
+  const responsiveCloseHost = vm.runInNewContext(
+    "new TabbedFoundryHost({}, { persistLayout: false })",
+    env.context
+  );
+  responsiveCloseHost.rendered = true;
+  const responsiveApp = new env.ApplicationV2({ id: "responsive-close-app" });
+  responsiveApp.rendered = true;
+  responsiveApp.element = makeChildElement(false);
+  responsiveApp.position = { width: 400, height: 300 };
+  responsiveApp.parent = responsiveCloseHost;
+  responsiveCloseHost.children.set(responsiveApp.id, responsiveApp);
+  const responsivePane = {
+    type: "pane",
+    id: "responsive-close-pane",
+    tabs: [responsiveApp.id],
+    activeId: responsiveApp.id
+  };
+  responsiveCloseHost._layoutTree = responsivePane;
+  responsiveCloseHost._activePaneId = responsivePane.id;
+  responsiveCloseHost._tabbedApps = new Map([[responsiveApp.id, responsiveApp]]);
+  responsiveCloseHost._childListeners = new Map();
+  responsiveCloseHost._originalPositions = new Map();
+  responsiveCloseHost._detachingApps = new Set();
+  responsiveCloseHost._renderWorkspace = () => {};
+  responsiveCloseHost.persistLayout = () => Promise.resolve();
+  let finishResponsiveClose;
+  let responsiveCloseStarted = false;
+  responsiveApp.close = () => {
+    responsiveCloseStarted = true;
+    return new Promise(resolve => {
+      finishResponsiveClose = () => {
+        responsiveApp.rendered = false;
+        if (responsiveApp.parent?.children?.get(responsiveApp.id) === responsiveApp) {
+          responsiveApp.parent.children.delete(responsiveApp.id);
+        }
+        responsiveApp.parent = null;
+        resolve(responsiveApp);
+      };
+    });
+  };
+  const responsiveClosePromise = responsiveCloseHost._closeTabApplication(responsiveApp);
+  assert.equal(responsiveCloseHost._tabbedApps.has(responsiveApp.id), false,
+    "the tab is removed from the layout synchronously when its close button is clicked");
+  assert.equal(responsiveCloseStarted, true,
+    "the application close begins immediately after the tab is removed");
+  assert.equal(responsiveCloseHost.rendered, true,
+    "the host remains available while the application close Promise is pending");
+  finishResponsiveClose();
+  await responsiveClosePromise;
+  assert.equal(responsiveCloseHost.rendered, false,
+    "closing the final tab closes its empty Tabbed host after the child finishes");
+
+  // Manually closing the host closes both tab applications and pop-up children,
+  // removes its session state, and clears the persisted snapshot after any
+  // in-flight settings write has settled.
+  const manualCloseHost = vm.runInNewContext(
+    "new TabbedFoundryHost({}, { persistLayout: true })",
+    env.context
+  );
+  manualCloseHost.rendered = true;
+  const manualTabApp = new env.ApplicationV2({ id: "manual-close-tab-app" });
+  manualTabApp.rendered = true;
+  manualTabApp.element = makeChildElement(false);
+  const manualPopupApp = new env.ApplicationV2({ id: "manual-close-popup-app" });
+  manualPopupApp.rendered = true;
+  manualPopupApp.element = makeChildElement(false);
+  const nestedPopupApp = new env.ApplicationV2({ id: "manual-close-nested-popup-app" });
+  nestedPopupApp.rendered = true;
+  nestedPopupApp.element = makeChildElement(false);
+  await manualCloseHost.renderChild(manualTabApp);
+  await manualCloseHost.renderChild(manualPopupApp);
+  await manualPopupApp.renderChild(nestedPopupApp);
+  manualCloseHost._tabbedApps.set(manualTabApp.id, manualTabApp);
+  manualCloseHost._childListeners.set(manualTabApp.id, {
+    app: manualTabApp,
+    onRender() {},
+    onPosition() {},
+    onClose() {}
+  });
+  env.settings.set("tabbed-foundry.layoutState.value", {
+    version: 1,
+    tree: { type: "pane", id: "old-session", tabs: [manualTabApp.id], activeId: manualTabApp.id },
+    activePaneId: "old-session",
+    apps: [{ id: manualTabApp.id, className: "ApplicationV2" }]
+  });
+  let cleanupHostCalled = null;
+  env.context.game[Symbol.for("tabbed-foundry.close-host-session")] = async target => {
+    cleanupHostCalled = target;
+  };
+  let resolvePendingSettings;
+  manualCloseHost._persistQueue = new Promise(resolve => {
+    resolvePendingSettings = resolve;
+  });
+  let persistenceWaiterResolved = false;
+  manualCloseHost._persistWaiters.push(() => { persistenceWaiterResolved = true; });
+  let deferredTimerRan = false;
+  manualCloseHost._persistTimer = setTimeout(() => { deferredTimerRan = true; }, 1000);
+  const manualClosePromise = manualCloseHost.close();
+  assert.equal(manualCloseHost._sessionClosing, true,
+    "manual host close marks the session as closing before asynchronous cleanup");
+  assert.equal(manualCloseHost._tabbedApps.size, 1,
+    "the tab registry remains intact until child applications have been collected");
+  resolvePendingSettings();
+  await manualClosePromise;
+  assert.equal(manualTabApp.rendered, false);
+  assert.equal(manualPopupApp.rendered, false,
+    "pop-up ApplicationV2 children are closed along with tabbed applications");
+  assert.equal(nestedPopupApp.rendered, false,
+    "nested pop-up descendants are also closed when the Tabbed session ends");
+  assert.equal(cleanupHostCalled, manualCloseHost,
+    "the popup router receives a host-session cleanup request");
+  assert.equal(manualCloseHost._tabbedApps.size, 0);
+  assert.equal(manualCloseHost.children.size, 0);
+  assert.equal(manualCloseHost._childListeners.size, 0);
+  assert.equal(env.settings.get("tabbed-foundry.layoutState.value"), null,
+    "closing the host clears the persisted session instead of reopening it after F5");
+  assert.equal(persistenceWaiterResolved, true);
+  assert.equal(manualCloseHost._persistTimer, null);
+  assert.equal(deferredTimerRan, false,
+    "a deferred layout write cannot resurrect the closed session");
+  assert.equal(manualCloseHost.rendered, false);
 
   console.log("Tabbed Foundry smoke tests passed.");
 })().catch(error => {

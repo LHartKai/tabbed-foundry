@@ -1,213 +1,1459 @@
 /**
- * Keep DialogV2 pop-ups opened from a Tabbed child inside the detached Tabbed
- * window. This intentionally does not intercept ApplicationV2#render globally.
+ * Ownership-aware routing for interfaces created from Tabbed Foundry apps.
+ *
+ * A detached Tabbed host owns the Document in which its child applications
+ * run. New ApplicationV2 instances are routed to that host even when their
+ * creator is an unknown third-party module. Application ancestry and explicit
+ * menu ownership are used before document ownership as fallbacks.
  */
 const MODULE_ID = "tabbed-foundry";
 const POPUP_CLASS = "tabbed-foundry-popup";
+const ROUTER_BUILD = "2026-12-05-core-ui-sidebar-mej-inflight-navigation-primary-focus-guard-v3";
+const MEJ_PENDING_NAVIGATION = Symbol.for("tabbed-foundry.mej-pending-navigation");
+let lastRoutingDecision = null;
 
-const DialogV2 = foundry.applications.api.DialogV2;
-const popupRenderBypass = new WeakSet();
-const boundDocuments = new WeakMap();
-const documentBindings = new Set();
-let activePopupCapture = null;
+const { ApplicationV2, DialogV2 } = foundry.applications.api;
+const ApplicationV1 = foundry.appv1?.api?.Application ?? globalThis.Application;
+const ContextMenu = foundry.applications.ux?.ContextMenu;
+
+const applicationOwners = new WeakMap();
+const applicationOriginContexts = new WeakMap();
+const modalOptionOverrides = new WeakMap();
+const localModalShields = new WeakMap();
+const legacyApplicationOwners = new WeakMap();
+const legacyApplicationsByHost = new WeakMap();
+const legacyHostCleanup = new WeakSet();
+const pendingRoutes = new WeakMap();
+const contextMenuOwners = new WeakMap();
+const contextMenuElementOwners = new WeakMap();
+const cleanedHostSessions = new WeakSet();
+const documentBindings = new WeakMap();
+const documentBindingEntries = new Set();
+const documentHosts = new WeakMap();
+const hostDocumentRefs = new WeakMap();
+const detachedWindowHosts = new Map();
+const hostDocumentCleanup = new WeakSet();
+const boundHosts = new Set();
+const interactionContexts = new WeakMap();
+let activeTabbedContext = null;
+let lastInteractionWasPrimary = false;
+let primaryDocumentBinding = null;
+
+const INTERACTION_EVENTS = [
+  "pointerdown", "pointerup", "click", "dblclick", "contextmenu",
+  "keydown", "keyup", "focusin", "submit", "change", "dragstart", "drop"
+];
+
 let popupCaptureInstalled = false;
+let contextMenuCaptureInstalled = false;
+let legacyCaptureInstalled = false;
+let legacyZIndex = 100010;
 
 function getTabbedHosts() {
   const api = game.modules.get(MODULE_ID)?.api;
   if (!api) return [];
-  const registered = Array.isArray(api.instances) ? api.instances : [];
-  const candidates = new Set(registered);
+  const candidates = new Set(Array.isArray(api.instances) ? api.instances : []);
   if (api.host) candidates.add(api.host);
-  return [...candidates].filter(candidate => candidate?.rendered);
+  return [...candidates].filter(candidate => candidate?.rendered && !candidate?._sessionClosing);
 }
 
-function findHostForApplication(app, doc) {
-  if (!app || !doc) return null;
-
-  // More than one Tabbed host can be open at once. Resolve the exact owner
-  // through the child application, not through the legacy singleton host.
-  return getTabbedHosts().find(candidate => {
-    if (candidate.element?.ownerDocument !== doc) return false;
-    return app.parent === candidate ||
-      (candidate._tabbedApps instanceof Map && [...candidate._tabbedApps.values()].includes(app));
-  }) ?? null;
+function isTabbedHost(app) {
+  return Boolean(app && getTabbedHosts().includes(app));
 }
 
-function withPopupCaptureContext(targetHost, callback) {
-  if (!targetHost) return callback();
-  const previous = activePopupCapture;
-  const capture = { host: targetHost, previous };
-  activePopupCapture = capture;
-  try {
-    // Keep the context only for the synchronous call that originated in the
-    // Tabbed child. Holding this module-global state until an async operation
-    // settles can capture unrelated dialogs opened elsewhere in Foundry.
-    return callback();
-  } finally {
-    if (activePopupCapture === capture) activePopupCapture = previous;
-  }
-}
-
-function unbindDocument(doc) {
-  const binding = boundDocuments.get(doc);
-  if (!binding) return;
-  doc.removeEventListener("click", binding.listener, true);
-  boundDocuments.delete(doc);
-  for (const entry of documentBindings) {
-    if (entry.doc === doc) {
-      documentBindings.delete(entry);
-      break;
-    }
-  }
-}
-
-function bindHostDocument(targetHost, doc) {
-  if (!targetHost || !doc) return;
-  for (const entry of [...documentBindings]) {
-    if (entry.binding.host === targetHost && entry.doc !== doc) unbindDocument(entry.doc);
-  }
-  if (boundDocuments.has(doc)) return;
-
-  const listener = (event) => {
-    const sourceApp = [...targetHost._tabbedApps.values()].find(
-      app => app?.rendered && app.element?.ownerDocument === doc && app.element?.contains?.(event.target)
-    );
-    if (!sourceApp) return;
-    const previous = activePopupCapture;
-    const capture = { host: targetHost, previous };
-    activePopupCapture = capture;
-    // Keep the marker through the current task and its promise microtasks,
-    // then clear it before a later unrelated UI interaction can reuse it.
-    const clearCapture = () => {
-      if (activePopupCapture === capture) activePopupCapture = previous;
-    };
-    if (typeof doc.defaultView?.setTimeout === "function") {
-      doc.defaultView.setTimeout(clearCapture, 0);
-    } else {
-      Promise.resolve().then(clearCapture);
-    }
-  };
-
-  doc.addEventListener("click", listener, true);
-  const binding = { host: targetHost, listener };
-  boundDocuments.set(doc, binding);
-  documentBindings.add({ doc, binding });
-}
-
-function unbindDetachedDocument(win) {
-  let doc;
-  try {
-    doc = win?.document;
-  } catch (_error) {
-    return;
-  }
-  if (doc) unbindDocument(doc);
-}
-
-function normalizeRenderOptions(options, legacyOptions) {
-  if (typeof options === "boolean") return { ...(legacyOptions ?? {}), force: options };
-  return { ...(options ?? {}), ...(legacyOptions ?? {}) };
-}
-
-function renderPopupInHost(app, targetHost, options, nativeRender) {
-  if (!(app instanceof DialogV2) || popupRenderBypass.has(app) || !targetHost?.rendered) return nativeRender();
-  if (app.parent || app.rendered) return app;
-
-  return targetHost._enqueueTransition(async () => {
-    if (app.parent || app.rendered) return app;
-    await targetHost.ensureDetachedWindow();
-    if (!targetHost.rendered) return nativeRender();
-
-    popupRenderBypass.add(app);
+function isNativeFoundryUIApplication(app) {
+  if (!app || app === globalThis.ui?.sidebar) return Boolean(app);
+  const sharedPredicate = game[Symbol.for("tabbed-foundry.is-native-foundry-ui-application")];
+  if (typeof sharedPredicate === "function") {
     try {
-      await targetHost.renderChild(app, options);
-      app.element?.classList.add(POPUP_CLASS);
-      targetHost.bringToFront();
-      return app;
-    } catch (error) {
-      app.element?.classList.remove(POPUP_CLASS);
-      throw error;
-    } finally {
-      popupRenderBypass.delete(app);
+      if (sharedPredicate(app)) return true;
+    } catch (_error) {
+      // Fall through to the native API checks below.
+    }
+  }
+
+  const sidebarAPI = foundry.applications?.sidebar;
+  const tabAPI = sidebarAPI?.tabs;
+  const classes = [
+    sidebarAPI?.AbstractSidebarTab,
+    tabAPI?.PlaceableTab,
+    ...Object.values(tabAPI ?? {}),
+    ...Object.values(CONFIG.ui ?? {})
+  ];
+  return classes.some(TabClass => {
+    if (typeof TabClass !== "function" || !TabClass.prototype) return false;
+    try {
+      return app instanceof TabClass;
+    } catch (_error) {
+      return false;
     }
   });
 }
 
-function installPopupCapture() {
-  if (!DialogV2 || !game.modules.get("lib-wrapper")?.active || typeof libWrapper === "undefined") {
-    console.warn("[" + MODULE_ID + "] DialogV2 ou libWrapper indisponível; pop-ups manterão o comportamento nativo.");
+function getManagedApplications(targetHost) {
+  const applications = new Set();
+  const pending = [
+    ...(targetHost?._tabbedApps?.values?.() ?? []),
+    ...(targetHost?.children?.values?.() ?? [])
+  ];
+
+  while (pending.length) {
+    const app = pending.pop();
+    if (!app || app === targetHost || applications.has(app)) continue;
+    applications.add(app);
+    for (const child of app.children?.values?.() ?? []) pending.push(child);
+  }
+  return applications;
+}
+
+function findHostInParentChain(app) {
+  const visited = new Set();
+  let current = app?.parent ?? null;
+  while (current && !visited.has(current)) {
+    if (isTabbedHost(current)) return current;
+    visited.add(current);
+    current = current.parent ?? null;
+  }
+  return null;
+}
+
+function getApplicationDocument(app) {
+  return app?.element?.ownerDocument ??
+    app?._element?.[0]?.ownerDocument ??
+    app?.window?.element?.ownerDocument ??
+    null;
+}
+
+function getHostForDocument(doc) {
+  if (!doc) return null;
+  const candidates = documentHosts.get(doc);
+  if (!candidates?.size) return null;
+
+  const valid = [...candidates].filter(host =>
+    host?.rendered && getTabbedHosts().includes(host)
+  );
+  if (valid.length === 1) return valid[0];
+
+  const context = interactionContexts.get(doc);
+  if (context && valid.includes(context.host)) return context.host;
+  return null;
+}
+
+function getActiveTabbedContext() {
+  const context = activeTabbedContext;
+  if (
+    !context?.host?.rendered ||
+    !getTabbedHosts().includes(context.host)
+  ) {
+    activeTabbedContext = null;
+    return null;
+  }
+  return context;
+}
+
+function getFrontApplicationOwnerContext({ preferRecentInteraction = false } = {}) {
+  // ApplicationV2.frontApp can remain pointed at a Tabbed child after the
+  // user has moved back to the main Foundry workspace. Once that primary
+  // interaction is observed, it invalidates frontApp as an ownership signal
+  // until a new interaction is captured inside a Tabbed-owned Document.
+  if (lastInteractionWasPrimary) return null;
+
+  const frontApp = ApplicationV2.frontApp ?? globalThis.ui?.activeWindow ?? null;
+  const frontHost = frontApp
+    ? (findHostInParentChain(frontApp) ?? applicationOwners.get(frontApp))
+    : null;
+  const activeContext = getActiveTabbedContext();
+
+  // A captured interaction in a different Tabbed Document is stronger evidence
+  // than a stale process-wide frontApp left behind by an Electron focus change.
+  if (preferRecentInteraction && activeContext && activeContext.host !== frontHost) {
+    const managed = getManagedApplications(activeContext.host);
+    const sourceApps = (activeContext.sourceApps ?? []).filter(app =>
+      app?.rendered && managed.has(app) &&
+      app.element?.ownerDocument === activeContext.document
+    );
+    const contextIsAnchored = sourceApps.length > 0 ||
+      getHostForDocument(activeContext.document) === activeContext.host;
+    if (contextIsAnchored) {
+      return {
+        host: activeContext.host,
+        document: activeContext.document,
+        sourceApps
+      };
+    }
+  }
+
+  if (!frontHost?.rendered || !getTabbedHosts().includes(frontHost)) return null;
+
+  // In a two-step flow (for example, MEJ -> create dialog -> new Journal),
+  // frontApp can be the intermediate dialog while the latest captured
+  // interaction context still carries the originating source. Keep both;
+  // getOriginatingApplications() will expand the recorded ancestry.
+  const sourceApps = new Set([frontApp]);
+  if (activeContext?.host === frontHost) {
+    for (const sourceApp of activeContext.sourceApps ?? []) {
+      if (sourceApp) sourceApps.add(sourceApp);
+    }
+  }
+
+  return {
+    host: frontHost,
+    document: hostDocumentRefs.get(frontHost) ??
+      getApplicationDocument(frontHost) ??
+      getApplicationDocument(frontApp),
+    sourceApps: [...sourceApps]
+  };
+}
+
+function getOwnerContext(app) {
+  // Native Sidebar tabs and PlaceableTabs remain part of Foundry's workspace.
+  if (isNativeFoundryUIApplication(app)) return null;
+
+  const parentHost = findHostInParentChain(app);
+  if (parentHost) {
+    return {
+      host: parentHost,
+      document: hostDocumentRefs.get(parentHost) ?? getApplicationDocument(parentHost) ?? getApplicationDocument(app),
+      sourceApps: [app?.parent].filter(Boolean)
+    };
+  }
+
+  const explicitOwner = applicationOwners.get(app);
+  if (explicitOwner?.rendered) {
+    return {
+      host: explicitOwner,
+      document: hostDocumentRefs.get(explicitOwner) ?? getApplicationDocument(explicitOwner) ?? getApplicationDocument(app),
+      sourceApps: []
+    };
+  }
+
+  const applicationDocument = getApplicationDocument(app);
+  const documentContext = applicationDocument
+    ? interactionContexts.get(applicationDocument)
+    : null;
+  const isValidContext = context =>
+    context?.host?.rendered && getTabbedHosts().includes(context.host);
+  const primaryDocument = primaryDocumentBinding?.document ?? globalThis.document;
+  const isPrimaryDocument = applicationDocument
+    ? applicationDocument === primaryDocument
+    : Boolean(primaryDocument);
+
+  // A detached Document is authoritative for an action created in that
+  // window. It must not be overridden by a later click in another Tabbed
+  // session, and an unowned detached Document must remain native.
+  if (applicationDocument && !isPrimaryDocument) {
+    if (isValidContext(documentContext)) return documentContext;
+    const documentHost = getHostForDocument(applicationDocument);
+    if (documentHost) {
+      return {
+        host: documentHost,
+        document: applicationDocument,
+        sourceApps: []
+      };
+    }
+
+    // Some modules render a new ApplicationV2 in a separate Document before
+    // Foundry adopts it into a Tabbed-owned window. A non-primary Document
+    // without a binding is not automatically native: if Foundry still
+    // identifies a front application owned by a Tabbed host, that front app
+    // is a concrete origin for this render. This keeps cross-window module
+    // popups inside the session without borrowing an unrelated global context.
+    const frontContext = getFrontApplicationOwnerContext();
+    if (frontContext) return frontContext;
+    return null;
+  }
+
+  // A new ApplicationV2 can create its element in the primary Foundry
+  // Document even when the action started in a detached Tabbed window. In
+  // that case the active origin, not the shared primary Document, is decisive.
+  if (isPrimaryDocument) {
+    // When a third-party action creates its ApplicationV2 in the primary
+    // Foundry Document, frontApp still identifies the actual managed source
+    // when available. Prefer it over the process-wide last interaction,
+    // which can belong to a different BrowserWindow after focus changes.
+    const frontContext = getFrontApplicationOwnerContext({ preferRecentInteraction: true });
+    if (frontContext) return frontContext;
+
+    const activeContext = getActiveTabbedContext();
+    if (activeContext) return activeContext;
+    if (isValidContext(documentContext)) return documentContext;
+
+    // A primary Document binding by itself is not ownership. If neither the
+    // active application nor a captured interaction belongs to Tabbed, stay
+    // native.
+    return null;
+  }
+
+  // Foundry updates its active Application when a user interacts with a
+  // window. This is a useful fallback when a module creates its UI without
+  // retaining the source document on the new instance.
+  return getFrontApplicationOwnerContext();
+}
+
+function findSourceApplication(targetHost, doc, event) {
+  const applications = [...getManagedApplications(targetHost)].filter(app =>
+    app?.rendered &&
+    app.element?.ownerDocument === doc &&
+    !app.element?.hidden
+  );
+  if (!applications.length) return null;
+
+  const path = typeof event?.composedPath === "function" ? event.composedPath() : [];
+  const targets = [...path];
+  if (event?.target && !targets.includes(event.target)) targets.push(event.target);
+  if ((event?.type === "keydown" || event?.type === "keyup") && doc.activeElement &&
+      !targets.includes(doc.activeElement)) {
+    targets.push(doc.activeElement);
+  }
+
+  // A real DOM composedPath already contains every ancestor up to the
+  // Document. Resolve application roots by identity instead of calling
+  // Element.contains() on every open sheet for every click. This matters for
+  // clicks on Tabbed chrome (including tab close buttons), which are not
+  // descendants of any managed application.
+  const applicationByElement = new Map(
+    applications.filter(app => app.element).map(app => [app.element, app])
+  );
+  for (const node of targets) {
+    const exact = applicationByElement.get(node);
+    if (exact) return exact;
+  }
+
+  // Synthetic events without a composedPath need the slower containment
+  // fallback; native pointer and click events do not.
+  if (path.length) return null;
+
+  const target = event?.target;
+  const containing = applications.filter(app => app.element.contains?.(target));
+  if (containing.length <= 1) return containing[0] ?? null;
+
+  return containing.find(candidate =>
+    !containing.some(other =>
+      other !== candidate && candidate.element.contains?.(other.element)
+    )
+  ) ?? containing[0];
+}
+
+function getMenuOwnerFromEvent(event, doc) {
+  const path = typeof event?.composedPath === "function" ? event.composedPath() : [];
+  const targets = [...path];
+  if (event?.target) targets.push(event.target);
+  for (const node of targets) {
+    const owner = contextMenuElementOwners.get(node);
+    if (owner?.document === doc) return owner;
+  }
+  return null;
+}
+
+function setInteractionContext(host, sourceApp, doc) {
+  if (!host || !doc) return;
+  lastInteractionWasPrimary = false;
+  const context = {
+    host,
+    document: doc,
+    sourceApps: sourceApp ? [sourceApp] : []
+  };
+  interactionContexts.set(doc, context);
+  activeTabbedContext = context;
+}
+
+function restoreInteractionContext(context, doc) {
+  if (
+    !context ||
+    context.document !== doc ||
+    !context.host?.rendered ||
+    !getTabbedHosts().includes(context.host)
+  ) return false;
+
+  const managed = getManagedApplications(context.host);
+  const sourceApps = (context.sourceApps ?? []).filter(app =>
+    app?.rendered &&
+    app.element?.ownerDocument === doc &&
+    !app.element?.hidden &&
+    managed.has(app)
+  );
+
+  if (!sourceApps.length && getHostForDocument(doc) !== context.host) return false;
+  const restored = { ...context, sourceApps };
+  interactionContexts.set(doc, restored);
+  activeTabbedContext = restored;
+  lastInteractionWasPrimary = false;
+  return true;
+}
+
+function rememberContextMenu(menu, context) {
+  if (!menu || !context) return;
+  contextMenuOwners.set(menu, context);
+  if (menu.element) contextMenuElementOwners.set(menu.element, context);
+}
+
+function bindHostDocument(targetHost, doc) {
+  if (!targetHost || !doc) return;
+
+  boundHosts.add(targetHost);
+  bindPrimaryWorkspaceDocument();
+
+  const previousDoc = hostDocumentRefs.get(targetHost);
+  if (previousDoc && previousDoc !== doc) unbindHostFromDocument(targetHost, previousDoc);
+
+  let hosts = documentHosts.get(doc);
+  if (!hosts) {
+    hosts = new Set();
+    documentHosts.set(doc, hosts);
+  }
+  hosts.add(targetHost);
+  hostDocumentRefs.set(targetHost, doc);
+
+  const windowId = targetHost.window?.windowId;
+  if (windowId) detachedWindowHosts.set(windowId, targetHost);
+
+  if (!hostDocumentCleanup.has(targetHost)) {
+    hostDocumentCleanup.add(targetHost);
+    targetHost.addEventListener?.("close", () => {
+      cleanupHostSession(targetHost).catch(error => {
+        console.warn("[" + MODULE_ID + "] Não foi possível finalizar a limpeza de roteamento da sessão.", error);
+      });
+    }, { once: true });
+  }
+
+  let binding = documentBindings.get(doc);
+  if (binding) {
+    binding.hosts.add(targetHost);
+    return;
+  }
+
+  const listener = event => {
+    const menuOwner = getMenuOwnerFromEvent(event, doc);
+    if (menuOwner && restoreInteractionContext(menuOwner, doc)) return;
+
+    // Tab labels and close buttons live in the Tabbed chrome, not inside the
+    // child application DOM. Resolve their owner directly from data-app-id
+    // rather than scanning every child with Element.contains() on each click.
+    const tabElement = event.target?.closest?.(".tabbed-foundry-tab");
+    const tabAppId = tabElement?.dataset?.appId;
+    if (tabElement) {
+      const tabOwner = getTabbedHosts().find(candidate =>
+        (
+          hostDocumentRefs.get(candidate) === doc ||
+          candidate.element?.ownerDocument === doc
+        ) &&
+        (
+          !tabAppId ||
+          candidate._tabbedApps?.has(String(tabAppId)) ||
+          candidate.children?.has(String(tabAppId))
+        )
+      );
+      if (tabOwner) {
+        const previous = interactionContexts.get(doc);
+        setInteractionContext(
+          tabOwner,
+          previous?.host === tabOwner ? previous.sourceApps?.[0] ?? null : null,
+          doc
+        );
+        return;
+      }
+    }
+
+    let matched = null;
+    for (const host of hosts) {
+      if (!host?.rendered || !getTabbedHosts().includes(host)) continue;
+      const sourceApp = findSourceApplication(host, doc, event);
+      if (sourceApp) {
+        matched = { host, sourceApp };
+        break;
+      }
+    }
+
+    if (matched) {
+      setInteractionContext(matched.host, matched.sourceApp, doc);
+      return;
+    }
+
+    // Clicks on Tabbed chrome (tab labels, split controls, the host frame) are
+    // still interactions inside the same owned window. Preserve the host as
+    // the source even when the event target is not inside a child application.
+    const containingHost = [...hosts].find(host =>
+      host?.rendered && host.element?.ownerDocument === doc &&
+      (host.element === event.target || host.element.contains?.(event.target))
+    );
+    if (containingHost) {
+      const previous = interactionContexts.get(doc);
+      setInteractionContext(
+        containingHost,
+        previous?.host === containingHost ? previous.sourceApps?.[0] ?? null : null,
+        doc
+      );
+      return;
+    }
+
+    if (hosts.size !== 1) interactionContexts.delete(doc);
+  };
+
+  for (const type of INTERACTION_EVENTS) doc.addEventListener(type, listener, true);
+  binding = { hosts, listener };
+  documentBindings.set(doc, binding);
+  documentBindingEntries.add({ doc, binding });
+}
+
+function unbindHostFromDocument(targetHost, doc) {
+  const binding = documentBindings.get(doc);
+  const hosts = documentHosts.get(doc);
+
+  if (hosts) {
+    hosts.delete(targetHost);
+    if (!hosts.size) documentHosts.delete(doc);
+  }
+  if (hostDocumentRefs.get(targetHost) === doc) hostDocumentRefs.delete(targetHost);
+
+  if (binding) {
+    binding.hosts.delete(targetHost);
+    if (!binding.hosts.size) {
+      for (const type of INTERACTION_EVENTS) doc.removeEventListener(type, binding.listener, true);
+      documentBindings.delete(doc);
+      for (const entry of documentBindingEntries) {
+        if (entry.doc === doc) documentBindingEntries.delete(entry);
+      }
+    }
+  }
+
+  const context = interactionContexts.get(doc);
+  if (context?.host === targetHost) interactionContexts.delete(doc);
+  if (activeTabbedContext?.host === targetHost && activeTabbedContext.document === doc) {
+    activeTabbedContext = null;
+  }
+  for (const [id, owner] of detachedWindowHosts) {
+    if (owner === targetHost) detachedWindowHosts.delete(id);
+  }
+}
+
+async function cleanupHostSession(targetHost) {
+  if (!targetHost || cleanedHostSessions.has(targetHost)) return;
+  cleanedHostSessions.add(targetHost);
+
+  const managed = getManagedApplications(targetHost);
+  for (const app of managed) {
+    applicationOwners.delete(app);
+    applicationOriginContexts.delete(app);
+    removeLocalModalShield(app);
+    if (modalOptionOverrides.has(app)) restoreDialogModalOption(app);
+  }
+  const documents = [...documentBindingEntries]
+    .filter(({ binding }) => binding.hosts.has(targetHost))
+    .map(({ doc }) => doc);
+  const knownDocument = hostDocumentRefs.get(targetHost);
+  if (knownDocument && !documents.includes(knownDocument)) documents.push(knownDocument);
+  for (const doc of documents) unbindHostFromDocument(targetHost, doc);
+
+  for (const [windowId, owner] of detachedWindowHosts) {
+    if (owner === targetHost) detachedWindowHosts.delete(windowId);
+  }
+  hostDocumentRefs.delete(targetHost);
+  documentHosts.delete?.(knownDocument);
+  boundHosts.delete(targetHost);
+  if (activeTabbedContext?.host === targetHost) activeTabbedContext = null;
+  if (boundHosts.size === 0) unbindPrimaryWorkspaceDocument();
+  lastInteractionWasPrimary = true;
+
+  const legacyApps = legacyApplicationsByHost.get(targetHost);
+  if (legacyApps) {
+    const closing = [...legacyApps].map(async app => {
+      legacyApplicationOwners.delete(app);
+      try {
+        if (app?.rendered) await app.close();
+      } catch (error) {
+        console.warn("[" + MODULE_ID + "] Uma janela legada não pôde ser fechada durante a limpeza da sessão.", error);
+      }
+    });
+    await Promise.allSettled(closing);
+    legacyApps.clear();
+    legacyApplicationsByHost.delete(targetHost);
+  }
+}
+
+function bindPrimaryWorkspaceDocument() {
+  const doc = globalThis.document;
+  if (!doc || primaryDocumentBinding?.document === doc) return;
+
+  const listener = event => {
+    // The primary workspace listener clears a prior Tabbed owner whenever
+    // the user starts a new interaction in the normal Foundry workspace.
+    // If a Tabbed host is currently attached to this Document, preserve that
+    // host for interactions which occur inside its own frame.
+    const host = getTabbedHosts().find(candidate =>
+      hostDocumentRefs.get(candidate) === doc &&
+      candidate.element?.ownerDocument === doc &&
+      (candidate.element === event.target || candidate.element?.contains?.(event.target))
+    );
+
+    if (host) {
+      const sourceApp = findSourceApplication(host, doc, event);
+      setInteractionContext(host, sourceApp, doc);
+      return;
+    }
+
+    // Clear both the global fallback and the primary Document's stored
+    // ownership. Keeping the per-document entry would let a later native
+    // ApplicationV2 render inherit a stale Tabbed host after the user has
+    // explicitly returned to the primary Foundry workspace.
+    interactionContexts.delete(doc);
+    activeTabbedContext = null;
+    lastInteractionWasPrimary = true;
+  };
+
+  for (const type of INTERACTION_EVENTS) doc.addEventListener(type, listener, true);
+  primaryDocumentBinding = { document: doc, listener };
+}
+
+function unbindPrimaryWorkspaceDocument() {
+  const binding = primaryDocumentBinding;
+  if (!binding) return;
+  for (const type of INTERACTION_EVENTS) {
+    binding.document.removeEventListener(type, binding.listener, true);
+  }
+  const context = interactionContexts.get(binding.document);
+  if (context) interactionContexts.delete(binding.document);
+  if (activeTabbedContext?.document === binding.document) activeTabbedContext = null;
+  primaryDocumentBinding = null;
+}
+
+function findHostForWindow(windowId, doc = null) {
+  const boundHost = detachedWindowHosts.get(windowId);
+  if (boundHost) return boundHost;
+
+  const hosts = getTabbedHosts();
+  return hosts.find(candidate => candidate.window?.windowId === windowId) ??
+    (doc ? hosts.find(candidate =>
+      candidate.element?.ownerDocument === doc ||
+      candidate.window?.element?.ownerDocument === doc ||
+      candidate.window?.content?.ownerDocument === doc
+    ) : null);
+}
+
+function isEmbeddedApplicationOfContext(app, context) {
+  const element = app?.element;
+  if (!element || !context?.document || element.ownerDocument !== context.document) return false;
+  // The embedded sheet may be opened after another Tabbed tab was
+  // interacted with. Resolve its actual DOM owner from the whole session,
+  // rather than relying on whichever source app was clicked most recently.
+  return [...getManagedApplications(context.host)].some(source =>
+    source && source !== app &&
+    source.rendered &&
+    source.element?.ownerDocument === context.document &&
+    source.element !== element &&
+    source.element.contains?.(element)
+  );
+}
+
+function getDocumentForApplication(app) {
+  return app?.document ?? app?.object ?? app?.options?.document ?? null;
+}
+
+function getConfiguredApplicationId(app) {
+  return app?.options?.id ?? app?.constructor?.DEFAULT_OPTIONS?.id ?? null;
+}
+
+function isMonksEnhancedJournalApplication(app) {
+  return getConfiguredApplicationId(app) === "MonksEnhancedJournal" ||
+    app?.constructor?.name === "EnhancedJournal";
+}
+
+function isJournalDocument(document) {
+  const documentName = document?.documentName ??
+    document?.constructor?.metadata?.name ??
+    document?.constructor?.name;
+  return documentName === "JournalEntry" || documentName === "JournalEntryPage";
+}
+
+function isDescendantDocument(document, ancestor) {
+  const visited = new Set();
+  let current = document?.parent ?? null;
+  while (current && !visited.has(current)) {
+    if (current === ancestor) return true;
+    if (current?.uuid && ancestor?.uuid && current.uuid === ancestor.uuid) return true;
+    visited.add(current);
+    current = current.parent ?? null;
+  }
+  return false;
+}
+
+function getOriginatingApplications(context) {
+  const sources = new Set(context?.sourceApps ?? []);
+  const pending = [...sources];
+
+  while (pending.length) {
+    const sourceApp = pending.pop();
+    const origin = applicationOriginContexts.get(sourceApp);
+    if (!origin || origin.host !== context?.host) continue;
+    for (const ancestor of origin.sourceApps ?? []) {
+      if (ancestor && !sources.has(ancestor)) {
+        sources.add(ancestor);
+        pending.push(ancestor);
+      }
+    }
+  }
+  return sources;
+}
+
+function findInternalNavigationOwner(app, context) {
+  const targetDocument = getDocumentForApplication(app);
+  const managed = getManagedApplications(context?.host);
+  const originatingApps = getOriginatingApplications(context);
+  const sourceApps = new Set([
+    ...managed,
+    ...originatingApps
+  ]);
+
+  for (const sourceApp of sourceApps) {
+    if (!sourceApp?.rendered || sourceApp === app || !managed.has(sourceApp)) continue;
+    if (typeof sourceApp.open !== "function") continue;
+
+    const sameClass = sourceApp.constructor === app.constructor;
+    const sourceId = getConfiguredApplicationId(sourceApp);
+    const targetId = getConfiguredApplicationId(app);
+
+    // Monk's Enhanced Journal owns journal navigation through its open()
+    // method. A create-entry flow may cross a DialogV2 prompt between the
+    // initial MEJ click and the final sheet render, so follow the retained
+    // origin chain instead of requiring the last clicked application itself
+    // to be MEJ.
+    const isCurrentInteractionSource = originatingApps.has(sourceApp);
+    if (
+      isCurrentInteractionSource &&
+      isMonksEnhancedJournalApplication(sourceApp) &&
+      isJournalDocument(targetDocument)
+    ) {
+      return {
+        type: "open",
+        sourceApp,
+        targetDocument,
+        verifyMEJNavigation: true
+      };
+    }
+    if (sameClass && sourceId !== null && sourceId === targetId) {
+      return { type: "reuse", sourceApp };
+    }
+
+    const sourceDocument = getDocumentForApplication(sourceApp);
+    if (
+      sourceDocument &&
+      targetDocument &&
+      targetDocument !== sourceDocument &&
+      isDescendantDocument(targetDocument, sourceDocument)
+    ) {
+      return { type: "open", sourceApp, targetDocument };
+    }
+  }
+  return null;
+}
+
+function didMEJNavigateToDocument(sourceApp, targetDocument) {
+  const entity = targetDocument?.documentName === "JournalEntryPage"
+    ? targetDocument.parent
+    : targetDocument;
+  const expectedEntityId = entity?.uuid;
+  if (!expectedEntityId) return false;
+
+  // MEJ 14.02 defines tabs.active(findone = true). Passing false
+  // suppresses its fallback to the first tab when no explicit active flag
+  // has been restored yet, which can incorrectly make a successful open()
+  // look like a failed navigation. Use the same default contract as MEJ.
+  const activeTab = sourceApp?.tabs?.active?.() ??
+    sourceApp?.tabs?.find?.(tab => tab?.active) ??
+    sourceApp?.tabs?.[0] ??
+    null;
+  if (!activeTab || activeTab.entityId !== expectedEntityId) return false;
+
+  // MEJ 14.02 updates pageId only when updateTab changes the entityId.
+  // When it reuses a tab that already points at this JournalEntry, it can
+  // leave the prior pageId untouched even though open() accepted the page.
+  // The relevant routing guarantee is that the JournalEntry is now owned by
+  // MEJ; requiring pageId equality here incorrectly opens a second sheet tab.
+  return true;
+}
+
+function getMEJNavigationDiagnostics(sourceApp, targetDocument, app = null, embedded = false) {
+  const targetEntity = targetDocument?.documentName === "JournalEntryPage"
+    ? targetDocument.parent
+    : targetDocument;
+  const activeTab = sourceApp?.tabs?.active?.() ??
+    sourceApp?.tabs?.find?.(tab => tab?.active) ??
+    sourceApp?.tabs?.[0] ??
+    null;
+  return {
+    routerBuild: ROUTER_BUILD,
+    targetDocumentName: targetDocument?.documentName ?? null,
+    targetDocumentId: targetDocument?.id ?? null,
+    targetDocumentUuid: targetDocument?.uuid ?? null,
+    targetEntityId: targetEntity?.id ?? null,
+    targetEntityUuid: targetEntity?.uuid ?? null,
+    activeTabEntityId: activeTab?.entityId ?? null,
+    activeTabPageId: activeTab?.pageId ?? null,
+    activeTabId: activeTab?.id ?? null,
+    tabCount: sourceApp?.tabs?.length ?? null,
+    appDocumentUuid: sourceApp?.document?.uuid ?? null,
+    subsheetDocumentUuid: sourceApp?.subsheet?.document?.uuid ?? null,
+    embeddedInSource: embedded,
+    renderedAppId: app?.id ?? null,
+    renderedAppParentId: app?.parent?.id ?? null,
+    renderedAppDocumentUrl: getApplicationDocument(app)?.URL ?? null,
+    sourceDocumentUrl: getApplicationDocument(sourceApp)?.URL ?? null
+  };
+}
+
+async function routeInternalNavigation(app, navigation) {
+  if (!navigation) return null;
+  if (navigation.type === "reuse") return navigation.sourceApp;
+
+  const options = { ...(app?.options ?? {}) };
+  // MEJ 14.02's static openJournalEntry() fires journal.open() without
+  // awaiting it. When that call already owns this document, wait for the
+  // existing Promise instead of invoking open() a second time (which can add
+  // a second MEJ tab for the same newly-created Journal Entry).
+  const pendingNavigation = navigation.verifyMEJNavigation
+    ? navigation.sourceApp[MEJ_PENDING_NAVIGATION]?.(navigation.targetDocument)
+    : null;
+
+  // A static MEJ helper may also have completed its fire-and-forget open()
+  // before this render reaches the router. Skip only when no open is pending
+  // and the intended JournalEntry is already the active MEJ destination.
+  if (
+    !pendingNavigation &&
+    navigation.verifyMEJNavigation &&
+    didMEJNavigateToDocument(navigation.sourceApp, navigation.targetDocument)
+  ) return navigation.sourceApp;
+
+  const result = pendingNavigation
+    ? await pendingNavigation
+    : await navigation.sourceApp.open(navigation.targetDocument, options.newtab, options);
+  if (result === false) return null;
+
+  // MEJ's open() can resolve without changing the visible tab when an
+  // embedded subsheet refuses to close. Do not swallow the newly-created
+  // Journal sheet in that case; let the normal Tabbed adoption path handle it.
+  if (
+    navigation.verifyMEJNavigation &&
+    !didMEJNavigateToDocument(navigation.sourceApp, navigation.targetDocument)
+  ) {
+    return null;
+  }
+
+  return navigation.sourceApp;
+}
+
+const OVERLAY_APPLICATIONS = new Set([
+  "FilePicker",
+  "ImagePopout",
+  "FormulaEditor",
+  "DocumentSheetConfig",
+  "PermissionConfig",
+  "DocumentOwnershipConfig",
+  "ShapeConfig",
+  "FolderConfig",
+  "CombatTrackerConfig",
+  "CompendiumArtConfig",
+  "RollResolver"
+]);
+
+function isOverlayApplication(app) {
+  return app instanceof DialogV2 ||
+    app?.options?.modal === true ||
+    app?.options?.window?.modal === true ||
+    OVERLAY_APPLICATIONS.has(app?.constructor?.name);
+}
+
+function disableGlobalModalForTabbedDialog(app) {
+  if (!(app instanceof DialogV2) || app?.options?.modal !== true) return true;
+  const originalDescriptor = Object.getOwnPropertyDescriptor(app, "options");
+  const originalOptions = app.options;
+
+  try {
+    Object.defineProperty(app, "options", {
+      configurable: true,
+      enumerable: originalDescriptor?.enumerable ?? true,
+      writable: true,
+      value: { ...originalOptions, modal: false }
+    });
+    modalOptionOverrides.set(app, { originalDescriptor, originalOptions });
+    return true;
+  } catch (error) {
+    console.warn(
+      "[" + MODULE_ID + "] Não foi possível converter um DialogV2 modal em modal local; mantendo a renderização nativa para não bloquear o documento principal.",
+      error
+    );
+    return false;
+  }
+}
+
+function restoreDialogModalOption(app) {
+  const override = modalOptionOverrides.get(app);
+  if (!override) return;
+  try {
+    if (override.originalDescriptor) {
+      Object.defineProperty(app, "options", override.originalDescriptor);
+    } else {
+      delete app.options;
+    }
+  } catch (error) {
+    console.warn("[" + MODULE_ID + "] Não foi possível restaurar as opções originais do DialogV2.", error);
+  }
+  modalOptionOverrides.delete(app);
+}
+
+function addLocalModalShield(app, targetHost) {
+  if (!modalOptionOverrides.has(app)) return;
+  const container = targetHost?.window?.content ??
+    targetHost?.element?.querySelector?.(":scope > .window-content") ??
+    targetHost?.element?.querySelector?.(".window-content");
+  const doc = container?.ownerDocument ?? targetHost?.element?.ownerDocument;
+  if (!container || !doc) return;
+
+  let record = localModalShields.get(targetHost);
+  if (!record) {
+    const shield = doc.createElement("div");
+    shield.className = "tabbed-foundry-modal-shield";
+    shield.setAttribute("aria-hidden", "true");
+    container.appendChild(shield);
+    record = { shield, dialogs: new Set() };
+    localModalShields.set(targetHost, record);
+  }
+
+  record.dialogs.add(app);
+  const cleanup = () => {
+    record.dialogs.delete(app);
+    if (record.dialogs.size) return;
+    removeLocalModalShieldRecord(targetHost, record);
+  };
+  app.addEventListener?.("close", cleanup, { once: true });
+}
+
+function removeLocalModalShieldRecord(targetHost, record) {
+  if (!record) return;
+  record.shield?.remove();
+  // A late close event from an older dialog must not delete a newer shield
+  // record created for the same host in the meantime.
+  if (localModalShields.get(targetHost) === record) {
+    localModalShields.delete(targetHost);
+  }
+}
+
+function removeLocalModalShield(app) {
+  for (const host of getTabbedHosts()) {
+    const record = localModalShields.get(host);
+    if (!record?.dialogs.has(app)) continue;
+    record.dialogs.delete(app);
+    if (!record.dialogs.size) removeLocalModalShieldRecord(host, record);
+    break;
+  }
+}
+
+function releaseModalShieldsForOrigin(targetHost, originContext) {
+  const record = localModalShields.get(targetHost);
+  if (!record?.dialogs.size) return;
+
+  // A successful MEJ navigation completes the create-entry action that
+  // originated in its intermediate dialog. Release only shields belonging to
+  // that exact interaction chain; unrelated dialogs remain modal.
+  const originatingApps = getOriginatingApplications(originContext);
+  let changed = false;
+  for (const dialog of [...record.dialogs]) {
+    if (!originatingApps.has(dialog)) continue;
+    record.dialogs.delete(dialog);
+    changed = true;
+  }
+
+  if (changed && !record.dialogs.size) {
+    removeLocalModalShieldRecord(targetHost, record);
+  }
+}
+
+function rememberOwnedApplication(app, targetHost, originContext = null) {
+  if (!app || !targetHost) return;
+  applicationOwners.set(app, targetHost);
+  if (originContext?.host === targetHost && originContext.sourceApps?.length) {
+    // Persist the complete originating chain instead of only the immediately
+    // preceding app. This is especially important when a create flow passes
+    // through multiple dialogs and the final sheet is rendered in another
+    // Document with no direct interaction listener.
+    const sourceApps = [...getOriginatingApplications(originContext)];
+    if (sourceApps.length) {
+      applicationOriginContexts.set(app, {
+        host: targetHost,
+        sourceApps
+      });
+    }
+  }
+}
+
+function isManagedByHost(app, targetHost) {
+  if (!app || !targetHost) return false;
+  if (findHostInParentChain(app) === targetHost) return true;
+  if (applicationOwners.get(app) === targetHost) return true;
+  return getManagedApplications(targetHost).has(app);
+}
+
+async function routeApplication(app, targetHost, options, originContext, nativeRender) {
+  if (
+    !(app instanceof ApplicationV2) ||
+    !targetHost?.rendered ||
+    app === targetHost ||
+    isNativeFoundryUIApplication(app)
+  ) {
+    return nativeRender();
+  }
+
+  const embedded = isEmbeddedApplicationOfContext(app, originContext);
+  if (isManagedByHost(app, targetHost) && !embedded) return nativeRender();
+
+  if (app.rendered && !embedded && !app.parent) return nativeRender();
+
+  // MEJ can render a newly-created Journal sheet inside its own DOM. That
+  // makes the sheet look "embedded" to the generic ownership test, but the
+  // journal is still meant to be navigated through EnhancedJournal.open().
+  // Resolve and perform this explicit owner contract before the generic
+  // embedded-sheet shortcut can adopt the sheet as a second Tabbed tab.
+  const internalNavigation = findInternalNavigationOwner(app, originContext);
+  if (internalNavigation?.verifyMEJNavigation) {
+    try {
+      const navigationResult = await routeInternalNavigation(app, internalNavigation);
+      if (navigationResult) {
+        releaseModalShieldsForOrigin(targetHost, originContext);
+        return navigationResult;
+      }
+      console.warn(
+        "[" + MODULE_ID + "] O Monk's Enhanced Journal não confirmou a navegação para o Journal criado; a ficha seguirá pelo roteamento normal do Tabbed Foundry.",
+        getMEJNavigationDiagnostics(
+          internalNavigation.sourceApp,
+          internalNavigation.targetDocument,
+          app,
+          embedded
+        )
+      );
+    } catch (error) {
+      console.error(
+        "[" + MODULE_ID + "] A navegação interna do Journal falhou; usando a abertura normal no Tabbed Foundry.",
+        error
+      );
+    }
+  }
+
+  if (app.parent && isManagedByHost(app.parent, targetHost)) {
+    rememberOwnedApplication(app, targetHost, originContext);
+    return nativeRender();
+  }
+
+  if (!embedded && internalNavigation && !internalNavigation.verifyMEJNavigation) {
+    try {
+      const navigationResult = await routeInternalNavigation(app, internalNavigation);
+      if (navigationResult) return navigationResult;
+    } catch (error) {
+      console.error(
+        "[" + MODULE_ID + "] A navegação interna da aplicação falhou; usando a abertura normal no Tabbed Foundry.",
+        error
+      );
+    }
+  }
+
+  if (!disableGlobalModalForTabbedDialog(app)) return nativeRender();
+
+  if (pendingRoutes.has(app)) return pendingRoutes.get(app);
+
+  const route = (async () => {
+    try {
+      if (isOverlayApplication(app)) {
+        await targetHost._enqueueTransition(async () => {
+          if (app.parent && isManagedByHost(app, targetHost)) return app;
+          await targetHost.ensureDetachedWindow();
+          await targetHost.renderChild(app, options);
+          app.element?.classList.add(POPUP_CLASS);
+          rememberOwnedApplication(app, targetHost, originContext);
+          addLocalModalShield(app, targetHost);
+          app.bringToFront?.();
+          targetHost.bringToFront();
+          return app;
+        });
+      } else {
+        await targetHost.adopt(app, options);
+        rememberOwnedApplication(app, targetHost, originContext);
+      }
+      return app;
+    } catch (error) {
+      app.element?.classList.remove(POPUP_CLASS);
+      removeLocalModalShield(app);
+      restoreDialogModalOption(app);
+      console.error("[" + MODULE_ID + "] Falha ao encaminhar uma aplicação para o Tabbed Foundry.", error);
+      if (isManagedByHost(app, targetHost)) {
+        targetHost.release(app.id, { restorePosition: false });
+      }
+      return nativeRender();
+    }
+  })();
+
+  pendingRoutes.set(app, route);
+  try {
+    return await route;
+  } finally {
+    pendingRoutes.delete(app);
+  }
+}
+
+function installApplicationCapture() {
+  if (!ApplicationV2 || !game.modules.get("lib-wrapper")?.active || typeof libWrapper === "undefined") {
+    console.warn("[" + MODULE_ID + "] ApplicationV2 ou libWrapper indisponível; roteamento automático não instalado.");
     return false;
   }
 
   try {
     libWrapper.register(
       MODULE_ID,
-      "foundry.applications.api.DialogV2.prototype.render",
+      "foundry.applications.api.ApplicationV2.prototype.render",
       function (wrapped, options = {}, legacyOptions = {}) {
-        const capture = activePopupCapture;
-        if (
-          !capture ||
-          !capture.host?.rendered ||
-          !getTabbedHosts().includes(capture.host) ||
-          this === capture.host
-        ) {
+        if (isTabbedHost(this)) return wrapped(options, legacyOptions);
+        if (isNativeFoundryUIApplication(this)) {
+          lastRoutingDecision = {
+            build: ROUTER_BUILD,
+            type: "native",
+            application: this?.constructor?.name ?? "Unknown",
+            reason: "native-foundry-ui-application"
+          };
           return wrapped(options, legacyOptions);
         }
-        // Consume the current call context on its first dialog. Later dialogs
-        // must not inherit it from this interaction.
-        if (activePopupCapture === capture) activePopupCapture = capture.previous;
-        const renderOptions = normalizeRenderOptions(options, legacyOptions);
-        return renderPopupInHost(this, capture.host, renderOptions, () => wrapped(options, legacyOptions));
+
+        // Monk's Enhanced Journal 14.02 calls removeDuplicateTabs before it
+        // initializes tabs.active. Apply the compatibility shim inside this
+        // existing central wrapper instead of registering another wrapper
+        // for ApplicationV2.prototype.render under the same module ID.
+        if (this?.id === "MonksEnhancedJournal" || this?.constructor?.name === "EnhancedJournal") {
+          const compatibility = game[Symbol.for("tabbed-foundry.integrations")]?.mejCompatibility;
+          compatibility?.applyDuplicateTabsOrder?.(this);
+          compatibility?.applyNavigationPromise?.(this);
+        }
+
+        const context = getOwnerContext(this);
+        if (!context?.host || (this.parent && isManagedByHost(this, context.host))) {
+          lastRoutingDecision = {
+            build: ROUTER_BUILD,
+            type: "native",
+            application: this?.constructor?.name ?? "Unknown",
+            applicationDocument: getApplicationDocument(this)?.URL ?? null,
+            activeHost: activeTabbedContext?.host?.id ?? null,
+            reason: context?.host ? "already-parented-outside-managed-host" : "no-tabbed-owner-context"
+          };
+          return wrapped(options, legacyOptions);
+        }
+
+        lastRoutingDecision = {
+          build: ROUTER_BUILD,
+          type: "tabbed",
+          application: this?.constructor?.name ?? "Unknown",
+          host: context.host.id,
+          sourceDocumentMatches: getApplicationDocument(this) === context.document
+        };
+
+        const renderOptions = typeof options === "boolean"
+          ? { ...(legacyOptions ?? {}), force: options }
+          : { ...(options ?? {}), ...(legacyOptions ?? {}) };
+
+        return routeApplication(
+          this,
+          context.host,
+          renderOptions,
+          context,
+          () => wrapped(options, legacyOptions)
+        );
       },
       "MIXED"
     );
     popupCaptureInstalled = true;
+    game[Symbol.for("tabbed-foundry.applicationv2-router-installed")] = true;
   } catch (error) {
-    console.error("[" + MODULE_ID + "] Não foi possível instalar a captura de DialogV2; o comportamento nativo foi preservado.", error);
+    console.error("[" + MODULE_ID + "] Não foi possível instalar o roteador ApplicationV2.", error);
     return false;
   }
-
-  const directoryTargets = [
-    "foundry.applications.sidebar.DocumentDirectory.prototype._onCreateEntry",
-    "foundry.applications.sidebar.DocumentDirectory.prototype._onCreateFolder"
-  ];
-  for (const target of directoryTargets) {
-    try {
-      libWrapper.register(
-        MODULE_ID,
-        target,
-        function (wrapped, event, button, ...args) {
-          const doc = this?.element?.ownerDocument ?? button?.ownerDocument ?? event?.currentTarget?.ownerDocument;
-          const targetHost = findHostForApplication(this, doc);
-          return withPopupCaptureContext(targetHost, () => wrapped(event, button, ...args));
-        },
-        "WRAPPER"
-      );
-    } catch (error) {
-      console.warn("[" + MODULE_ID + "] Não foi possível adicionar contexto ao método " + target + "; a captura por clique continua ativa.", error);
-    }
-  }
-
-  console.info("[" + MODULE_ID + "] Captura contextual de DialogV2 instalada.");
   return true;
 }
 
-Hooks.once("init", () => {
-  installPopupCapture();
+function getLegacyApplicationElement(app) {
+  const candidate = app?.element ?? app?._element;
+  if (!candidate) return null;
+  if (candidate.nodeType === 1) return candidate;
+  return candidate[0]?.nodeType === 1 ? candidate[0] : null;
+}
 
+function getLegacyOverlayContainer(targetHost) {
+  const hostElement = targetHost?.element;
+  const content = hostElement?.querySelector?.(":scope > .window-content") ??
+    hostElement?.querySelector?.(".window-content");
+  if (!content) return null;
+
+  let overlay = content.querySelector?.(":scope > .tabbed-foundry-legacy-overlays");
+  if (!overlay) {
+    overlay = content.ownerDocument.createElement("div");
+    overlay.className = "tabbed-foundry-legacy-overlays";
+    overlay.setAttribute("aria-label", "Janelas legadas do Tabbed Foundry");
+    content.appendChild(overlay);
+  }
+  return overlay;
+}
+
+function registerLegacyHostCleanup(targetHost) {
+  if (!targetHost || legacyHostCleanup.has(targetHost)) return;
+  legacyHostCleanup.add(targetHost);
+  targetHost.addEventListener?.("close", () => {
+    const apps = legacyApplicationsByHost.get(targetHost);
+    if (!apps) return;
+    for (const app of [...apps]) {
+      try {
+        if (app?.rendered) app.close?.();
+      } catch (error) {
+        console.warn("[" + MODULE_ID + "] Não foi possível fechar uma aplicação V1 pertencente ao host.", error);
+      }
+      legacyApplicationOwners.delete(app);
+    }
+    apps.clear();
+    legacyApplicationsByHost.delete(targetHost);
+  }, { once: true });
+}
+
+function moveLegacyApplicationToHost(app, targetHost) {
+  if (!app || !targetHost?.rendered) return false;
+  const root = getLegacyApplicationElement(app);
+  const overlay = getLegacyOverlayContainer(targetHost);
+  if (!root || !overlay) return false;
+
+  if (root.parentElement !== overlay) overlay.appendChild(root);
+
+  const rect = overlay.getBoundingClientRect();
+  const width = Number(app.position?.width) || root.offsetWidth || 480;
+  const height = Number(app.position?.height) || root.offsetHeight || 360;
+  const left = Math.max(8, Math.round((rect.width - width) / 2));
+  const top = Math.max(48, Math.round((rect.height - height) / 2));
+
+  root.classList.add("tabbed-foundry-legacy-child");
+  root.style.setProperty("position", "absolute", "important");
+  root.style.setProperty("left", left + "px", "important");
+  root.style.setProperty("top", top + "px", "important");
+  root.style.setProperty("z-index", String(legacyZIndex++), "important");
+  root.style.setProperty("pointer-events", "auto", "important");
+  root.style.setProperty("margin", "0", "important");
+
+  legacyApplicationOwners.set(app, targetHost);
+  let apps = legacyApplicationsByHost.get(targetHost);
+  if (!apps) {
+    apps = new Set();
+    legacyApplicationsByHost.set(targetHost, apps);
+  }
+  apps.add(app);
+  registerLegacyHostCleanup(targetHost);
+  targetHost.bringToFront?.();
+  return true;
+}
+
+function installLegacyApplicationCapture() {
+  if (
+    !ApplicationV1?.prototype ||
+    typeof ApplicationV1.prototype.render !== "function" ||
+    !game.modules.get("lib-wrapper")?.active ||
+    typeof libWrapper === "undefined"
+  ) {
+    console.warn("[" + MODULE_ID + "] ApplicationV1 ou libWrapper indisponível; janelas legadas manterão o comportamento nativo.");
+    return false;
+  }
+
+  try {
+    libWrapper.register(
+      MODULE_ID,
+      "foundry.appv1.api.Application.prototype.render",
+      function (wrapped, force = false, options = {}) {
+        const existingOwner = legacyApplicationOwners.get(this);
+        const context = existingOwner?.rendered
+          ? { host: existingOwner }
+          : getActiveTabbedContext();
+        const wasRendered = Boolean(this.rendered);
+        const result = wrapped(force, options);
+
+        lastRoutingDecision = {
+          build: ROUTER_BUILD,
+          type: context?.host?.rendered && (!wasRendered || existingOwner === context.host) ? "tabbed-v1" : "native-v1",
+          application: this?.constructor?.name ?? "Unknown",
+          host: context?.host?.id ?? existingOwner?.id ?? null,
+          elementFound: Boolean(getLegacyApplicationElement(this))
+        };
+
+        // Capture first-time windows created from Tabbed, and keep refreshing
+        // already-owned legacy windows in their existing host. Do not steal a
+        // legacy app that was already open in the native Foundry workspace.
+        if (context?.host?.rendered && (!wasRendered || existingOwner === context.host)) {
+          if (!moveLegacyApplicationToHost(this, context.host)) {
+            console.warn(
+              "[" + MODULE_ID + "] Aplicação V1 criada a partir do Tabbed, mas seu elemento não pôde ser movido.",
+              { application: this, host: context.host }
+            );
+          }
+        }
+        return result;
+      },
+      "MIXED"
+    );
+
+    Hooks.on("closeApplicationV1", app => {
+      const owner = legacyApplicationOwners.get(app);
+      legacyApplicationOwners.delete(app);
+      if (owner) legacyApplicationsByHost.get(owner)?.delete(app);
+    });
+
+    legacyCaptureInstalled = true;
+  } catch (error) {
+    console.error("[" + MODULE_ID + "] Não foi possível instalar o roteador ApplicationV1.", error);
+    return false;
+  }
+  return true;
+}
+
+function getOwnerContextFromTarget(doc, target) {
+  if (!doc || !target) return null;
+  for (const host of getTabbedHosts()) {
+    const sourceApp = findSourceApplication(host, doc, {
+      type: "contextmenu",
+      target,
+      composedPath: () => [target]
+    });
+    if (sourceApp) return { host, document: doc, sourceApps: [sourceApp] };
+  }
+  const current = interactionContexts.get(doc);
+  if (current?.host?.rendered) return current;
+  const host = getHostForDocument(doc);
+  return host ? { host, document: doc, sourceApps: [] } : null;
+}
+
+function installContextMenuCapture() {
+  if (!ContextMenu?.prototype || typeof ContextMenu.prototype.render !== "function") {
+    console.warn("[" + MODULE_ID + "] ContextMenu indisponível; os menus manterão o comportamento nativo.");
+    return false;
+  }
+
+  try {
+    libWrapper.register(
+      MODULE_ID,
+      "foundry.applications.ux.ContextMenu.prototype.render",
+      function (wrapped, target, options = {}) {
+        const doc = target?.ownerDocument ?? this.element?.ownerDocument;
+        const context = getOwnerContextFromTarget(doc, target);
+        if (context) contextMenuOwners.set(this, context);
+        else contextMenuOwners.delete(this);
+
+        const result = wrapped(target, options);
+        const remember = () => {
+          const owner = contextMenuOwners.get(this);
+          if (owner && this.element) contextMenuElementOwners.set(this.element, owner);
+          else if (this.element) contextMenuElementOwners.delete(this.element);
+        };
+
+        if (result && typeof result.then === "function") {
+          return result.then(value => {
+            remember();
+            return value;
+          });
+        }
+        remember();
+        return result;
+      },
+      "MIXED"
+    );
+
+    // This is the documented v14 activation lifecycle method. The older
+    // _onClickItem name does not exist on the v14 ContextMenu class.
+    if (typeof ContextMenu.prototype._onActivate === "function") {
+      libWrapper.register(
+        MODULE_ID,
+        "foundry.applications.ux.ContextMenu.prototype._onActivate",
+        function (wrapped, event, ...args) {
+          const context = contextMenuOwners.get(this);
+          const doc = event?.target?.ownerDocument ?? context?.document;
+          if (context) restoreInteractionContext(context, doc);
+          return wrapped(event, ...args);
+        },
+        "MIXED"
+      );
+    }
+
+    contextMenuCaptureInstalled = true;
+  } catch (error) {
+    console.error("[" + MODULE_ID + "] Não foi possível instalar a captura de ContextMenu; o comportamento nativo foi preservado.", error);
+    return false;
+  }
+  return true;
+}
+
+function bindHostDocumentIfReady(targetHost, doc) {
+  if (!targetHost?.rendered || !doc) return;
+  // renderApplicationV2 may run before Foundry assigns windowId. The owner
+  // document itself is already authoritative once it differs from the main
+  // workspace document; avoid binding the host's initial primary render.
+  if (!targetHost.window?.windowId && doc === globalThis.document) return;
+  bindHostDocument(targetHost, doc);
+}
+
+function installLifecycleHooks() {
   Hooks.on("renderApplicationV2", (app, element) => {
-    if (!getTabbedHosts().includes(app)) return;
-    bindHostDocument(app, element?.ownerDocument);
+    const doc = element?.ownerDocument ?? getApplicationDocument(app);
+    if (isTabbedHost(app)) {
+      bindHostDocumentIfReady(app, doc);
+      return;
+    }
+
+    // Recovery path for an ApplicationV2 that bypassed render() routing but
+    // was still rendered into a Document owned by one Tabbed host.
+    const host = getHostForDocument(doc);
+    if (isNativeFoundryUIApplication(app) || !host || app?.parent || isManagedByHost(app, host)) return;
+    if (!(app instanceof ApplicationV2)) return;
+
+    Promise.resolve().then(async () => {
+      if (!app.rendered || app.parent || isManagedByHost(app, host)) return;
+      try {
+        if (isOverlayApplication(app)) {
+          await host.renderChild(app, {});
+          app.element?.classList.add(POPUP_CLASS);
+        } else {
+          await host.adopt(app, {});
+        }
+        rememberOwnedApplication(app, host);
+        host.bringToFront();
+      } catch (error) {
+        console.warn("[" + MODULE_ID + "] Não foi possível recuperar uma aplicação renderizada fora do encaminhamento.", error);
+      }
+    });
   });
 
   Hooks.on("openDetachedWindow", (windowId, win) => {
-    const targetHost = getTabbedHosts().find(candidate =>
-      candidate.window?.windowId === windowId
-    );
-    if (targetHost) bindHostDocument(targetHost, win?.document);
+    const host = findHostForWindow(windowId, win?.document);
+    if (host) bindHostDocumentIfReady(host, win?.document);
   });
 
-  Hooks.on("closeDetachedWindow", (_windowId, win) => unbindDetachedDocument(win));
+  Hooks.on("closeDetachedWindow", (windowId, win) => {
+    const host = findHostForWindow(windowId, win?.document);
+    if (host && win?.document) unbindHostFromDocument(host, win.document);
+  });
+
+  Hooks.on("closeApplicationV2", app => {
+    applicationOwners.delete(app);
+    applicationOriginContexts.delete(app);
+    removeLocalModalShield(app);
+    if (modalOptionOverrides.has(app)) restoreDialogModalOption(app);
+  });
+}
+
+Hooks.once("init", () => {
+  game[Symbol.for("tabbed-foundry.close-host-session")] = cleanupHostSession;
+  game[Symbol.for("tabbed-foundry.bind-host-document")] = (targetHost, doc) => {
+    if (!targetHost?.rendered || !doc) return false;
+    bindHostDocument(targetHost, doc);
+    return true;
+  };
+
+  installApplicationCapture();
+  installLegacyApplicationCapture();
+  installContextMenuCapture();
+  installLifecycleHooks();
 });
 
 Hooks.once("ready", () => {
@@ -218,5 +1464,53 @@ Hooks.once("ready", () => {
     configurable: true,
     enumerable: true,
     get: () => popupCaptureInstalled
+  });
+  Object.defineProperty(module.api, "contextMenuCaptureInstalled", {
+    configurable: true,
+    enumerable: true,
+    get: () => contextMenuCaptureInstalled
+  });
+  Object.defineProperty(module.api, "legacyCaptureInstalled", {
+    configurable: true,
+    enumerable: true,
+    get: () => legacyCaptureInstalled
+  });
+  Object.defineProperty(module.api, "ownershipRouting", {
+    configurable: true,
+    enumerable: true,
+    value: Object.freeze({
+      build: ROUTER_BUILD,
+      strategy: "cross-document-interaction-ownership",
+      crossDocumentOwnership: true,
+      applicationV2: popupCaptureInstalled,
+      applicationV1: legacyCaptureInstalled,
+      contextMenu: contextMenuCaptureInstalled
+    })
+  });
+  module.api.getRoutingDiagnostics = () => ({
+    build: ROUTER_BUILD,
+    activeHost: getActiveTabbedContext()?.host?.id ?? null,
+    activeDocumentUrl: getActiveTabbedContext()?.document?.URL ?? null,
+    popupCaptureInstalled,
+    legacyCaptureInstalled,
+    contextMenuCaptureInstalled,
+    boundDocuments: [...documentBindingEntries].map(({ doc, binding }) => ({
+      url: doc?.URL ?? null,
+      hostIds: [...binding.hosts].map(boundHost => boundHost?.id ?? null),
+      listenerCount: INTERACTION_EVENTS.length,
+      listenerInstalled: Boolean(binding.listener)
+    })),
+    detachedWindowHostIds: [...detachedWindowHosts.entries()].map(([windowId, owner]) => ({
+      windowId,
+      hostId: owner?.id ?? null
+    })),
+    lastInteractionWasPrimary,
+    lastDecision: lastRoutingDecision ? { ...lastRoutingDecision } : null
+  });
+  console.info("[" + MODULE_ID + "] Interface ownership router loaded.", {
+    build: ROUTER_BUILD,
+    applicationV2: popupCaptureInstalled,
+    applicationV1: legacyCaptureInstalled,
+    contextMenu: contextMenuCaptureInstalled
   });
 });

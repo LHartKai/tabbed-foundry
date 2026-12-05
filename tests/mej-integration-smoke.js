@@ -12,7 +12,7 @@ async function boot({
   mejActive = true,
   mejVersion = "14.02",
   standaloneActive = false,
-  registerThrows = false
+  routerAvailable = true
 } = {}) {
   const hooks = new Map();
   const registrations = [];
@@ -65,10 +65,10 @@ async function boot({
     modules: { get(id) { return modules.get(id) ?? null; } },
     MonksEnhancedJournal: mej
   };
+  game[Symbol.for("tabbed-foundry.applicationv2-router-installed")] = routerAvailable;
 
   const libWrapper = {
     register(packageId, target, fn, type) {
-      if (registerThrows) throw new Error("simulated libWrapper registration failure");
       registrations.push({ packageId, target, fn, type });
       return registrations.length;
     }
@@ -118,15 +118,18 @@ async function boot({
   assert.equal(state.active, true, "MEJ 14.02 integration is active");
   assert.deepEqual(
     { ...state.applied },
-    { fixType: true, pageRenderPromise: true, duplicateTabsOrder: true, pageStyles: true }
+    {
+      fixType: true,
+      pageRenderPromise: true,
+      duplicateTabsOrder: true,
+      navigationPromise: true,
+      pageStyles: true
+    }
   );
-  assert.equal(env.registrations.length, 1, "one MEJ-specific wrapper is registered through libWrapper");
-  assert.equal(env.registrations[0].packageId, "tabbed-foundry");
-  assert.equal(
-    env.registrations[0].target,
-    "foundry.applications.api.ApplicationV2.prototype.render"
-  );
-  assert.equal(env.registrations[0].type, "WRAPPER");
+  assert.equal(env.registrations.length, 0,
+    "MEJ compatibility does not register a second ApplicationV2.render wrapper");
+  assert.equal(typeof state.applyDuplicateTabsOrder, "function",
+    "the instance-local duplicate-tab patch is exposed to Tabbed's central router");
 
   // MEJ's missing-document compendium call becomes a safe no-op.
   assert.doesNotThrow(() => env.mej.fixType(undefined));
@@ -199,15 +202,62 @@ async function boot({
   }
 
   const enhancedJournal = new EnhancedJournal();
-  await env.registrations[0].fn.call(
-    enhancedJournal,
-    (...args) => env.ApplicationV2.prototype.render.apply(enhancedJournal, args),
-    true,
-    {}
-  );
+  state.applyDuplicateTabsOrder(enhancedJournal);
+  await enhancedJournal.render(true, {});
   assert.equal(enhancedJournal.tabs.length, 2);
   assert.equal(enhancedJournal.tabs[0].active, true, "the active duplicate survives without tabs.active being initialized");
   assert.equal(typeof enhancedJournal.tabs.active, "function", "Monk initializes tabs.active after duplicate removal");
+
+  // MEJ 14.02 starts open() without awaiting it from openJournalEntry().
+  // Tabbed's instance patch must serialize a subsequent route request behind
+  // that still-running navigation rather than allowing the two to race.
+  let finishFirstNavigation;
+  const openOrder = [];
+  enhancedJournal.open = function (document) {
+    openOrder.push(document.id);
+    if (document.id === "first-navigation") {
+      return new Promise(resolve => {
+        finishFirstNavigation = () => {
+          this.lastOpenedDocument = document;
+          resolve(true);
+        };
+      });
+    }
+    this.lastOpenedDocument = document;
+    return Promise.resolve(true);
+  };
+  assert.equal(state.applyNavigationPromise(enhancedJournal), true);
+  const firstNavigation = enhancedJournal.open({ id: "first-navigation" });
+  await Promise.resolve();
+  const secondNavigation = enhancedJournal.open({ id: "tabbed-navigation" });
+  await Promise.resolve();
+  assert.deepEqual(openOrder, ["first-navigation"],
+    "a second MEJ navigation waits while its previous asynchronous open is still active");
+  finishFirstNavigation();
+  await Promise.all([firstNavigation, secondNavigation]);
+  assert.deepEqual(openOrder, ["first-navigation", "tabbed-navigation"]);
+  assert.equal(enhancedJournal.lastOpenedDocument.id, "tabbed-navigation",
+    "the awaited Tabbed navigation completes last and owns the active MEJ destination");
+
+  // Static MEJ.openJournalEntry() calls journal.open() without awaiting it.
+  // When the resulting Journal sheet reaches Tabbed's router, it must await
+  // the existing in-flight open instead of invoking open() a second time.
+  const duplicatedTarget = {
+    id: "same-entry-page",
+    uuid: "JournalEntry.same-entry",
+    documentName: "JournalEntry"
+  };
+  const firstDuplicateRequest = enhancedJournal.open(duplicatedTarget);
+  const pendingLookup = enhancedJournal[Symbol.for("tabbed-foundry.mej-pending-navigation")];
+  assert.equal(typeof pendingLookup, "function");
+  assert.equal(pendingLookup(duplicatedTarget), firstDuplicateRequest,
+    "Tabbed can find and await MEJ's already-running Journal navigation");
+  const secondDuplicateRequest = enhancedJournal.open(duplicatedTarget);
+  assert.equal(secondDuplicateRequest, firstDuplicateRequest,
+    "repeated requests for the same in-flight JournalEntry share one Promise");
+  await secondDuplicateRequest;
+  assert.deepEqual(openOrder.slice(-1), ["same-entry-page"],
+    "MEJ open() is called only once for the same pending JournalEntry");
 
   // The page style hook is installed only for MEJ subsheets.
   const pageHook = (env.hooks.get("renderJournalPageSheet") ?? [])[0];
@@ -236,8 +286,9 @@ async function boot({
     /módulo separado/
   );
 
-  // Failure to register the MEJ wrapper is reported as a partial integration.
-  const failedWrapper = await boot({ registerThrows: true });
+  // Without the central ApplicationV2 router, the instance-local MEJ patch
+  // cannot be dispatched and the integration reports a partial status.
+  const failedWrapper = await boot({ routerAvailable: false });
   assert.equal(failedWrapper.registrations.length, 0);
   assert.equal(failedWrapper.game[Symbol.for("tabbed-foundry.integrations")].mejCompatibility.active, false);
 

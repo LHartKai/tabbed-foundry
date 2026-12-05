@@ -3,6 +3,7 @@ const MEJ_ID = "monks-enhanced-journal";
 const STANDALONE_COMPAT_ID = "mej-14-02-compat";
 const TARGET_MEJ_VERSION = "14.02";
 const PATCH_MARKER = Symbol.for("tabbed-foundry.mej-14-02-compat.v1");
+const MEJ_PENDING_NAVIGATION = Symbol.for("tabbed-foundry.mej-pending-navigation");
 const INTEGRATION_STATE = Symbol.for("tabbed-foundry.integrations");
 
 const integrationStatus = {
@@ -15,6 +16,7 @@ const integrationStatus = {
     fixType: false,
     pageRenderPromise: false,
     duplicateTabsOrder: false,
+    navigationPromise: false,
     pageStyles: false
   }
 };
@@ -139,36 +141,85 @@ function patchRemoveDuplicateTabsForInstance(instance) {
   return instance.removeDuplicateTabs === patched;
 }
 
-function installDuplicateTabsOrderPatch() {
-  if (installDuplicateTabsOrderPatch[PATCH_MARKER]) return true;
+function getMEJNavigationKeys(document) {
+  const keys = new Set();
+  if (document?.uuid) keys.add(String(document.uuid));
+  if (document?.id) keys.add(String(document.id));
+  const parent = document?.documentName === "JournalEntryPage"
+    ? document.parent
+    : null;
+  if (parent?.uuid) keys.add(String(parent.uuid));
+  if (parent?.id) keys.add(String(parent.id));
+  return [...keys];
+}
 
-  const ApplicationV2 = foundry.applications?.api?.ApplicationV2;
-  if (typeof ApplicationV2?.prototype?.render !== "function") return false;
-  if (typeof libWrapper === "undefined" || !game.modules.get("lib-wrapper")?.active) return false;
+function patchEnhancedJournalOpen(instance) {
+  const original = instance?.open;
+  if (typeof original !== "function") return false;
+  if (original[PATCH_MARKER]) return true;
 
-  try {
-    // Wrap render rather than ApplicationV2._preFirstRender. EnhancedJournal
-    // overrides _preFirstRender, and its mixin/super chain is not a reliable
-    // interception point. render runs before the first _preFirstRender call,
-    // so the instance-local fix is guaranteed to exist before Monk uses it.
-    libWrapper.register(
-      MODULE_ID,
-      "foundry.applications.api.ApplicationV2.prototype.render",
-      function (wrapped, ...args) {
-        if (this?.id === "MonksEnhancedJournal" || this?.constructor?.name === "EnhancedJournal") {
-          patchRemoveDuplicateTabsForInstance(this);
-        }
-        return wrapped(...args);
-      },
-      "WRAPPER"
+  // MEJ 14.02's static openJournalEntry() starts this async method but does
+  // not await it. Serialize distinct destinations, and coalesce a second
+  // request for the same JournalEntry while its first navigation is in flight.
+  let navigationQueue = Promise.resolve();
+  const pendingByDocument = new Map();
+  const getPendingNavigation = document => {
+    for (const key of getMEJNavigationKeys(document)) {
+      const pending = pendingByDocument.get(key);
+      if (pending) return pending;
+    }
+    return null;
+  };
+
+  const patchedOpen = function (document, ...args) {
+    const keys = getMEJNavigationKeys(document);
+    const existing = getPendingNavigation(document);
+    if (existing) return existing;
+
+    const invoke = () => Reflect.apply(original, this, [document, ...args]);
+    const navigation = navigationQueue.then(invoke, invoke);
+    for (const key of keys) pendingByDocument.set(key, navigation);
+
+    navigationQueue = navigation.then(
+      () => undefined,
+      () => undefined
     );
 
-    Object.defineProperty(installDuplicateTabsOrderPatch, PATCH_MARKER, { value: true });
-    return true;
-  } catch (error) {
-    console.error(`[${MODULE_ID}] Não foi possível registrar a correção de abas duplicadas do Monk's Journal via libWrapper.`, error);
-    return false;
-  }
+    const cleanup = () => {
+      for (const key of keys) {
+        if (pendingByDocument.get(key) === navigation) pendingByDocument.delete(key);
+      }
+    };
+    navigation.then(cleanup, cleanup);
+    return navigation;
+  };
+
+  Object.defineProperty(patchedOpen, PATCH_MARKER, { value: true });
+  Object.defineProperty(patchedOpen, "original", { value: original });
+  instance.open = patchedOpen;
+  Object.defineProperty(instance, MEJ_PENDING_NAVIGATION, {
+    configurable: true,
+    value: getPendingNavigation
+  });
+  return instance.open === patchedOpen;
+}
+
+function installDuplicateTabsOrderPatch() {
+  // ApplicationV2.prototype.render is already wrapped by Tabbed's central
+  // popup/ownership router. Registering a second libWrapper with the same
+  // package ID and target is rejected as a duplicate. The central wrapper
+  // applies this instance-local patch before delegating to Foundry.
+  const ApplicationV2 = foundry.applications?.api?.ApplicationV2;
+  const routerReady = game[Symbol.for("tabbed-foundry.applicationv2-router-installed")] === true;
+  return typeof ApplicationV2?.prototype?.render === "function" && routerReady;
+}
+
+function installNavigationPromisePatch() {
+  // The same central render wrapper applies the instance patch before the
+  // EnhancedJournal is used by a create-entry or document-link workflow.
+  const ApplicationV2 = foundry.applications?.api?.ApplicationV2;
+  const routerReady = game[Symbol.for("tabbed-foundry.applicationv2-router-installed")] === true;
+  return typeof ApplicationV2?.prototype?.render === "function" && routerReady;
 }
 
 function installPageStyleHook() {
@@ -238,7 +289,10 @@ Hooks.once("setup", () => {
 
   integrationStatus.applied.fixType = patchFixType(mej);
   integrationStatus.applied.pageRenderPromise = patchEnhancedJournalSheetRender(mej);
+  integrationStatus.applyDuplicateTabsOrder = instance => patchRemoveDuplicateTabsForInstance(instance);
+  integrationStatus.applyNavigationPromise = instance => patchEnhancedJournalOpen(instance);
   integrationStatus.applied.duplicateTabsOrder = installDuplicateTabsOrderPatch();
+  integrationStatus.applied.navigationPromise = installNavigationPromisePatch();
   integrationStatus.applied.pageStyles = installPageStyleHook();
   integrationStatus.active = Object.values(integrationStatus.applied).every(Boolean);
 

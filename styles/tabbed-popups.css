@@ -10,3 +10,31 @@
 .tabbed-foundry-popup > .window-content * {
   pointer-events: auto !important;
 }
+
+
+/* Legacy ApplicationV1 windows created by Tabbed children are relocated into
+   the detached host's content layer. They remain floating windows, but belong
+   to the Tabbed BrowserWindow rather than the main Foundry workspace. */
+.tabbed-foundry-legacy-overlays {
+  position: absolute;
+  inset: 0;
+  z-index: 100008;
+  overflow: visible;
+  pointer-events: none;
+}
+
+.tabbed-foundry-legacy-overlays > .tabbed-foundry-legacy-child {
+  pointer-events: auto !important;
+}
+
+
+/* DialogV2 modal prompts routed into Tabbed use a local shield. They must not
+   lock the primary Foundry document while their application lives in a
+   detached Electron window. The dialog itself has the higher popup z-index. */
+.tabbed-foundry-modal-shield {
+  position: absolute;
+  inset: 0;
+  z-index: 100004;
+  background: rgba(0, 0, 0, 0.28);
+  pointer-events: auto !important;
+}

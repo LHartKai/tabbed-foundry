@@ -26,7 +26,6 @@ const legacyHostCleanup = new WeakSet();
 const pendingRoutes = new WeakMap();
 const contextMenuOwners = new WeakMap();
 const contextMenuElementOwners = new WeakMap();
-const managedApplicationsCache = new WeakMap();
 const cleanedHostSessions = new WeakSet();
 const documentBindings = new WeakMap();
 const documentBindingEntries = new Set();
@@ -91,14 +90,7 @@ function isNativeFoundryUIApplication(app) {
   });
 }
 
-function invalidateManagedApplicationsCache() {
-  for (const targetHost of getTabbedHosts()) managedApplicationsCache.delete(targetHost);
-}
-
 function getManagedApplications(targetHost) {
-  const cached = managedApplicationsCache.get(targetHost);
-  if (cached) return cached;
-
   const applications = new Set();
   const pending = [
     ...(targetHost?._tabbedApps?.values?.() ?? []),
@@ -111,7 +103,6 @@ function getManagedApplications(targetHost) {
     applications.add(app);
     for (const child of app.children?.values?.() ?? []) pending.push(child);
   }
-  managedApplicationsCache.set(targetHost, applications);
   return applications;
 }
 
@@ -518,8 +509,6 @@ async function cleanupHostSession(targetHost) {
     removeLocalModalShield(app);
     if (modalOptionOverrides.has(app)) restoreDialogModalOption(app);
   }
-  managedApplicationsCache.delete(targetHost);
-
   const documents = [...documentBindingEntries]
     .filter(({ binding }) => binding.hosts.has(targetHost))
     .map(({ doc }) => doc);
@@ -950,7 +939,6 @@ function releaseModalShieldsForOrigin(targetHost, originContext) {
 
 function rememberOwnedApplication(app, targetHost, originContext = null) {
   if (!app || !targetHost) return;
-  managedApplicationsCache.delete(targetHost);
   applicationOwners.set(app, targetHost);
   if (originContext?.host === targetHost && originContext.sourceApps?.length) {
     // Persist the complete originating chain instead of only the immediately
@@ -1417,12 +1405,7 @@ function installLifecycleHooks() {
     if (host && win?.document) unbindHostFromDocument(host, win.document);
   });
 
-  Hooks.on("renderApplicationV2", app => {
-    invalidateManagedApplicationsCache();
-  });
-
   Hooks.on("closeApplicationV2", app => {
-    invalidateManagedApplicationsCache();
     applicationOwners.delete(app);
     applicationOriginContexts.delete(app);
     removeLocalModalShield(app);

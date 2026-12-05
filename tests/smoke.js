@@ -797,16 +797,16 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
   const nativeTokenTab = new env.TokenTab();
   nativeTokenTab.window.windowId = null;
   assert.equal(await nativeCall(nativeTokenTab, { source: "native-token-tab" }), "native-detach");
-  assert.equal(nativeTokenTab.nativeDetachCalls, 1);
+  assert.equal(nativeTokenTab.nativeCalls, 1);
   assert.equal(nativeTokenTab.parent, null);
   const nativeRegionTab = new env.RegionTab();
   nativeRegionTab.window.windowId = null;
   assert.equal(await nativeCall(nativeRegionTab, { source: "native-region-tab" }), "native-detach");
-  assert.equal(nativeRegionTab.nativeDetachCalls, 1);
+  assert.equal(nativeRegionTab.nativeCalls, 1);
   const nativeDirectory = new env.AbstractSidebarTab();
   nativeDirectory.window.windowId = null;
   assert.equal(await nativeCall(nativeDirectory, { source: "native-sidebar-tab" }), "native-detach");
-  assert.equal(nativeDirectory.nativeDetachCalls, 1);
+  assert.equal(nativeDirectory.nativeCalls, 1);
 
   await assert.rejects(
     bindingHost._adoptApplication(nativeTokenTab),
@@ -1006,8 +1006,6 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
       this.changedTabs.push({ tab, group, options });
     }
   }
-  env.context.CONFIG.ui.macroSessionTab = MacroSessionTab;
-
   const originalTab = new MacroSessionTab({
     id: "original-macro-session-tab",
     uniqueId: "macroSessionTab"

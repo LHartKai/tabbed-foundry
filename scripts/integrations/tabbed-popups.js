@@ -62,7 +62,7 @@ function isTabbedHost(app) {
 
 function isNativeFoundryUIApplication(app) {
   if (!app || app === globalThis.ui?.sidebar) return Boolean(app);
-  const sharedPredicate = game[Symbol.for("tabbed-foundry.is-native-sidebar-application")];
+  const sharedPredicate = game[Symbol.for("tabbed-foundry.is-native-foundry-ui-application")];
   if (typeof sharedPredicate === "function") {
     try {
       if (sharedPredicate(app)) return true;

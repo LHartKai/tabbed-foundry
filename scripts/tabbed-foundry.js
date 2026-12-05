@@ -864,6 +864,9 @@ class TabbedFoundryHost extends HandlebarsApplication {
     this._dividerCleanup = null;
     this._transitionQueue = Promise.resolve();
     this._detachingHostPromise = null;
+    this._closingTabApplications = new Map();
+    this._sessionClosing = false;
+    this._hostClosePromise = null;
     this._persistQueue = Promise.resolve();
     this._pendingPersistSnapshot = null;
     this._persistTimer = null;
@@ -881,9 +884,105 @@ class TabbedFoundryHost extends HandlebarsApplication {
       this._finishDragSession(false);
       this._stopDividerResize({ persist: false });
       if (host === this) host = null;
-      if (this._persistLayoutToSettings) this.persistLayout({ flush: true });
+      this._sessionClosing = true;
     });
     this.addEventListener("position", this._boundLayout);
+  }
+
+  close(options = {}) {
+    if (this._hostClosePromise) return this._hostClosePromise;
+
+    // Mark the host as closing synchronously. A detach or popup created while
+    // child windows are being disposed must not reuse this session.
+    this._sessionClosing = true;
+    if (host === this) host = null;
+
+    this._hostClosePromise = (async () => {
+      const childApplications = new Set([
+        ...(this._tabbedApps?.values?.() ?? []),
+        ...(this.children?.values?.() ?? [])
+      ]);
+      const alreadyClosing = new Set(this._closingTabApplications.values());
+
+      this._removeLayoutObservers();
+      this._closeTabContextMenu();
+      this._finishDragSession(false);
+      this._dragSession = null;
+      this._stopDividerResize({ persist: false });
+
+      // Remove per-child listeners before closing children so their close
+      // events cannot recursively mutate a session that is already shutting
+      // down.
+      for (const listeners of this._childListeners.values()) {
+        listeners.app.removeEventListener("render", listeners.onRender);
+        listeners.app.removeEventListener("position", listeners.onPosition);
+        listeners.app.removeEventListener("close", listeners.onClose);
+      }
+
+      for (const app of childApplications) this._clearChildPresentation(app);
+
+      // Also clear router ownership and close any legacy ApplicationV1
+      // overlays that do not live in ApplicationV2.children.
+      try {
+        await game[Symbol.for("tabbed-foundry.close-host-session")]?.(this);
+      } catch (error) {
+        console.error("[" + MODULE_ID + "] Falha ao limpar o roteamento da sessão.", error);
+      }
+
+      const closeTasks = [...alreadyClosing];
+      for (const app of childApplications) {
+        if (!app || app === this || closeTasks.some(task => task?.application === app)) continue;
+        if (!app.rendered || typeof app.close !== "function") continue;
+        closeTasks.push(Promise.resolve().then(() => app.close({ force: true })));
+      }
+      const results = await Promise.allSettled(closeTasks);
+      for (const result of results) {
+        if (result.status === "rejected") {
+          console.warn("[" + MODULE_ID + "] Uma aplicação filha não pôde ser fechada durante o encerramento da sessão.", result.reason);
+        }
+      }
+
+      // The child close lifecycle normally removes these entries. Clear any
+      // leftovers as a defensive measure against stale parent references
+      // after the detached window has been refreshed with F5.
+      for (const [id, app] of [...(this.children?.entries?.() ?? [])]) {
+        if (!app?.rendered) this.children.delete(id);
+      }
+
+      this._tabbedApps.clear();
+      this._childListeners.clear();
+      this._originalPositions.clear();
+      this._detachingApps.clear();
+      this._closingTabApplications.clear();
+      this._pendingRestore = null;
+      this._pendingApplicationRestores = new WeakMap();
+      this._paneContentElements.clear();
+      this._layoutTree = this._createPane();
+      this._activePaneId = this._layoutTree.id;
+
+      // Cancel deferred writes and wait for any already-started settings write
+      // before clearing the saved layout. Otherwise an old snapshot could
+      // finish after close and resurrect the session on the next F5.
+      if (this._persistTimer !== null) {
+        clearTimeout(this._persistTimer);
+        this._persistTimer = null;
+      }
+      this._pendingPersistSnapshot = null;
+      for (const resolve of this._persistWaiters.splice(0)) resolve();
+
+      if (this._persistLayoutToSettings) {
+        try {
+          await this._persistQueue;
+          await game.settings.set(MODULE_ID, SETTING_LAYOUT_STATE, null);
+        } catch (error) {
+          console.error("[" + MODULE_ID + "] Não foi possível limpar a sessão salva ao fechar o Tabbed Foundry.", error);
+        }
+      }
+
+      return super.close(options);
+    })();
+
+    return this._hostClosePromise;
   }
 
   _createPane() {
@@ -1260,7 +1359,7 @@ class TabbedFoundryHost extends HandlebarsApplication {
   }
 
   persistLayout({ flush = false } = {}) {
-    if (!this._persistLayoutToSettings || this._restoringLayout) return this._persistQueue;
+    if (this._sessionClosing || !this._persistLayoutToSettings || this._restoringLayout) return this._persistQueue;
 
     // Defer serialization as well as the settings write. Previously each
     // close/activation serialized every open application's options and
@@ -1853,13 +1952,10 @@ class TabbedFoundryHost extends HandlebarsApplication {
         close.textContent = "×";
         close.title = "Fechar aplicação";
         close.setAttribute("aria-label", "Fechar " + activate.textContent);
-        close.addEventListener("click", async (event) => {
+        close.addEventListener("click", (event) => {
+          event.preventDefault();
           event.stopPropagation();
-          try {
-            await app.close();
-          } catch (error) {
-            console.error("[" + MODULE_ID + "] Erro ao fechar aplicação pela aba.", error);
-          }
+          this._closeTabApplication(app);
         });
 
         tab.addEventListener("dragstart", (event) => this._startTabDrag(event, app, doc));
@@ -2302,6 +2398,54 @@ class TabbedFoundryHost extends HandlebarsApplication {
 
   _onChildClosed(id) {
     this.release(id);
+  }
+
+  _closeTabApplication(app) {
+    const id = String(app?.id ?? "");
+    if (!id || !this._tabbedApps.has(id) || this._closingTabApplications.has(id)) return;
+
+    const previousTree = this._cloneLayoutNode(this._layoutTree);
+    const previousActivePaneId = this._activePaneId;
+    const previousPosition = this._originalPositions.get(id);
+
+    // Remove the tab and switch the visible pane before invoking an arbitrary
+    // third-party close lifecycle. Some ApplicationV2.close() methods await
+    // several hooks; that latency must not block the user's click feedback.
+    this._closingTabApplications.set(id, Promise.resolve());
+    this.release(id, { restorePosition: false, closeWhenEmpty: false });
+
+    const closeTask = (async () => {
+      try {
+        await app.close();
+      } catch (error) {
+        console.error("[" + MODULE_ID + "] Erro ao fechar aplicação pela aba.", error);
+
+        // If close was rejected and the application is still alive, restore
+        // its previous tab position instead of leaving an orphaned child.
+        if (app.rendered && this.rendered && !this._sessionClosing) {
+          this._layoutTree = previousTree;
+          this._activePaneId = previousActivePaneId;
+          if (previousPosition) this._originalPositions.set(id, previousPosition);
+          try {
+            await this._adoptApplication(app, {}, { preserveLayout: true });
+          } catch (restoreError) {
+            console.error("[" + MODULE_ID + "] Não foi possível restaurar a guia após falha no fechamento.", restoreError);
+          }
+        }
+      } finally {
+        this._closingTabApplications.delete(id);
+        if (!this._sessionClosing && this.rendered && this._tabbedApps.size === 0) {
+          try {
+            await this.close();
+          } catch (hostCloseError) {
+            console.error("[" + MODULE_ID + "] Não foi possível fechar a janela Tabbed vazia.", hostCloseError);
+          }
+        }
+      }
+    })();
+
+    this._closingTabApplications.set(id, closeTask);
+    return closeTask;
   }
 
   _clearChildPresentation(app) {

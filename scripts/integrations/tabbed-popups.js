@@ -60,7 +60,7 @@ function isTabbedHost(app) {
   return Boolean(app && getTabbedHosts().includes(app));
 }
 
-function isNativeSidebarApplication(app) {
+function isNativeFoundryUIApplication(app) {
   if (!app || app === globalThis.ui?.sidebar) return Boolean(app);
   const sharedPredicate = game[Symbol.for("tabbed-foundry.is-native-sidebar-application")];
   if (typeof sharedPredicate === "function") {
@@ -206,7 +206,7 @@ function getFrontApplicationOwnerContext({ preferRecentInteraction = false } = {
 
 function getOwnerContext(app) {
   // Native Sidebar tabs and PlaceableTabs remain part of Foundry's workspace.
-  if (isNativeSidebarApplication(app)) return null;
+  if (isNativeFoundryUIApplication(app)) return null;
 
   const parentHost = findHostInParentChain(app);
   if (parentHost) {
@@ -913,7 +913,7 @@ async function routeApplication(app, targetHost, options, originContext, nativeR
     !(app instanceof ApplicationV2) ||
     !targetHost?.rendered ||
     app === targetHost ||
-    isNativeSidebarApplication(app)
+    isNativeFoundryUIApplication(app)
   ) {
     return nativeRender();
   }
@@ -1025,12 +1025,12 @@ function installApplicationCapture() {
       "foundry.applications.api.ApplicationV2.prototype.render",
       function (wrapped, options = {}, legacyOptions = {}) {
         if (isTabbedHost(this)) return wrapped(options, legacyOptions);
-        if (isNativeSidebarApplication(this)) {
+        if (isNativeFoundryUIApplication(this)) {
           lastRoutingDecision = {
             build: ROUTER_BUILD,
             type: "native",
             application: this?.constructor?.name ?? "Unknown",
-            reason: "native-foundry-sidebar-application"
+            reason: "native-foundry-ui-application"
           };
           return wrapped(options, legacyOptions);
         }
@@ -1321,7 +1321,7 @@ function installLifecycleHooks() {
     // Recovery path for an ApplicationV2 that bypassed render() routing but
     // was still rendered into a Document owned by one Tabbed host.
     const host = getHostForDocument(doc);
-    if (isNativeSidebarApplication(app) || !host || app?.parent || isManagedByHost(app, host)) return;
+    if (isNativeFoundryUIApplication(app) || !host || app?.parent || isManagedByHost(app, host)) return;
     if (!(app instanceof ApplicationV2)) return;
 
     Promise.resolve().then(async () => {

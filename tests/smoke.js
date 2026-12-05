@@ -234,6 +234,16 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
     "combat",
     "a CONFIG.ui.combat subclass retains the native combat sidebar identity"
   );
+  assert.equal(
+    env.context.getSidebarTabName({
+      className: "ParanormalActionCombatTracker",
+      id: "combat-popout",
+      tabName: "combat",
+      identity: { uniqueId: "combat" }
+    }),
+    "combat",
+    "the saved OP2 tracker subclass resolves back to CONFIG.ui.combat after a reload"
+  );
 
   const combatMacroClone = await env.context.reopenSessionApplication({
     id: "combat-popout",

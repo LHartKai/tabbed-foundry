@@ -8,7 +8,7 @@
  */
 const MODULE_ID = "tabbed-foundry";
 const POPUP_CLASS = "tabbed-foundry-popup";
-const ROUTER_BUILD = "2026-12-04-mej-origin-chain-local-modal-v1";
+const ROUTER_BUILD = "2026-12-05-mej-serialized-navigation-sidebar-exclusion-lazy-primary-listeners-v1";
 let lastRoutingDecision = null;
 
 const { ApplicationV2, DialogV2 } = foundry.applications.api;
@@ -31,6 +31,7 @@ const documentHosts = new WeakMap();
 const hostDocumentRefs = new WeakMap();
 const detachedWindowHosts = new Map();
 const hostDocumentCleanup = new WeakSet();
+const boundHosts = new Set();
 const interactionContexts = new WeakMap();
 let activeTabbedContext = null;
 let primaryDocumentBinding = null;
@@ -120,16 +121,36 @@ function getActiveTabbedContext() {
 
 function getFrontApplicationOwnerContext() {
   const frontApp = ApplicationV2.frontApp ?? globalThis.ui?.activeWindow ?? null;
-  if (!frontApp) return null;
+  const frontHost = frontApp
+    ? (findHostInParentChain(frontApp) ?? applicationOwners.get(frontApp))
+    : null;
+  const activeContext = getActiveTabbedContext();
 
-  const frontHost = findHostInParentChain(frontApp) ?? applicationOwners.get(frontApp);
+  // A captured interaction in a different Tabbed Document is stronger evidence
+  // than a stale process-wide frontApp left behind by an Electron focus change.
+  if (activeContext && activeContext.host !== frontHost) {
+    const managed = getManagedApplications(activeContext.host);
+    const sourceApps = (activeContext.sourceApps ?? []).filter(app =>
+      app?.rendered && managed.has(app) &&
+      app.element?.ownerDocument === activeContext.document
+    );
+    const contextIsAnchored = sourceApps.length > 0 ||
+      getHostForDocument(activeContext.document) === activeContext.host;
+    if (contextIsAnchored) {
+      return {
+        host: activeContext.host,
+        document: activeContext.document,
+        sourceApps
+      };
+    }
+  }
+
   if (!frontHost?.rendered || !getTabbedHosts().includes(frontHost)) return null;
 
   // In a two-step flow (for example, MEJ -> create dialog -> new Journal),
   // frontApp can be the intermediate dialog while the latest captured
   // interaction context still carries the originating source. Keep both;
   // getOriginatingApplications() will expand the recorded ancestry.
-  const activeContext = getActiveTabbedContext();
   const sourceApps = new Set([frontApp]);
   if (activeContext?.host === frontHost) {
     for (const sourceApp of activeContext.sourceApps ?? []) {
@@ -147,6 +168,10 @@ function getFrontApplicationOwnerContext() {
 }
 
 function getOwnerContext(app) {
+  // Foundry's root Sidebar must remain in the primary workspace, even if
+  // another Tabbed app was the last active interaction.
+  if (app === globalThis.ui?.sidebar) return null;
+
   const parentHost = findHostInParentChain(app);
   if (parentHost) {
     return {
@@ -313,6 +338,9 @@ function rememberContextMenu(menu, context) {
 function bindHostDocument(targetHost, doc) {
   if (!targetHost || !doc) return;
 
+  boundHosts.add(targetHost);
+  bindPrimaryWorkspaceDocument();
+
   const previousDoc = hostDocumentRefs.get(targetHost);
   if (previousDoc && previousDoc !== doc) unbindHostFromDocument(targetHost, previousDoc);
 
@@ -335,6 +363,8 @@ function bindHostDocument(targetHost, doc) {
       for (const [id, owner] of detachedWindowHosts) {
         if (owner === targetHost) detachedWindowHosts.delete(id);
       }
+      boundHosts.delete(targetHost);
+      if (boundHosts.size === 0) unbindPrimaryWorkspaceDocument();
     }, { once: true });
   }
 
@@ -451,6 +481,18 @@ function bindPrimaryWorkspaceDocument() {
 
   for (const type of INTERACTION_EVENTS) doc.addEventListener(type, listener, true);
   primaryDocumentBinding = { document: doc, listener };
+}
+
+function unbindPrimaryWorkspaceDocument() {
+  const binding = primaryDocumentBinding;
+  if (!binding) return;
+  for (const type of INTERACTION_EVENTS) {
+    binding.document.removeEventListener(type, binding.listener, true);
+  }
+  const context = interactionContexts.get(binding.document);
+  if (context) interactionContexts.delete(binding.document);
+  if (activeTabbedContext?.document === binding.document) activeTabbedContext = null;
+  primaryDocumentBinding = null;
 }
 
 function findHostForWindow(windowId, doc = null) {
@@ -608,7 +650,7 @@ function didMEJNavigateToDocument(sourceApp, targetDocument) {
   return true;
 }
 
-function getMEJNavigationDiagnostics(sourceApp, targetDocument) {
+function getMEJNavigationDiagnostics(sourceApp, targetDocument, app = null, embedded = false) {
   const targetEntity = targetDocument?.documentName === "JournalEntryPage"
     ? targetDocument.parent
     : targetDocument;
@@ -627,7 +669,12 @@ function getMEJNavigationDiagnostics(sourceApp, targetDocument) {
     activeTabId: activeTab?.id ?? null,
     tabCount: sourceApp?.tabs?.length ?? null,
     appDocumentUuid: sourceApp?.document?.uuid ?? null,
-    subsheetDocumentUuid: sourceApp?.subsheet?.document?.uuid ?? null
+    subsheetDocumentUuid: sourceApp?.subsheet?.document?.uuid ?? null,
+    embeddedInSource: embedded,
+    renderedAppId: app?.id ?? null,
+    renderedAppParentId: app?.parent?.id ?? null,
+    renderedAppDocumentUrl: getApplicationDocument(app)?.URL ?? null,
+    sourceDocumentUrl: getApplicationDocument(sourceApp)?.URL ?? null
   };
 }
 
@@ -827,7 +874,12 @@ async function routeApplication(app, targetHost, options, originContext, nativeR
       }
       console.warn(
         "[" + MODULE_ID + "] O Monk's Enhanced Journal não confirmou a navegação para o Journal criado; a ficha seguirá pelo roteamento normal do Tabbed Foundry.",
-        getMEJNavigationDiagnostics(internalNavigation.sourceApp, internalNavigation.targetDocument)
+        getMEJNavigationDiagnostics(
+          internalNavigation.sourceApp,
+          internalNavigation.targetDocument,
+          app,
+          embedded
+        )
       );
     } catch (error) {
       console.error(
@@ -915,7 +967,9 @@ function installApplicationCapture() {
         // existing central wrapper instead of registering another wrapper
         // for ApplicationV2.prototype.render under the same module ID.
         if (this?.id === "MonksEnhancedJournal" || this?.constructor?.name === "EnhancedJournal") {
-          game[Symbol.for("tabbed-foundry.integrations")]?.mejCompatibility?.applyDuplicateTabsOrder?.(this);
+          const compatibility = game[Symbol.for("tabbed-foundry.integrations")]?.mejCompatibility;
+          compatibility?.applyDuplicateTabsOrder?.(this);
+          compatibility?.applyNavigationPromise?.(this);
         }
 
         const context = getOwnerContext(this);
@@ -1184,8 +1238,6 @@ function bindHostDocumentIfReady(targetHost, doc) {
 }
 
 function installLifecycleHooks() {
-  bindPrimaryWorkspaceDocument();
-
   Hooks.on("renderApplicationV2", (app, element) => {
     const doc = element?.ownerDocument ?? getApplicationDocument(app);
     if (isTabbedHost(app)) {
@@ -1196,7 +1248,7 @@ function installLifecycleHooks() {
     // Recovery path for an ApplicationV2 that bypassed render() routing but
     // was still rendered into a Document owned by one Tabbed host.
     const host = getHostForDocument(doc);
-    if (!host || app?.parent || isManagedByHost(app, host)) return;
+    if (app === globalThis.ui?.sidebar || !host || app?.parent || isManagedByHost(app, host)) return;
     if (!(app instanceof ApplicationV2)) return;
 
     Promise.resolve().then(async () => {

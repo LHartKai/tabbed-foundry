@@ -906,10 +906,17 @@ class TabbedFoundryHost extends HandlebarsApplication {
     if (host === this) host = null;
 
     this._hostClosePromise = (async () => {
-      const childApplications = new Set([
+      const childApplications = new Set();
+      const pendingChildren = [
         ...(this._tabbedApps?.values?.() ?? []),
         ...(this.children?.values?.() ?? [])
-      ]);
+      ];
+      while (pendingChildren.length) {
+        const child = pendingChildren.pop();
+        if (!child || child === this || childApplications.has(child)) continue;
+        childApplications.add(child);
+        for (const nested of child.children?.values?.() ?? []) pendingChildren.push(nested);
+      }
       const alreadyClosingIds = new Set(this._closingTabApplications.keys());
       const closeTasks = [...this._closingTabApplications.values()];
 

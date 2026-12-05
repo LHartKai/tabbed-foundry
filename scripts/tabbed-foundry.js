@@ -512,6 +512,71 @@ function getSerializableApplicationOptions(app) {
   return options;
 }
 
+function getSessionApplicationRecreation(app) {
+  const className = app?.constructor?.name ?? "";
+  const identity = getApplicationIdentity(app);
+  const options = getSerializableApplicationOptions(app);
+
+  if (isMonksEnhancedJournalRecord({
+    id: app?.id,
+    className,
+    identity
+  })) {
+    return {
+      type: "monks-enhanced-journal",
+      className,
+      options
+    };
+  }
+
+  const op2Openers = {
+    PainelInvestigacao: "painelInvestigacao",
+    PainelAcaoApp: "painelAcao"
+  };
+  if (op2Openers[className]) {
+    return {
+      type: "op2-panel",
+      opener: op2Openers[className],
+      className,
+      options
+    };
+  }
+
+  // Capture the actual Foundry sidebar registry key now. Do not try to infer
+  // it later from a live pop-out which may have been closed in the meantime.
+  const tabName = getSidebarTabName({ className, identity });
+  const TabClass = tabName ? CONFIG.ui?.[tabName] : null;
+  if (typeof TabClass === "function" && TabClass.name === className) {
+    return {
+      type: "sidebar-tab",
+      tabName,
+      uniqueId: identity.uniqueId ?? app?.tabName ?? tabName,
+      className,
+      options
+    };
+  }
+
+  const documentUuid = getApplicationDocumentUuid(app);
+  if (documentUuid) {
+    return {
+      type: "document-sheet",
+      documentUuid,
+      className,
+      options
+    };
+  }
+
+  // Generic third-party ApplicationV2 classes are not serializable. Keep the
+  // source-based fallback for backwards compatibility, but make that
+  // dependency explicit in the macro payload instead of pretending it is a
+  // self-contained factory.
+  return {
+    type: "live-class",
+    className,
+    options
+  };
+}
+
 function findSessionApplicationSource(record) {
   const apps = getOpenApplications().filter(app =>
     app instanceof ApplicationV2 && app.constructor?.name === record.className
@@ -692,13 +757,20 @@ async function resolveKnownSessionApplicationClass(record) {
 
 async function reopenSessionApplication(record, sessionId) {
   if (!record || !record.className) return null;
-  const source = findSessionApplicationSource(record);
-  const isMejRecord = isMonksEnhancedJournalRecord(record);
+  const recreation = record.recreation ?? null;
+  const isMejRecord = isMonksEnhancedJournalRecord(record) ||
+    recreation?.type === "monks-enhanced-journal";
+  const source = recreation?.type === "live-class" || !recreation
+    ? findSessionApplicationSource(record)
+    : null;
   // EnhancedJournal is the outer application; its saved document UUID points
   // to its internal JournalEntrySheet and must never be used to clone the tab.
   const documentUuid = isMejRecord
     ? null
-    : record.documentUuid ?? record.identity?.documentUuid ?? null;
+    : recreation?.documentUuid ??
+      record.documentUuid ??
+      record.identity?.documentUuid ??
+      null;
   let document = null;
   if (documentUuid && typeof fromUuid === "function") {
     try {
@@ -708,28 +780,66 @@ async function reopenSessionApplication(record, sessionId) {
     }
   }
 
-  let ApplicationClass = source?.constructor ?? null;
+  const capturedOptions = recreation?.options ?? record.options ?? {};
+  let ApplicationClass = null;
   let options = {
-    ...(record.options ?? {}),
+    ...capturedOptions,
     id: createSessionApplicationId(sessionId, record)
   };
-  if (document) options.document = document;
 
-  // Core sidebar tabs can be created from CONFIG.ui even after their original
-  // pop-out has been moved into another Tabbed instance.
-  const tabName = record.tabName || getSidebarTabName(record);
-  const TabClass = tabName ? CONFIG.ui?.[tabName] : null;
-  if (typeof TabClass === "function" && TabClass.name === record.className) {
-    ApplicationClass = TabClass;
-    options.uniqueId = record.identity?.uniqueId ?? tabName;
-  }
-
-  if (!ApplicationClass && document?.sheet instanceof ApplicationV2) {
-    ApplicationClass = document.sheet.constructor;
-  }
-
-  if (!ApplicationClass) {
+  // These descriptors are stored inside the Macro itself. Recreating one of
+  // these applications does not depend on its former instance, its parent,
+  // Tabbed's persisted layout, or a source window remaining open.
+  if (recreation?.type === "sidebar-tab") {
+    const tabName = recreation.tabName;
+    const TabClass = tabName ? CONFIG.ui?.[tabName] : null;
+    if (typeof TabClass === "function" && TabClass.name === recreation.className) {
+      ApplicationClass = TabClass;
+      options.uniqueId = recreation.uniqueId ?? tabName;
+    } else {
+      console.warn(
+        "[" + MODULE_ID + "] A classe registrada da aba nativa '" + String(tabName) +
+        "' não está disponível para recriar " + record.title + "."
+      );
+      return null;
+    }
+  } else if (recreation?.type === "document-sheet") {
+    if (document?.sheet instanceof ApplicationV2) {
+      ApplicationClass = document.sheet.constructor;
+      options.document = document;
+    }
+  } else if (
+    recreation?.type === "op2-panel" ||
+    recreation?.type === "monks-enhanced-journal"
+  ) {
     ApplicationClass = await resolveKnownSessionApplicationClass(record);
+  } else {
+    // Compatibility path for older macros and third-party classes which do
+    // not expose a serializable factory through a Foundry/module registry.
+    ApplicationClass = source?.constructor ?? null;
+    if (recreation?.type === "live-class" && !source) {
+      console.warn(
+        "[" + MODULE_ID + "] A guia " + record.title +
+        " não possui uma fábrica pública; o macro precisa que a aplicação original ainda esteja aberta."
+      );
+    }
+    if (!ApplicationClass && document?.sheet instanceof ApplicationV2) {
+      ApplicationClass = document.sheet.constructor;
+      options.document = document;
+    }
+    if (!ApplicationClass) ApplicationClass = await resolveKnownSessionApplicationClass(record);
+
+    // Compatibility with macros created before recreation descriptors existed.
+    const tabName = record.tabName || getSidebarTabName(record);
+    const TabClass = tabName ? CONFIG.ui?.[tabName] : null;
+    if (
+      !ApplicationClass &&
+      typeof TabClass === "function" &&
+      TabClass.name === record.className
+    ) {
+      ApplicationClass = TabClass;
+      options.uniqueId = record.identity?.uniqueId ?? tabName;
+    }
   }
 
   if (typeof ApplicationClass !== "function") {
@@ -1366,6 +1476,7 @@ class TabbedFoundryHost extends HandlebarsApplication {
         identity: getApplicationIdentity(app),
         options: getSerializableApplicationOptions(app),
         tabName: typeof app.tabName === "string" ? app.tabName : null,
+        recreation: getSessionApplicationRecreation(app),
         tabGroups: cloneSerializableValue(app.tabGroups) ?? null
       });
     }
@@ -1502,6 +1613,7 @@ class TabbedFoundryHost extends HandlebarsApplication {
         identity: getRecordIdentity(record),
         options: cloneSerializableValue(record.options ?? {}) ?? {},
         tabName: record.tabName == null ? null : String(record.tabName),
+        recreation: cloneSerializableValue(record.recreation) ?? null,
         tabGroups: cloneSerializableValue(record.tabGroups) ?? null
       }))
     };
@@ -1541,8 +1653,31 @@ class TabbedFoundryHost extends HandlebarsApplication {
         continue;
       }
 
-      if (!this._tabbedApps.has(app.id)) {
-        const restored = await this.restorePendingApplication(app, cloneApplications ? record : null);
+      if (cloneApplications) {
+        // Macro sessions have their own recreation recipe. Adopt the fresh
+        // instance directly into the captured pane instead of routing it
+        // through the live-layout pending matcher, whose cleanup lifecycle is
+        // intentionally independent from macro documents.
+        try {
+          await this._adoptMacroApplication(app, record);
+        } catch (error) {
+          console.warn(
+            "[" + MODULE_ID + "] A aplicação " + record.title +
+            " foi recriada, mas não pôde ser anexada à sessão do macro.",
+            {
+              savedId: record.id,
+              restoredId: app.id,
+              savedClass: record.className,
+              restoredClass: app.constructor?.name,
+              parentId: app.parent?.id ?? null,
+              workspaceId: workspaceAnchor?.id ?? null,
+              recreation: record.recreation?.type ?? "legacy",
+              error
+            }
+          );
+        }
+      } else if (!this._tabbedApps.has(app.id)) {
+        const restored = await this.restorePendingApplication(app);
         if (!restored) {
           console.warn(
             "[" + MODULE_ID + "] A aplicação " + record.title +
@@ -1583,6 +1718,51 @@ class TabbedFoundryHost extends HandlebarsApplication {
       this._collectLayoutIds(node.second, prefix, ids);
     }
     return ids;
+  }
+
+  async _adoptMacroApplication(app, record) {
+    if (!(app instanceof ApplicationV2) || app === this || !record) {
+      throw new TypeError("A aplicação recriada para o macro é inválida.");
+    }
+    if (app.parent && app.parent !== workspaceAnchor) {
+      throw new Error("A aplicação recriada já pertence a outra janela.");
+    }
+
+    const previousId = String(record.id);
+    const nextId = String(app.id);
+    if (this._tabbedApps.has(nextId)) {
+      throw new Error("A instância recriada já está registrada nesta sessão.");
+    }
+
+    this._replaceLayoutAppId(previousId, nextId);
+    try {
+      await this._adoptApplication(app, {}, { preserveLayout: true });
+
+      const savedTabGroups = record.tabGroups ?? {};
+      for (const [group, tab] of Object.entries(savedTabGroups)) {
+        if (typeof tab !== "string" || !tab || typeof app.changeTab !== "function") continue;
+        try {
+          app.changeTab(tab, group, { force: true });
+        } catch (error) {
+          console.warn(
+            "[" + MODULE_ID + "] Não foi possível restaurar a guia interna '" + tab +
+            "' do grupo '" + group + "' em " + record.title + ".",
+            error
+          );
+        }
+      }
+
+      this._pendingRestore.apps = this._pendingRestore.apps.filter(item => item !== record);
+      delete app._tabbedRestoredTabGroups;
+      this._renderWorkspace();
+      return true;
+    } catch (error) {
+      this._replaceLayoutAppId(nextId, previousId);
+      if (app.parent === this) {
+        this.release(nextId, { restorePosition: false, closeWhenEmpty: false });
+      }
+      throw error;
+    }
   }
 
   async restorePendingApplication(app, recordHint = null) {

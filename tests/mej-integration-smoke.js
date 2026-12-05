@@ -197,7 +197,7 @@ async function boot({
 
   // The duplicate-tab fix is exported to Tabbed's central ApplicationV2 router.
   assert.equal(typeof state.applyDuplicateTabsOrder, "function");
-  const duplicateJournal = new EnhancedJournalMock();
+  const duplicateJournal = new EnhancedJournal();
   duplicateJournal.tabs = [
     { entityId: "journal-a", active: false },
     { entityId: "journal-a", active: true },
@@ -211,12 +211,8 @@ async function boot({
     "MEJ does not register a duplicate ApplicationV2.render wrapper");
 
   const enhancedJournal = new EnhancedJournal();
-  await env.registrations[0].fn.call(
-    enhancedJournal,
-    (...args) => env.ApplicationV2.prototype.render.apply(enhancedJournal, args),
-    true,
-    {}
-  );
+  state.applyDuplicateTabsOrder(enhancedJournal);
+  await enhancedJournal.render(true, {});
   assert.equal(enhancedJournal.tabs.length, 2);
   assert.equal(enhancedJournal.tabs[0].active, true, "the active duplicate survives without tabs.active being initialized");
   assert.equal(typeof enhancedJournal.tabs.active, "function", "Monk initializes tabs.active after duplicate removal");

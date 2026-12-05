@@ -12,7 +12,7 @@ async function boot({
   mejActive = true,
   mejVersion = "14.02",
   standaloneActive = false,
-  registerThrows = false
+  routerAvailable = true
 } = {}) {
   const hooks = new Map();
   const registrations = [];
@@ -68,7 +68,6 @@ async function boot({
 
   const libWrapper = {
     register(packageId, target, fn, type) {
-      if (registerThrows) throw new Error("simulated libWrapper registration failure");
       registrations.push({ packageId, target, fn, type });
       return registrations.length;
     }
@@ -104,7 +103,7 @@ async function boot({
 
   // This unit test isolates the MEJ module and simulates the central router
   // already installed by the earlier Tabbed integration script.
-  game[Symbol.for("tabbed-foundry.applicationv2-router-installed")] = true;
+  game[Symbol.for("tabbed-foundry.applicationv2-router-installed")] = routerAvailable;
   vm.runInNewContext(source, context, { filename: "monks-enhanced-journal.js" });
   for (const callback of hooks.get("setup") ?? []) await callback();
 
@@ -248,8 +247,9 @@ async function boot({
     /módulo separado/
   );
 
-  // Failure to register the MEJ wrapper is reported as a partial integration.
-  const failedWrapper = await boot({ registerThrows: true });
+  // If the central ApplicationV2 router is unavailable, the MEJ duplicate-tab
+  // shim cannot be dispatched and the integration must report partial status.
+  const failedWrapper = await boot({ routerAvailable: false });
   assert.equal(failedWrapper.registrations.length, 0);
   assert.equal(failedWrapper.game[Symbol.for("tabbed-foundry.integrations")].mejCompatibility.active, false);
 

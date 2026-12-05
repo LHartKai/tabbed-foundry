@@ -120,13 +120,10 @@ async function boot({
     { ...state.applied },
     { fixType: true, pageRenderPromise: true, duplicateTabsOrder: true, pageStyles: true }
   );
-  assert.equal(env.registrations.length, 1, "one MEJ-specific wrapper is registered through libWrapper");
-  assert.equal(env.registrations[0].packageId, "tabbed-foundry");
-  assert.equal(
-    env.registrations[0].target,
-    "foundry.applications.api.ApplicationV2.prototype.render"
-  );
-  assert.equal(env.registrations[0].type, "WRAPPER");
+  assert.equal(env.registrations.length, 0,
+    "MEJ duplicate-tab compatibility no longer registers a second ApplicationV2.render wrapper");
+  assert.equal(typeof state.applyDuplicateTabsOrder, "function",
+    "the central popup router receives an instance-local MEJ patch callback");
 
   // MEJ's missing-document compendium call becomes a safe no-op.
   assert.doesNotThrow(() => env.mej.fixType(undefined));

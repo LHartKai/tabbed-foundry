@@ -2430,6 +2430,10 @@ class TabbedFoundryHost extends HandlebarsApplication {
     // several hooks; that latency must not block the user's click feedback.
     this._closingTabApplications.set(id, Promise.resolve());
     this.release(id, { restorePosition: false, closeWhenEmpty: false });
+    // release() restores normal window presentation for detach/return flows.
+    // For an actual close, keep the still-closing child hidden until its own
+    // asynchronous lifecycle removes it from the host DOM.
+    if (app.element) app.element.hidden = true;
 
     const closeTask = (async () => {
       try {

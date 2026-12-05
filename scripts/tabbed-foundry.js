@@ -28,89 +28,95 @@ const CORE_UI_CONFIG_KEYS = [
 
 const externalDragApplications = new WeakSet();
 
-let crossRealmElementPatch = null;
+let crossRealmElementPatches = [];
 
 /**
  * ApplicationV2 children can be adopted into Tabbed's detached BrowserWindow.
  * Their event handlers still execute in the module's original JS realm, so
- * checks such as "event.target instanceof Element" otherwise reject valid
- * elements owned by the detached document.
+ * instanceof checks against either Element or HTMLElement otherwise reject
+ * genuine elements owned by the detached document.
  *
- * Extend only the global Element instanceof check while at least one Tabbed
- * host exists. This keeps third-party handlers working without knowing which
- * module created the child application, and restores native behaviour after
- * the final host closes.
+ * Patch both constructors while a Tabbed host exists, and restore their
+ * original instanceof behaviour after the final host closes.
  */
 function installCrossRealmElementCompatibility() {
-  const ElementConstructor = globalThis.Element;
-  if (typeof ElementConstructor !== "function") return false;
-  if (crossRealmElementPatch?.constructor === ElementConstructor) return true;
+  const constructors = [...new Set([
+    globalThis.Element,
+    globalThis.HTMLElement
+  ].filter(candidate => typeof candidate === "function"))];
 
-  const originalDescriptor = Object.getOwnPropertyDescriptor(
-    ElementConstructor,
-    Symbol.hasInstance
-  );
-  const originalHasInstance = ElementConstructor[Symbol.hasInstance];
-  if (typeof originalHasInstance !== "function") return false;
+  let installed = false;
+  for (const ElementConstructor of constructors) {
+    if (crossRealmElementPatches.some(patch => patch.constructor === ElementConstructor)) {
+      installed = true;
+      continue;
+    }
 
-  const compatibleHasInstance = function (value) {
-    // Keep the overwhelmingly common same-realm case on the native fast path.
-    // Cross-window inspection is only needed after native instanceof rejects it.
-    if (Reflect.apply(originalHasInstance, this, [value])) return true;
-    if (this !== ElementConstructor || value?.nodeType !== 1) return false;
-
-    const ownerElementConstructor = value.ownerDocument?.defaultView?.Element;
-    return typeof ownerElementConstructor === "function" &&
-      ownerElementConstructor.prototype?.isPrototypeOf(value);
-  };
-
-  try {
-    Object.defineProperty(ElementConstructor, Symbol.hasInstance, {
-      configurable: true,
-      value: compatibleHasInstance
-    });
-    crossRealmElementPatch = {
-      constructor: ElementConstructor,
-      originalDescriptor,
-      compatibleHasInstance
-    };
-    return true;
-  } catch (error) {
-    console.warn(
-      "[" + MODULE_ID + "] Não foi possível habilitar verificações Element entre janelas.",
-      error
+    const originalDescriptor = Object.getOwnPropertyDescriptor(
+      ElementConstructor,
+      Symbol.hasInstance
     );
-    return false;
-  }
-}
+    const originalHasInstance = ElementConstructor[Symbol.hasInstance];
+    if (typeof originalHasInstance !== "function") continue;
 
-function uninstallCrossRealmElementCompatibility() {
-  const patch = crossRealmElementPatch;
-  if (!patch) return;
+    const constructorName = ElementConstructor.name;
+    const compatibleHasInstance = function (value) {
+      // Keep the same-realm case on the native fast path.
+      if (Reflect.apply(originalHasInstance, this, [value])) return true;
+      if (this !== ElementConstructor || value?.nodeType !== 1) return false;
 
-  if (
-    globalThis.Element === patch.constructor &&
-    patch.constructor[Symbol.hasInstance] === patch.compatibleHasInstance
-  ) {
+      const ownerConstructor = value.ownerDocument?.defaultView?.[constructorName];
+      return typeof ownerConstructor === "function" &&
+        ownerConstructor.prototype?.isPrototypeOf(value);
+    };
+
     try {
-      if (patch.originalDescriptor) {
-        Object.defineProperty(
-          patch.constructor,
-          Symbol.hasInstance,
-          patch.originalDescriptor
-        );
-      } else {
-        Reflect.deleteProperty(patch.constructor, Symbol.hasInstance);
-      }
+      Object.defineProperty(ElementConstructor, Symbol.hasInstance, {
+        configurable: true,
+        value: compatibleHasInstance
+      });
+      crossRealmElementPatches.push({
+        constructor: ElementConstructor,
+        originalDescriptor,
+        compatibleHasInstance
+      });
+      installed = true;
     } catch (error) {
       console.warn(
-        "[" + MODULE_ID + "] Não foi possível restaurar a verificação nativa de Element.",
+        "[" + MODULE_ID + "] Não foi possível habilitar verificações " +
+        constructorName + " entre janelas.",
         error
       );
     }
   }
+  return installed;
+}
 
-  crossRealmElementPatch = null;
+function uninstallCrossRealmElementCompatibility() {
+  for (const patch of crossRealmElementPatches.splice(0).reverse()) {
+    if (
+      globalThis[patch.constructor.name] === patch.constructor &&
+      patch.constructor[Symbol.hasInstance] === patch.compatibleHasInstance
+    ) {
+      try {
+        if (patch.originalDescriptor) {
+          Object.defineProperty(
+            patch.constructor,
+            Symbol.hasInstance,
+            patch.originalDescriptor
+          );
+        } else {
+          Reflect.deleteProperty(patch.constructor, Symbol.hasInstance);
+        }
+      } catch (error) {
+        console.warn(
+          "[" + MODULE_ID + "] Não foi possível restaurar a verificação nativa de " +
+          patch.constructor.name + ".",
+          error
+        );
+      }
+    }
+  }
 }
 
 function getOpenApplications() {

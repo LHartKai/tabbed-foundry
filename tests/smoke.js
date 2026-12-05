@@ -175,6 +175,7 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
     ui: { sidebar: null, notifications: { warn() {}, error() {}, info() {} } },
     console,
     Element: class Element {},
+    HTMLElement: class HTMLElement extends Element {},
     setTimeout,
     clearTimeout,
     WeakMap,
@@ -197,6 +198,7 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
     SceneControls,
     PlaylistDirectory,
     ElementClass: context.Element,
+    HTMLElementClass: context.HTMLElement,
     nativeDetachMethod,
     settings,
     registrations,
@@ -250,15 +252,24 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
     env.context
   );
   class DetachedWindowElement {}
-  const detachedButton = Object.create(DetachedWindowElement.prototype);
+  class DetachedWindowHTMLElement extends DetachedWindowElement {}
+  const detachedButton = Object.create(DetachedWindowHTMLElement.prototype);
   detachedButton.nodeType = 1;
   detachedButton.ownerDocument = {
-    defaultView: { Element: DetachedWindowElement }
+    defaultView: {
+      Element: DetachedWindowElement,
+      HTMLElement: DetachedWindowHTMLElement
+    }
   };
   assert.equal(
     detachedButton instanceof env.ElementClass,
     true,
     "Element instanceof accepts genuine elements from a detached Tabbed window"
+  );
+  assert.equal(
+    detachedButton instanceof env.HTMLElementClass,
+    true,
+    "HTMLElement instanceof accepts genuine HTML elements from a detached Tabbed window"
   );
 
   const forgedElement = {
@@ -269,6 +280,11 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
     forgedElement instanceof env.ElementClass,
     false,
     "cross-window compatibility does not accept plain objects that only imitate DOM elements"
+  );
+  assert.equal(
+    forgedElement instanceof env.HTMLElementClass,
+    false,
+    "cross-window HTMLElement compatibility does not accept plain objects"
   );
 
   // Same-realm Elements must short-circuit before any ownerDocument inspection.
@@ -285,6 +301,11 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
     detachedButton instanceof env.ElementClass,
     false,
     "native Element instanceof behaviour is restored after the final Tabbed host closes"
+  );
+  assert.equal(
+    detachedButton instanceof env.HTMLElementClass,
+    false,
+    "native HTMLElement instanceof behaviour is restored after the final Tabbed host closes"
   );
 
   const enumeratedApp = new env.ApplicationV2();

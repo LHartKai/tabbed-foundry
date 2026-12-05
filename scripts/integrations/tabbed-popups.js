@@ -846,6 +846,7 @@ function installApplicationCapture() {
       "MIXED"
     );
     popupCaptureInstalled = true;
+    game[Symbol.for("tabbed-foundry.applicationv2-router-installed")] = true;
   } catch (error) {
     console.error("[" + MODULE_ID + "] Não foi possível instalar o roteador ApplicationV2.", error);
     return false;

@@ -72,6 +72,7 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
       return this;
     }
     close() {
+      this.closeCalls = (this.closeCalls ?? 0) + 1;
       this.rendered = false;
       return Promise.resolve();
     }
@@ -1171,7 +1172,15 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
   // Clicking Tabbed chrome does not erase document ownership. A UI launched
   // from the Tabbed window still belongs to the same host.
   detachedMacroDocument.setFocused(true);
+  let tabChromeChildContainsCalls = 0;
+  const nativeChildContains = secondChild.element.contains;
+  secondChild.element.contains = target => {
+    tabChromeChildContainsCalls += 1;
+    return nativeChildContains(target);
+  };
   detachedMacroDocument.dispatch("click", {});
+  assert.equal(tabChromeChildContainsCalls, 0,
+    "clicks on Tabbed chrome do not call contains() across every managed child application");
   const afterChromeDialog = new DialogV2();
   afterChromeDialog.id = "after-chrome-dialog";
   afterChromeDialog.element = makeElement(detachedMacroDocument.document);
@@ -1402,6 +1411,18 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
   assert.equal(replacementPopupResult, replacementPopup);
   assert.equal(replacementPopup.parent, reopenedHost,
     "pop-ups remain routable after the same Tabbed host detaches into a new BrowserWindow");
+
+  // Host shutdown must also remove routing ownership and close legacy V1
+  // overlays which are not registered as ApplicationV2 children.
+  const closeHostSession = context.game[Symbol.for("tabbed-foundry.close-host-session")];
+  assert.equal(typeof closeHostSession, "function");
+  await closeHostSession(thirdHost);
+  await closeHostSession(thirdHost); // Idempotent if close and closeDetachedWindow both fire.
+  assert.equal(legacyFromTabbed.rendered, false);
+  assert.equal(legacyFromTabbed.closeCalls, 1,
+    "a legacy overlay closes exactly once during Tabbed host cleanup");
+  assert.equal(thirdDocument.listeners.has("click"), false,
+    "closing a host removes its detached Document interaction listeners");
 
   console.log("Tabbed Foundry global popup routing smoke tests passed.");
 })().catch(error => {

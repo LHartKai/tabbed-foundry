@@ -116,6 +116,22 @@ function getActiveTabbedContext() {
   return context;
 }
 
+function getFrontApplicationOwnerContext() {
+  const frontApp = ApplicationV2.frontApp ?? globalThis.ui?.activeWindow ?? null;
+  if (!frontApp) return null;
+
+  const frontHost = findHostInParentChain(frontApp) ?? applicationOwners.get(frontApp);
+  if (!frontHost?.rendered || !getTabbedHosts().includes(frontHost)) return null;
+
+  return {
+    host: frontHost,
+    document: hostDocumentRefs.get(frontHost) ??
+      getApplicationDocument(frontHost) ??
+      getApplicationDocument(frontApp),
+    sourceApps: [frontApp]
+  };
+}
+
 function getOwnerContext(app) {
   const parentHost = findHostInParentChain(app);
   if (parentHost) {
@@ -159,6 +175,15 @@ function getOwnerContext(app) {
         sourceApps: []
       };
     }
+
+    // Some modules render a new ApplicationV2 in a separate Document before
+    // Foundry adopts it into a Tabbed-owned window. A non-primary Document
+    // without a binding is not automatically native: if Foundry still
+    // identifies a front application owned by a Tabbed host, that front app
+    // is a concrete origin for this render. This keeps cross-window module
+    // popups inside the session without borrowing an unrelated global context.
+    const frontContext = getFrontApplicationOwnerContext();
+    if (frontContext) return frontContext;
     return null;
   }
 
@@ -179,16 +204,7 @@ function getOwnerContext(app) {
   // Foundry updates its active Application when a user interacts with a
   // window. This is a useful fallback when a module creates its UI without
   // retaining the source document on the new instance.
-  const frontApp = ApplicationV2.frontApp ?? globalThis.ui?.activeWindow ?? null;
-  const frontHost = findHostInParentChain(frontApp) ?? applicationOwners.get(frontApp);
-  if (frontHost?.rendered) {
-    return {
-      host: frontHost,
-      document: hostDocumentRefs.get(frontHost) ?? getApplicationDocument(frontHost),
-      sourceApps: [frontApp]
-    };
-  }
-  return null;
+  return getFrontApplicationOwnerContext();
 }
 
 function findSourceApplication(targetHost, doc, event) {

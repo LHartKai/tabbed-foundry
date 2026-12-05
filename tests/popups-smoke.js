@@ -674,6 +674,15 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
       this.tabs = [];
       this.rejectNextNavigation = false;
       this.throwNextNavigation = false;
+      this.leaveActiveFlagNextNavigation = false;
+    }
+    _setTabs(tabs) {
+      this.tabs = tabs;
+      this.tabs.active = (findone = true) => {
+        let tab = this.tabs.find(candidate => candidate.active);
+        if (findone && tab === undefined && this.tabs.length > 0) tab = this.tabs[0];
+        return tab;
+      };
     }
     async open(document, newtab, options) {
       this.openedDocuments.push({ document, newtab, options });
@@ -686,11 +695,13 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
         return false;
       }
       const entity = document.documentName === "JournalEntryPage" ? document.parent : document;
-      this.tabs = [{
+      const keepActiveFlagOff = this.leaveActiveFlagNextNavigation;
+      this.leaveActiveFlagNextNavigation = false;
+      this._setTabs([{
         entityId: entity.uuid,
         pageId: document.documentName === "JournalEntryPage" ? document.id : undefined,
-        active: true
-      }];
+        active: !keepActiveFlagOff
+      }]);
       this.document = document;
     }
   }
@@ -789,6 +800,27 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
     false,
     "closing the modal dialog removes the Tabbed-local shield"
   );
+
+  // MEJ 14.02's tabs.active() defaults to the first tab when there is no
+  // explicit active flag. The router must respect that API instead of calling
+  // tabs.active(false), which disables the fallback and rejects a valid open.
+  enhancedJournal.leaveActiveFlagNextNavigation = true;
+  firstDocument.dispatch("click", enhancedJournalTarget, [enhancedJournalTarget, enhancedJournal.element]);
+  const fallbackActiveDocument = {
+    documentName: "JournalEntry",
+    id: "fallback-active-entry",
+    uuid: "JournalEntry.fallback-active-entry"
+  };
+  const fallbackActiveSheet = new NewlyCreatedJournalEntrySheet();
+  fallbackActiveSheet.id = "fallback-active-journal-sheet";
+  fallbackActiveSheet.document = fallbackActiveDocument;
+  fallbackActiveSheet.element = makeElement(doc);
+  const fallbackActiveResult = await renderRegistration.fn.call(fallbackActiveSheet, nativeRender, { force: true });
+  assert.equal(fallbackActiveResult, enhancedJournal,
+    "a successful MEJ navigation is accepted through its tabs.active() fallback");
+  assert.equal(enhancedJournal.tabs[0].active, false,
+    "the fixture reproduces MEJ's fallback active tab without an active flag");
+  assert.equal(host._tabbedApps.has(fallbackActiveSheet.id), false);
 
   // MEJ can resolve open() without switching tabs when a nested subsheet
   // refuses to close. In that case, the new Journal sheet must not disappear.

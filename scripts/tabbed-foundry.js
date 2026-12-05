@@ -3436,9 +3436,11 @@ function installDetachInterceptor() {
         // already owned by a Tabbed session. Keep that new window with its
         // owning session instead of sending it to the unrelated global host.
         // The direct-host case below remains a deliberate "detach out" action.
-        const owningHost = findOwningTabbedHost(parent);
-        if (owningHost) {
-          return captureApplication(this, options, nativeDetach, owningHost);
+        if (!(parent instanceof TabbedFoundryHost)) {
+          const owningHost = findOwningTabbedHost(parent);
+          if (owningHost) {
+            return captureApplication(this, options, nativeDetach, owningHost);
+          }
         }
 
         // A child detached from the Tabbed host must be removed from our layout

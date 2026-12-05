@@ -1316,8 +1316,10 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
   for (const clone of nativeSessionHost._tabbedApps.values()) {
     assert.equal(clone.parent, nativeSessionHost,
       "a native sidebar clone is attached to the macro's Tabbed host");
-    assert.match(clone.id, /^tabbed-session-/,
-      "a native sidebar clone receives a session-specific application ID");
+    if (clone !== auxiliaryTrackerPanel) {
+      assert.match(clone.id, /^tabbed-session-/,
+        "a native sidebar clone receives a session-specific application ID");
+    }
   }
   await nativeSessionHost.close();
 

@@ -35,6 +35,7 @@ const hostDocumentCleanup = new WeakSet();
 const boundHosts = new Set();
 const interactionContexts = new WeakMap();
 let activeTabbedContext = null;
+let lastInteractionWasPrimary = false;
 let primaryDocumentBinding = null;
 
 const INTERACTION_EVENTS = [
@@ -150,6 +151,12 @@ function getActiveTabbedContext() {
 }
 
 function getFrontApplicationOwnerContext({ preferRecentInteraction = false } = {}) {
+  // ApplicationV2.frontApp can remain pointed at a Tabbed child after the
+  // user has moved back to the main Foundry workspace. Once that primary
+  // interaction is observed, it invalidates frontApp as an ownership signal
+  // until a new interaction is captured inside a Tabbed-owned Document.
+  if (preferRecentInteraction && lastInteractionWasPrimary) return null;
+
   const frontApp = ApplicationV2.frontApp ?? globalThis.ui?.activeWindow ?? null;
   const frontHost = frontApp
     ? (findHostInParentChain(frontApp) ?? applicationOwners.get(frontApp))
@@ -326,6 +333,7 @@ function getMenuOwnerFromEvent(event, doc) {
 
 function setInteractionContext(host, sourceApp, doc) {
   if (!host || !doc) return;
+  lastInteractionWasPrimary = false;
   const context = {
     host,
     document: doc,
@@ -506,6 +514,7 @@ function bindPrimaryWorkspaceDocument() {
     // explicitly returned to the primary Foundry workspace.
     interactionContexts.delete(doc);
     activeTabbedContext = null;
+    lastInteractionWasPrimary = true;
   };
 
   for (const type of INTERACTION_EVENTS) doc.addEventListener(type, listener, true);
@@ -1401,6 +1410,7 @@ Hooks.once("ready", () => {
       windowId,
       hostId: owner?.id ?? null
     })),
+    lastInteractionWasPrimary,
     lastDecision: lastRoutingDecision ? { ...lastRoutingDecision } : null
   });
   console.info("[" + MODULE_ID + "] Interface ownership router loaded.", {

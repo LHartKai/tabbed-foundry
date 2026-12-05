@@ -275,6 +275,82 @@
       for (const app of Object.values(ui?.sidebar?.tabs ?? {})) add(app);
       for (const app of Object.values(ui?.sidebar?.popouts ?? {})) add(app);
 
+      // Modules often retain their singleton application in a public object
+      // (for example game.<module>.application or game.<module>.api.window).
+      // Discover those references generically using own data properties only:
+      // never execute getters, invoke module methods, or traverse documents,
+      // collections, DOM nodes, and other large Foundry data graphs.
+      const referenceQueue = [
+        { value: globalThis.game, depth: 0, path: "game" },
+        { value: globalThis.ui, depth: 0, path: "ui" }
+      ];
+      const referenceVisited = new Set();
+      const skippedGameKeys = new Set([
+        "actors", "items", "scenes", "combats", "journals", "users",
+        "playlists", "packs", "tables", "macros", "messages", "settings",
+        "collections", "system", "world", "socket", "i18n"
+      ]);
+      let inspectedReferences = 0;
+      while (referenceQueue.length && inspectedReferences < 1500) {
+        const current = referenceQueue.shift();
+        const value = current?.value;
+        const depth = current?.depth ?? 0;
+        if (!value || (typeof value !== "object" && typeof value !== "function")) continue;
+        if (referenceVisited.has(value)) continue;
+        referenceVisited.add(value);
+        inspectedReferences++;
+
+        if (this.isApplication(value)) {
+          applications.add(value);
+          continue;
+        }
+        if (depth >= 3 || value.nodeType || value.window === value) continue;
+        if (value instanceof Map) {
+          let count = 0;
+          for (const entry of value.values()) {
+            if (++count > 200) break;
+            if (this.isApplication(entry)) add(entry);
+            else referenceQueue.push({ value: entry, depth: depth + 1, path: current.path + ".<map-value>" });
+          }
+          continue;
+        }
+        if (Array.isArray(value)) {
+          for (const entry of value.slice(0, 100)) {
+            if (this.isApplication(entry)) add(entry);
+            else referenceQueue.push({ value: entry, depth: depth + 1, path: current.path + "[]" });
+          }
+          continue;
+        }
+
+        let descriptors;
+        try {
+          descriptors = Object.getOwnPropertyDescriptors(value);
+        } catch (_error) {
+          continue;
+        }
+        for (const [key, descriptor] of Object.entries(descriptors)) {
+          if (!Object.prototype.hasOwnProperty.call(descriptor, "value")) continue;
+          if (current.path === "game" && skippedGameKeys.has(key)) continue;
+          // The module registry is a Map. Its module records are visited, but
+          // their large metadata fields are not needed; only the public API is.
+          if (
+            current.path === "game.modules.<map-value>" &&
+            key !== "api"
+          ) continue;
+
+          const child = descriptor.value;
+          if (this.isApplication(child)) {
+            add(child);
+          } else if (child && typeof child === "object" && !child.documentName) {
+            referenceQueue.push({
+              value: child,
+              depth: depth + 1,
+              path: current.path + "." + key
+            });
+          }
+        }
+      }
+
       // Walk the native parent/child graph as an additional source of truth.
       // A module-owned child may not be present in a global UI registry.
       const queue = [...applications];

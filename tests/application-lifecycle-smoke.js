@@ -246,6 +246,27 @@ function boot() {
   assert.equal(documentSheet.renderCount, beforeDocumentRefresh + 1,
     "generic updateDocument hooks refresh applications that expose the updated document");
 
+  // Public module-owned singleton references are part of application
+  // discovery even when the instance is no longer in Foundry's global list.
+  const moduleSingleton = new ApplicationV2({ id: "module-singleton-tracker" });
+  env.context.game.MonksEnhancedJournal = { journal: moduleSingleton };
+  ApplicationV2._instances.delete(moduleSingleton);
+  const referencedApplications = manager.discoverApplications();
+  assert.ok(referencedApplications.includes(moduleSingleton),
+    "discovery finds a module-owned ApplicationV2 singleton through public data references");
+  env.context.game.MonksEnhancedJournal = null;
+
+  const moduleApiSingleton = new ApplicationV2({ id: "module-api-singleton" });
+  env.context.game.modules.set("module-api-test", {
+    id: "module-api-test",
+    active: true,
+    api: { windows: { tracker: moduleApiSingleton } }
+  });
+  ApplicationV2._instances.delete(moduleApiSingleton);
+  assert.ok(manager.discoverApplications().includes(moduleApiSingleton),
+    "discovery finds nested ApplicationV2 references exposed through a third-party module API");
+  env.context.game.modules.delete("module-api-test");
+
   const parent = new ApplicationV2({ id: "parent" });
   const child = new ApplicationV2({ id: "child" });
   await parent.renderChild(child);

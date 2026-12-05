@@ -1266,7 +1266,16 @@ class TabbedFoundryHost extends HandlebarsApplication {
     this._childListeners.set(app.id, { app, onRender, onPosition, onClose });
 
     try {
+      const previousParent = app.parent;
       await this.renderChild(app, options);
+      // renderChild establishes the new parent relationship, but clean a stale
+      // entry from the previous parent's child registry defensively. This is
+      // important when an explicit detach originated inside another app.
+      if (
+        previousParent &&
+        previousParent !== this &&
+        previousParent.children?.get(app.id) === app
+      ) previousParent.children.delete(app.id);
       this._decorateChild(app);
       this._applyOptionalIntegrations(app);
       this._renderWorkspace();

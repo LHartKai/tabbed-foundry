@@ -18,6 +18,91 @@ let attachInterceptorInstalled = false;
 
 const externalDragApplications = new WeakSet();
 
+let crossRealmElementPatch = null;
+
+/**
+ * ApplicationV2 children can be adopted into Tabbed's detached BrowserWindow.
+ * Their event handlers still execute in the module's original JS realm, so
+ * checks such as "event.target instanceof Element" otherwise reject valid
+ * elements owned by the detached document.
+ *
+ * Extend only the global Element instanceof check while at least one Tabbed
+ * host exists. This keeps third-party handlers working without knowing which
+ * module created the child application, and restores the native behaviour
+ * after the final host closes.
+ */
+function installCrossRealmElementCompatibility() {
+  const ElementConstructor = globalThis.Element;
+  if (typeof ElementConstructor !== "function") return false;
+  if (crossRealmElementPatch?.constructor === ElementConstructor) return true;
+
+  const originalDescriptor = Object.getOwnPropertyDescriptor(
+    ElementConstructor,
+    Symbol.hasInstance
+  );
+  const originalHasInstance = ElementConstructor[Symbol.hasInstance];
+  if (typeof originalHasInstance !== "function") return false;
+
+  const compatibleHasInstance = function (value) {
+    if (this === ElementConstructor && value?.nodeType === 1) {
+      const ownerElementConstructor = value.ownerDocument?.defaultView?.Element;
+      if (
+        typeof ownerElementConstructor === "function" &&
+        ownerElementConstructor.prototype?.isPrototypeOf(value)
+      ) return true;
+    }
+    return Reflect.apply(originalHasInstance, this, [value]);
+  };
+
+  try {
+    Object.defineProperty(ElementConstructor, Symbol.hasInstance, {
+      configurable: true,
+      value: compatibleHasInstance
+    });
+    crossRealmElementPatch = {
+      constructor: ElementConstructor,
+      originalDescriptor,
+      compatibleHasInstance
+    };
+    return true;
+  } catch (error) {
+    console.warn(
+      "[" + MODULE_ID + "] Não foi possível habilitar verificações Element entre janelas.",
+      error
+    );
+    return false;
+  }
+}
+
+function uninstallCrossRealmElementCompatibility() {
+  const patch = crossRealmElementPatch;
+  if (!patch) return;
+
+  if (
+    globalThis.Element === patch.constructor &&
+    patch.constructor[Symbol.hasInstance] === patch.compatibleHasInstance
+  ) {
+    try {
+      if (patch.originalDescriptor) {
+        Object.defineProperty(
+          patch.constructor,
+          Symbol.hasInstance,
+          patch.originalDescriptor
+        );
+      } else {
+        Reflect.deleteProperty(patch.constructor, Symbol.hasInstance);
+      }
+    } catch (error) {
+      console.warn(
+        "[" + MODULE_ID + "] Não foi possível restaurar a verificação nativa de Element.",
+        error
+      );
+    }
+  }
+
+  crossRealmElementPatch = null;
+}
+
 function getOpenApplications() {
   const apps = new Set(Object.values(ui?.windows ?? {}).filter(Boolean));
   try {
@@ -729,6 +814,7 @@ class TabbedFoundryHost extends HandlebarsApplication {
     this._persistLayoutToSettings = persistLayout;
     this._sessionId = sessionId;
     tabbedHosts.add(this);
+    installCrossRealmElementCompatibility();
     this._tabbedApps = new Map();
     this._childListeners = new Map();
     this._originalPositions = new Map();
@@ -762,6 +848,7 @@ class TabbedFoundryHost extends HandlebarsApplication {
     this._restoringLayout = false;
     this.addEventListener("close", () => {
       tabbedHosts.delete(this);
+      if (tabbedHosts.size === 0) uninstallCrossRealmElementCompatibility();
       this._removeLayoutObservers();
       this._closeTabContextMenu();
       this._finishDragSession(false);
@@ -2665,6 +2752,7 @@ async function openSessionSnapshot(snapshot, sessionName = "") {
       console.warn("[" + MODULE_ID + "] Não foi possível limpar a janela incompleta da sessão.", closeError);
     }
     tabbedHosts.delete(instance);
+    if (tabbedHosts.size === 0) uninstallCrossRealmElementCompatibility();
     throw error;
   }
 }

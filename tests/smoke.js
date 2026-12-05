@@ -889,6 +889,12 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
   assert.match(source, /isRegisteredSidebarPopout/, "registered sidebar popouts are distinguished from their native in-sidebar tabs");
   assert.match(source, /async openHost\(\)/, "the public API can reopen a closed Tabbed host");
   assert.match(source, /function buildSessionMacroCommand\(/, "session macro commands are built from a serialized snapshot");
+  assert.match(source, /registerSessionApplicationFactory\(factoryId, factory\)/,
+    "third-party modules can register app-specific macro serializers and recreators");
+  assert.doesNotMatch(source, /instance\._tabbedApps\.size !== snapshot\.apps\.length/,
+    "macro validation counts restored snapshot records instead of rejecting extra module-created tabs");
+  assert.match(source, /captured-as-macro-session-auxiliary/,
+    "detachable children created by an owned module app are routed into the same macro session");
   assert.match(source, /function createSessionApplicationId\(/, "each macro session assigns fresh IDs to cloned applications");
   assert.match(source, /async function openSessionSnapshot\(/, "macros open a dedicated session host");
   assert.match(source, /id: "tabbed-foundry-session-" \+ sessionId/, "each macro host receives a unique ApplicationV2 ID");
@@ -1032,6 +1038,41 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
 
   const api = env.moduleObjects.get("tabbed-foundry").api;
   assert.equal(typeof api?.openSession, "function", "the public API exposes independent session opening");
+  assert.equal(typeof api?.registerSessionApplicationFactory, "function",
+    "modules can register a factory for applications that cannot be recreated from CONFIG.ui or a document UUID");
+
+  class ModuleFactoryPanel extends env.ApplicationV2 {
+    constructor(options = {}) {
+      super(options);
+      this.panelMode = options.panelMode ?? "default";
+    }
+  }
+  const unregisterModuleFactory = api.registerSessionApplicationFactory("test-module/panel", {
+    matches: app => app instanceof ModuleFactoryPanel,
+    serialize: app => ({ panelMode: app.panelMode }),
+    recreate: (data, context) => new ModuleFactoryPanel({
+      ...context.options,
+      panelMode: data.panelMode
+    })
+  });
+  const moduleFactorySource = new ModuleFactoryPanel({
+    id: "module-factory-source",
+    panelMode: "compact"
+  });
+  const moduleFactoryDescriptor = env.context.getSessionApplicationRecreation(moduleFactorySource);
+  assert.equal(moduleFactoryDescriptor.type, "module-factory");
+  assert.equal(moduleFactoryDescriptor.factoryId, "test-module/panel");
+  const moduleFactoryClone = await env.context.reopenSessionApplication({
+    id: moduleFactorySource.id,
+    className: "ModuleFactoryPanel",
+    title: "Module factory panel",
+    recreation: moduleFactoryDescriptor
+  }, "module-factory-test");
+  assert.ok(moduleFactoryClone instanceof ModuleFactoryPanel);
+  assert.equal(moduleFactoryClone.panelMode, "compact");
+  assert.match(moduleFactoryClone.id, /^tabbed-session-module-factory-test-/);
+  assert.equal(unregisterModuleFactory(), true);
+  assert.equal(unregisterModuleFactory(), false);
 
   class MacroSessionTab extends env.ApplicationV2 {
     constructor(options = {}) {
@@ -1246,6 +1287,32 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
     record.recreation?.type === "sidebar-tab" &&
     typeof record.recreation.tabName === "string"
   ), true, "the macro payload contains stable sidebar factory keys instead of relying on old application instances");
+  assert.equal(nativeSessionHost._macroRestoredRecordIds.size, 2,
+    "the macro session validates the two captured records independently of its total tab count");
+
+  // A module-created detachable owned by the Combat Tracker must remain in
+  // that macro host. It must not leak into the user's ordinary Tabbed host.
+  const clonedCombatTracker = [...nativeSessionHost._tabbedApps.values()]
+    .find(app => app instanceof ParanormalActionCombatTracker);
+  assert.ok(clonedCombatTracker, "the macro session contains the reconstructed Combat Tracker");
+  const auxiliaryTrackerPanel = new env.ApplicationV2({ id: "tracker-auxiliary-panel" });
+  auxiliaryTrackerPanel.parent = clonedCombatTracker;
+  clonedCombatTracker.children.set(auxiliaryTrackerPanel.id, auxiliaryTrackerPanel);
+  const auxiliaryDetachResult = await env.registrations[0].fn.call(
+    auxiliaryTrackerPanel,
+    async () => {
+      auxiliaryTrackerPanel.nativeDetachCalled = true;
+      return "native-detach";
+    },
+    { source: "module-created-tracker-child" }
+  );
+  assert.equal(auxiliaryDetachResult, auxiliaryTrackerPanel);
+  assert.equal(auxiliaryTrackerPanel.nativeDetachCalled, undefined,
+    "a child detachable is captured by its owning macro session");
+  assert.equal(nativeSessionHost._tabbedApps.get(auxiliaryTrackerPanel.id), auxiliaryTrackerPanel);
+  assert.equal(nativeSessionHost._macroAuxiliaryApplicationIds.has(auxiliaryTrackerPanel.id), true);
+  assert.equal(nativeSessionHost._tabbedApps.size, 3,
+    "a macro session can contain an auxiliary tab in addition to its two serialized tabs");
   for (const clone of nativeSessionHost._tabbedApps.values()) {
     assert.equal(clone.parent, nativeSessionHost,
       "a native sidebar clone is attached to the macro's Tabbed host");

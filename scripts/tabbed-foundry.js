@@ -12,6 +12,8 @@ let detachInterceptorInstalled = false;
 const tabbedHosts = new Set();
 const reservedSessionMacroNames = new Set();
 const pendingCaptures = new WeakMap();
+const applicationHostOwners = new WeakMap();
+const sessionApplicationFactories = new Map();
 const detachedFromTabbedApps = new WeakSet();
 const patchedMejCloseRoots = new WeakSet();
 let attachInterceptorInstalled = false;
@@ -136,6 +138,26 @@ function getOpenApplications() {
   }
   if (ui?.sidebar instanceof ApplicationV2) apps.add(ui.sidebar);
   return [...apps];
+}
+
+function findOwningTabbedHost(app) {
+  const visited = new Set();
+  let current = app;
+  while (current && typeof current === "object" && !visited.has(current)) {
+    visited.add(current);
+    if (
+      current instanceof TabbedFoundryHost &&
+      current.rendered &&
+      !current._sessionClosing
+    ) return current;
+
+    const owner = applicationHostOwners.get(current);
+    if (owner instanceof TabbedFoundryHost && owner.rendered && !owner._sessionClosing) {
+      return owner;
+    }
+    current = current.parent ?? null;
+  }
+  return null;
 }
 
 function setImportantStyleIfChanged(style, property, value) {
@@ -512,10 +534,62 @@ function getSerializableApplicationOptions(app) {
   return options;
 }
 
+function registerSessionApplicationFactory(factoryId, factory) {
+  const id = String(factoryId ?? "").trim();
+  if (!id || id.length > 128) {
+    throw new TypeError("A fábrica de aplicações do Tabbed precisa de um identificador válido.");
+  }
+  if (
+    typeof factory?.matches !== "function" ||
+    typeof factory?.serialize !== "function" ||
+    typeof factory?.recreate !== "function"
+  ) {
+    throw new TypeError(
+      "A fábrica de aplicações precisa implementar matches(app), serialize(app) e recreate(data, context)."
+    );
+  }
+
+  const previous = sessionApplicationFactories.get(id);
+  sessionApplicationFactories.set(id, factory);
+  return () => {
+    if (sessionApplicationFactories.get(id) !== factory) return false;
+    if (previous) sessionApplicationFactories.set(id, previous);
+    else sessionApplicationFactories.delete(id);
+    return true;
+  };
+}
+
 function getSessionApplicationRecreation(app) {
   const className = app?.constructor?.name ?? "";
   const identity = getApplicationIdentity(app);
   const options = getSerializableApplicationOptions(app);
+
+  // Third-party modules can register an explicit serializer/recreator for
+  // applications which are not represented by a Foundry CONFIG.ui class or
+  // a world-document sheet. The function implementations stay in the module;
+  // only their JSON-safe descriptor is stored in the Macro document.
+  for (const [factoryId, factory] of sessionApplicationFactories) {
+    try {
+      if (!factory.matches(app)) continue;
+      const data = cloneSerializableValue(factory.serialize(app));
+      if (data === undefined) {
+        throw new TypeError("serialize(app) precisa retornar dados serializáveis.");
+      }
+      return {
+        type: "module-factory",
+        factoryId,
+        className,
+        options,
+        data
+      };
+    } catch (error) {
+      console.warn(
+        "[" + MODULE_ID + "] A fábrica '" + factoryId +
+        "' não conseguiu serializar " + className + "; usando a compatibilidade padrão.",
+        error
+      );
+    }
+  }
 
   if (isMonksEnhancedJournalRecord({
     id: app?.id,
@@ -782,15 +856,29 @@ async function reopenSessionApplication(record, sessionId) {
 
   const capturedOptions = recreation?.options ?? record.options ?? {};
   let ApplicationClass = null;
+  let registeredFactory = null;
   let options = {
     ...capturedOptions,
     id: createSessionApplicationId(sessionId, record)
   };
 
+  if (recreation?.type === "module-factory") {
+    registeredFactory = sessionApplicationFactories.get(recreation.factoryId) ?? null;
+    if (typeof registeredFactory?.recreate !== "function") {
+      console.warn(
+        "[" + MODULE_ID + "] A fábrica '" + String(recreation.factoryId) +
+        "' necessária para recriar " + record.title + " não está registrada."
+      );
+      return null;
+    }
+  }
+
   // These descriptors are stored inside the Macro itself. Recreating one of
   // these applications does not depend on its former instance, its parent,
   // Tabbed's persisted layout, or a source window remaining open.
-  if (recreation?.type === "sidebar-tab") {
+  if (registeredFactory) {
+    // The registered module factory below constructs its own ApplicationV2.
+  } else if (recreation?.type === "sidebar-tab") {
     const tabName = recreation.tabName;
     const TabClass = tabName ? CONFIG.ui?.[tabName] : null;
     if (typeof TabClass === "function" && TabClass.name === recreation.className) {
@@ -842,13 +930,20 @@ async function reopenSessionApplication(record, sessionId) {
     }
   }
 
-  if (typeof ApplicationClass !== "function") {
+  if (!registeredFactory && typeof ApplicationClass !== "function") {
     console.warn("[" + MODULE_ID + "] Não há uma classe disponível para recriar a guia " + record.title + ".");
     return null;
   }
 
   try {
-    const app = new ApplicationClass(options);
+    const app = registeredFactory
+      ? await registeredFactory.recreate(cloneSerializableValue(recreation.data), {
+          id: options.id,
+          options: { ...options },
+          record: cloneSerializableValue(record),
+          sessionId
+        })
+      : new ApplicationClass(options);
     if (!(app instanceof ApplicationV2) || app === source) return null;
     if (app.rendered || app.parent) {
       console.warn(
@@ -985,6 +1080,8 @@ class TabbedFoundryHost extends HandlebarsApplication {
     this._persistTimer = null;
     this._persistWaiters = [];
     this._dragApplicationCache = new WeakMap();
+    this._macroRestoredRecordIds = new Set();
+    this._macroAuxiliaryApplicationIds = new Set();
     this._pendingRestore = null;
     this._pendingApplicationRestores = new WeakMap();
     this._restoreStarted = false;
@@ -1040,7 +1137,10 @@ class TabbedFoundryHost extends HandlebarsApplication {
         listeners.app.removeEventListener("close", listeners.onClose);
       }
 
-      for (const app of childApplications) this._clearChildPresentation(app);
+      for (const app of childApplications) {
+        this._clearChildPresentation(app);
+        applicationHostOwners.delete(app);
+      }
 
       // Also clear router ownership and close any legacy ApplicationV1
       // overlays that do not live in ApplicationV2.children.
@@ -1074,6 +1174,8 @@ class TabbedFoundryHost extends HandlebarsApplication {
       this._originalPositions.clear();
       this._detachingApps.clear();
       this._closingTabApplications.clear();
+      this._macroRestoredRecordIds.clear();
+      this._macroAuxiliaryApplicationIds.clear();
       this._pendingRestore = null;
       this._pendingApplicationRestores = new WeakMap();
       this._paneContentElements.clear();
@@ -1329,7 +1431,7 @@ class TabbedFoundryHost extends HandlebarsApplication {
     return this._enqueueTransition(() => this._adoptApplication(app, options));
   }
 
-  async _adoptApplication(app, options = {}, { preserveLayout = false } = {}) {
+  async _adoptApplication(app, options = {}, { preserveLayout = false, macroAuxiliary = false } = {}) {
     if (!(app instanceof ApplicationV2) || app === this) {
       throw new TypeError("Tabbed Foundry só pode agrupar instâncias ApplicationV2.");
     }
@@ -1352,6 +1454,10 @@ class TabbedFoundryHost extends HandlebarsApplication {
     }
 
     this._tabbedApps.set(app.id, app);
+    applicationHostOwners.set(app, this);
+    if (macroAuxiliary && this._sessionId) {
+      this._macroAuxiliaryApplicationIds.add(String(app.id));
+    }
     if (!preserveLayout) this._insertIntoActivePane(app.id);
     else if (!this._findPaneForApp(app.id)) {
       const pane = this._findPane(this._layoutTree, this._activePaneId) || this._firstPane();
@@ -1753,6 +1859,7 @@ class TabbedFoundryHost extends HandlebarsApplication {
       }
 
       this._pendingRestore.apps = this._pendingRestore.apps.filter(item => item !== record);
+      this._macroRestoredRecordIds.add(String(record.id));
       delete app._tabbedRestoredTabGroups;
       this._renderWorkspace();
       return true;
@@ -2808,6 +2915,8 @@ class TabbedFoundryHost extends HandlebarsApplication {
     const originalPosition = this._originalPositions.get(id);
     this._originalPositions.delete(id);
     this._tabbedApps.delete(id);
+    applicationHostOwners.delete(app);
+    this._macroAuxiliaryApplicationIds.delete(String(id));
     this._removeFromLayout(id, keepEmptyRootPane ? paneId : null);
 
     if (restorePosition && originalPosition && app.rendered) app.setPosition(originalPosition);
@@ -3172,12 +3281,15 @@ async function openSessionSnapshot(snapshot, sessionName = "") {
   try {
     await instance.ensureDetachedWindow();
     await instance.restorePersistedLayout(snapshot, { cloneApplications: true });
-    if (instance._tabbedApps.size !== snapshot.apps.length) {
+    const restoredRecords = instance._macroRestoredRecordIds.size;
+    if (restoredRecords !== snapshot.apps.length) {
       throw new Error(
-        "A sessão foi aberta com " + instance._tabbedApps.size +
-        " de " + snapshot.apps.length + " guias. A criação foi cancelada para não abrir uma sessão incompleta."
+        "A sessão recriou " + restoredRecords +
+        " de " + snapshot.apps.length + " guias salvas. A criação foi cancelada para não abrir uma sessão incompleta."
       );
     }
+    // Additional applications intentionally detached by a module from one of
+    // these restored tabs are tracked separately and remain in this host.
     instance.bringToFront();
     return instance;
   } catch (error) {
@@ -3231,7 +3343,7 @@ async function getOrCreateHost() {
   }
 }
 
-async function captureApplication(app, options, nativeDetach) {
+async function captureApplication(app, options, nativeDetach, preferredHost = null) {
   // Only the root Sidebar is structural workspace UI. Native directories and
   // other core applications are eligible when the user explicitly detaches them.
   if (app === ui?.sidebar) return nativeDetach("native-root-sidebar");
@@ -3240,10 +3352,27 @@ async function captureApplication(app, options, nativeDetach) {
   let target = null;
   const promise = (async () => {
     try {
-      target = await getOrCreateHost();
-      const restored = await target.restorePendingApplication(app);
-      if (!restored && !target._tabbedApps.has(app.id)) await target.adopt(app, options);
-      recordDetachDecision(app, "tabbed", restored ? "restored-existing-session-tab" : "captured-by-tabbed");
+      target = preferredHost?.rendered && !preferredHost._sessionClosing
+        ? preferredHost
+        : await getOrCreateHost();
+      const isMacroAuxiliary = target === preferredHost && Boolean(target._sessionId);
+      const restored = isMacroAuxiliary ? false : await target.restorePendingApplication(app);
+      if (!restored && !target._tabbedApps.has(app.id)) {
+        if (isMacroAuxiliary) {
+          await target._enqueueTransition(() =>
+            target._adoptApplication(app, options, { macroAuxiliary: true })
+          );
+        } else {
+          await target.adopt(app, options);
+        }
+      }
+      recordDetachDecision(
+        app,
+        "tabbed",
+        isMacroAuxiliary
+          ? "captured-as-macro-session-auxiliary"
+          : restored ? "restored-existing-session-tab" : "captured-by-tabbed"
+      );
       return app;
     } catch (error) {
       console.error("[" + MODULE_ID + "] Falha ao agrupar aplicação; executando detach nativo.", error);
@@ -3302,6 +3431,15 @@ function installDetachInterceptor() {
         if (this instanceof TabbedFoundryHost) return nativeDetach("tabbed-host-itself");
 
         const parent = this.parent;
+
+        // A module may create a detachable child from inside an application
+        // already owned by a Tabbed session. Keep that new window with its
+        // owning session instead of sending it to the unrelated global host.
+        // The direct-host case below remains a deliberate "detach out" action.
+        const owningHost = findOwningTabbedHost(parent);
+        if (owningHost) {
+          return captureApplication(this, options, nativeDetach, owningHost);
+        }
 
         // A child detached from the Tabbed host must be removed from our layout
         // only after Foundry successfully creates its native detached window.
@@ -3424,6 +3562,9 @@ Hooks.once("ready", async () => {
     },
     async openSession(snapshot, sessionName = "") {
       return openSessionSnapshot(snapshot, sessionName);
+    },
+    registerSessionApplicationFactory(factoryId, factory) {
+      return registerSessionApplicationFactory(factoryId, factory);
     },
     get instances() {
       return [...tabbedHosts];

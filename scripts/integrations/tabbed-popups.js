@@ -205,13 +205,20 @@ function getOwnerContext(app) {
   // Document even when the action started in a detached Tabbed window. In
   // that case the active origin, not the shared primary Document, is decisive.
   if (isPrimaryDocument) {
+    // When a third-party action creates its ApplicationV2 in the primary
+    // Foundry Document, frontApp still identifies the actual managed source
+    // when available. Prefer it over the process-wide last interaction,
+    // which can belong to a different BrowserWindow after focus changes.
+    const frontContext = getFrontApplicationOwnerContext();
+    if (frontContext) return frontContext;
+
     const activeContext = getActiveTabbedContext();
     if (activeContext) return activeContext;
     if (isValidContext(documentContext)) return documentContext;
 
-    // The primary Document may also be registered to a Tabbed host while the
-    // host is being detached. That registration alone is not ownership: only
-    // an actual interaction inside the host should route a new app to Tabbed.
+    // A primary Document binding by itself is not ownership. If neither the
+    // active application nor a captured interaction belongs to Tabbed, stay
+    // native.
     return null;
   }
 
@@ -593,10 +600,35 @@ function didMEJNavigateToDocument(sourceApp, targetDocument) {
     null;
   if (!activeTab || activeTab.entityId !== expectedEntityId) return false;
 
-  if (targetDocument?.documentName === "JournalEntryPage") {
-    return String(activeTab.pageId ?? "") === String(targetDocument.id ?? "");
-  }
+  // MEJ 14.02 updates pageId only when updateTab changes the entityId.
+  // When it reuses a tab that already points at this JournalEntry, it can
+  // leave the prior pageId untouched even though open() accepted the page.
+  // The relevant routing guarantee is that the JournalEntry is now owned by
+  // MEJ; requiring pageId equality here incorrectly opens a second sheet tab.
   return true;
+}
+
+function getMEJNavigationDiagnostics(sourceApp, targetDocument) {
+  const targetEntity = targetDocument?.documentName === "JournalEntryPage"
+    ? targetDocument.parent
+    : targetDocument;
+  const activeTab = sourceApp?.tabs?.active?.() ??
+    sourceApp?.tabs?.find?.(tab => tab?.active) ??
+    sourceApp?.tabs?.[0] ??
+    null;
+  return {
+    targetDocumentName: targetDocument?.documentName ?? null,
+    targetDocumentId: targetDocument?.id ?? null,
+    targetDocumentUuid: targetDocument?.uuid ?? null,
+    targetEntityId: targetEntity?.id ?? null,
+    targetEntityUuid: targetEntity?.uuid ?? null,
+    activeTabEntityId: activeTab?.entityId ?? null,
+    activeTabPageId: activeTab?.pageId ?? null,
+    activeTabId: activeTab?.id ?? null,
+    tabCount: sourceApp?.tabs?.length ?? null,
+    appDocumentUuid: sourceApp?.document?.uuid ?? null,
+    subsheetDocumentUuid: sourceApp?.subsheet?.document?.uuid ?? null
+  };
 }
 
 async function routeInternalNavigation(app, navigation) {
@@ -795,7 +827,7 @@ async function routeApplication(app, targetHost, options, originContext, nativeR
       }
       console.warn(
         "[" + MODULE_ID + "] O Monk's Enhanced Journal não confirmou a navegação para o Journal criado; a ficha seguirá pelo roteamento normal do Tabbed Foundry.",
-        { source: internalNavigation.sourceApp, document: internalNavigation.targetDocument }
+        getMEJNavigationDiagnostics(internalNavigation.sourceApp, internalNavigation.targetDocument)
       );
     } catch (error) {
       console.error(
@@ -1203,6 +1235,12 @@ function installLifecycleHooks() {
 }
 
 Hooks.once("init", () => {
+  game[Symbol.for("tabbed-foundry.bind-host-document")] = (targetHost, doc) => {
+    if (!targetHost?.rendered || !doc) return false;
+    bindHostDocument(targetHost, doc);
+    return true;
+  };
+
   installApplicationCapture();
   installLegacyApplicationCapture();
   installContextMenuCapture();

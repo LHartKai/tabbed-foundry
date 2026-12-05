@@ -12,7 +12,7 @@ async function boot({
   mejActive = true,
   mejVersion = "14.02",
   standaloneActive = false,
-  registerThrows = false
+  routerAvailable = true
 } = {}) {
   const hooks = new Map();
   const registrations = [];
@@ -65,10 +65,10 @@ async function boot({
     modules: { get(id) { return modules.get(id) ?? null; } },
     MonksEnhancedJournal: mej
   };
+  game[Symbol.for("tabbed-foundry.applicationv2-router-installed")] = routerAvailable;
 
   const libWrapper = {
     register(packageId, target, fn, type) {
-      if (registerThrows) throw new Error("simulated libWrapper registration failure");
       registrations.push({ packageId, target, fn, type });
       return registrations.length;
     }
@@ -120,13 +120,10 @@ async function boot({
     { ...state.applied },
     { fixType: true, pageRenderPromise: true, duplicateTabsOrder: true, pageStyles: true }
   );
-  assert.equal(env.registrations.length, 1, "one MEJ-specific wrapper is registered through libWrapper");
-  assert.equal(env.registrations[0].packageId, "tabbed-foundry");
-  assert.equal(
-    env.registrations[0].target,
-    "foundry.applications.api.ApplicationV2.prototype.render"
-  );
-  assert.equal(env.registrations[0].type, "WRAPPER");
+  assert.equal(env.registrations.length, 0,
+    "MEJ compatibility does not register a second ApplicationV2.render wrapper");
+  assert.equal(typeof state.applyDuplicateTabsOrder, "function",
+    "the instance-local duplicate-tab patch is exposed to Tabbed's central router");
 
   // MEJ's missing-document compendium call becomes a safe no-op.
   assert.doesNotThrow(() => env.mej.fixType(undefined));
@@ -199,12 +196,8 @@ async function boot({
   }
 
   const enhancedJournal = new EnhancedJournal();
-  await env.registrations[0].fn.call(
-    enhancedJournal,
-    (...args) => env.ApplicationV2.prototype.render.apply(enhancedJournal, args),
-    true,
-    {}
-  );
+  state.applyDuplicateTabsOrder(enhancedJournal);
+  await enhancedJournal.render(true, {});
   assert.equal(enhancedJournal.tabs.length, 2);
   assert.equal(enhancedJournal.tabs[0].active, true, "the active duplicate survives without tabs.active being initialized");
   assert.equal(typeof enhancedJournal.tabs.active, "function", "Monk initializes tabs.active after duplicate removal");
@@ -236,8 +229,9 @@ async function boot({
     /módulo separado/
   );
 
-  // Failure to register the MEJ wrapper is reported as a partial integration.
-  const failedWrapper = await boot({ registerThrows: true });
+  // Without the central ApplicationV2 router, the instance-local MEJ patch
+  // cannot be dispatched and the integration reports a partial status.
+  const failedWrapper = await boot({ routerAvailable: false });
   assert.equal(failedWrapper.registrations.length, 0);
   assert.equal(failedWrapper.game[Symbol.for("tabbed-foundry.integrations")].mejCompatibility.active, false);
 

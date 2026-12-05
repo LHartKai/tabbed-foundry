@@ -175,7 +175,7 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
     ui: { sidebar: null, notifications: { warn() {}, error() {}, info() {} } },
     console,
     Element: class Element {},
-    HTMLElement: class HTMLElement extends Element {},
+    HTMLElement: class HTMLElement {},
     setTimeout,
     clearTimeout,
     WeakMap,

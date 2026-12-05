@@ -9,6 +9,7 @@ const stylesheetPath = path.join(__dirname, "..", "styles", "tabbed-foundry.css"
 const stylesheet = fs.readFileSync(stylesheetPath, "utf8");
 
 async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
+  const ElementClass = class Element {};
   const hooks = new Map();
   const settings = new Map();
   const registrations = [];
@@ -161,6 +162,7 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
     CONST: { DOCUMENT_OWNERSHIP_LEVELS: { NONE: 0, OWNER: 3 } },
     ui: { sidebar: null, notifications: { warn() {}, error() {}, info() {} } },
     console,
+    Element: ElementClass,
     setTimeout,
     clearTimeout,
     WeakMap,
@@ -175,6 +177,7 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
 
   return {
     context,
+    ElementClass,
     ApplicationV2,
     nativeDetachMethod,
     settings,
@@ -193,6 +196,43 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
   // The wrapper must be registered through libWrapper without replacing the
   // ApplicationV2 prototype method directly.
   const env = await boot();
+
+  // Third-party application event handlers execute in their source JS realm,
+  // while their adopted DOM nodes may belong to the detached host's window.
+  // Element checks should work across those realms only while a Tabbed host
+  // exists, then return to their native behaviour after the final host closes.
+  const crossRealmHost = vm.runInNewContext(
+    "new TabbedFoundryHost({}, { persistLayout: false })",
+    env.context
+  );
+  class DetachedWindowElement {}
+  const detachedButton = Object.create(DetachedWindowElement.prototype);
+  detachedButton.nodeType = 1;
+  detachedButton.ownerDocument = {
+    defaultView: { Element: DetachedWindowElement }
+  };
+  assert.equal(
+    detachedButton instanceof env.ElementClass,
+    true,
+    "Element instanceof checks accept DOM elements owned by a detached host window"
+  );
+
+  const forgedElement = {
+    nodeType: 1,
+    ownerDocument: { defaultView: { Element: class ForeignElement {} } }
+  };
+  assert.equal(
+    forgedElement instanceof env.ElementClass,
+    false,
+    "cross-realm compatibility does not accept plain objects that only imitate DOM elements"
+  );
+
+  await crossRealmHost.close();
+  assert.equal(
+    detachedButton instanceof env.ElementClass,
+    false,
+    "the native Element instanceof behaviour is restored after the last Tabbed host closes"
+  );
 
   // CombatTracker is a core AbstractSidebarTab (ApplicationV2) registered at
   // CONFIG.ui.combat. Macro restore must use its stable native tab identity.

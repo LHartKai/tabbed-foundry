@@ -44,14 +44,14 @@ function installCrossRealmElementCompatibility() {
   if (typeof originalHasInstance !== "function") return false;
 
   const compatibleHasInstance = function (value) {
-    if (this === ElementConstructor && value?.nodeType === 1) {
-      const ownerElementConstructor = value.ownerDocument?.defaultView?.Element;
-      if (
-        typeof ownerElementConstructor === "function" &&
-        ownerElementConstructor.prototype?.isPrototypeOf(value)
-      ) return true;
-    }
-    return Reflect.apply(originalHasInstance, this, [value]);
+    // Keep the overwhelmingly common same-realm case on the native fast path.
+    // Cross-window inspection is only needed after native instanceof rejects it.
+    if (Reflect.apply(originalHasInstance, this, [value])) return true;
+    if (this !== ElementConstructor || value?.nodeType !== 1) return false;
+
+    const ownerElementConstructor = value.ownerDocument?.defaultView?.Element;
+    return typeof ownerElementConstructor === "function" &&
+      ownerElementConstructor.prototype?.isPrototypeOf(value);
   };
 
   try {
@@ -221,6 +221,15 @@ function applicationMatchesIdentity(app, identity) {
     identity.configuredId != null ||
     identity.uniqueId != null
   );
+}
+
+function isNativeSidebarRecord(record) {
+  const sidebar = ui?.sidebar;
+  if (!(sidebar instanceof ApplicationV2) || record?.className !== sidebar.constructor?.name) {
+    return false;
+  }
+  return String(record?.id ?? "") === String(sidebar.id) ||
+    applicationMatchesIdentity(sidebar, getRecordIdentity(record));
 }
 
 function getSidebarTabName(record) {
@@ -1158,6 +1167,20 @@ class TabbedFoundryHost extends HandlebarsApplication {
     this._replaceLayoutAppId(oldId, newId, node.second);
   }
 
+  _removeLayoutAppId(appId, node = this._layoutTree) {
+    if (!node) return false;
+    if (node.type === "pane") {
+      const previousLength = node.tabs.length;
+      node.tabs = node.tabs.filter(id => id !== appId);
+      if (node.activeId === appId) {
+        node.activeId = node.tabs.find(id => this._tabbedApps.has(id)) ?? null;
+      }
+      return node.tabs.length !== previousLength;
+    }
+    return this._removeLayoutAppId(appId, node.first) |
+      this._removeLayoutAppId(appId, node.second);
+  }
+
   _serializeLayout() {
     const tree = this._cloneLayoutNode(this._layoutTree);
     if (!tree) return null;
@@ -1309,6 +1332,14 @@ class TabbedFoundryHost extends HandlebarsApplication {
     };
     this._renderWorkspace();
     for (const record of [...(this._pendingRestore?.apps ?? [])]) {
+      // A corrupted older layout may contain the native root Sidebar itself.
+      // Discard that stale record instead of restoring the workspace into Tabbed.
+      if (!cloneApplications && isNativeSidebarRecord(record)) {
+        this._removeLayoutAppId(record.id);
+        this._pendingRestore.apps = this._pendingRestore.apps.filter(item => item !== record);
+        continue;
+      }
+
       let app = cloneApplications
         ? await reopenSessionApplication(record, this._sessionId)
         : this._findRestorableApplication(record);
@@ -1394,7 +1425,7 @@ class TabbedFoundryHost extends HandlebarsApplication {
 
   async _restorePendingApplication(app, recordHint = null) {
     const pending = this._pendingRestore;
-    if (!pending || !(app instanceof ApplicationV2) || app === this) return false;
+    if (!pending || !(app instanceof ApplicationV2) || app === this || app === ui?.sidebar) return false;
     let record = recordHint && pending.apps.includes(recordHint) ? recordHint : null;
     if (record && app.constructor?.name !== record.className) return false;
     const identityMatches = record ? [] : pending.apps.filter(item =>
@@ -2773,6 +2804,8 @@ async function getOrCreateHost() {
 }
 
 async function captureApplication(app, options, nativeDetach) {
+  // The core root Sidebar belongs to the primary workspace and is never a Tabbed tab.
+  if (app === ui?.sidebar) return nativeDetach();
   if (pendingCaptures.has(app)) return pendingCaptures.get(app);
 
   let target = null;
@@ -2870,6 +2903,10 @@ function installDetachInterceptor() {
             }
           });
         }
+
+        // The native root Sidebar is the workspace itself, not a detachable child
+        // that Tabbed may adopt. Keep it in the primary Foundry window.
+        if (this === ui?.sidebar) return nativeDetach();
 
         // A disabled setting, already-detached applications, and applications
         // owned by another ApplicationV2 parent always retain native behaviour.

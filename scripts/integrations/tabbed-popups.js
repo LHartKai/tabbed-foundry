@@ -82,10 +82,6 @@ function findHostInParentChain(app) {
   return null;
 }
 
-function isMonksEnhancedJournalApplication(app) {
-  return app?.id === "MonksEnhancedJournal" || app?.constructor?.name === "EnhancedJournal";
-}
-
 function getApplicationDocument(app) {
   return app?.element?.ownerDocument ??
     app?._element?.[0]?.ownerDocument ??

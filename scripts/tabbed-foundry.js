@@ -15,6 +15,14 @@ const pendingCaptures = new WeakMap();
 const detachedFromTabbedApps = new WeakSet();
 const patchedMejCloseRoots = new WeakSet();
 let attachInterceptorInstalled = false;
+let lastDetachDecision = null;
+const detachDecisionHistory = [];
+const CORE_UI_CONFIG_KEYS = [
+  "actors", "cards", "chat", "combat", "compendium", "controls", "hotbar",
+  "items", "journal", "macros", "menu", "nav", "notifications", "pause",
+  "placeables", "players", "playlists", "scenes", "settings", "sidebar",
+  "tables", "webrtc"
+];
 
 const externalDragApplications = new WeakSet();
 
@@ -230,7 +238,7 @@ function getNativeFoundryUIApplicationClasses() {
     sidebarAPI?.AbstractSidebarTab,
     tabAPI?.PlaceableTab,
     ...Object.values(tabAPI ?? {}),
-    ...Object.values(CONFIG.ui ?? {})
+    ...CORE_UI_CONFIG_KEYS.map(key => CONFIG.ui?.[key])
   ]);
   return [...classes].filter(candidate =>
     typeof candidate === "function" && candidate.prototype
@@ -2875,6 +2883,24 @@ function dividerPointerCapture(element, pointerId) {
   }
 }
 
+function recordDetachDecision(app, decision, reason, error = null) {
+  const entry = {
+    decision,
+    reason,
+    application: app?.constructor?.name ?? "Unknown",
+    id: app?.id == null ? null : String(app.id),
+    title: app?.title ?? null,
+    parent: app?.parent?.constructor?.name ?? null,
+    parentId: app?.parent?.id == null ? null : String(app.parent.id),
+    windowId: app?.window?.windowId ?? null,
+    error: error ? String(error?.message ?? error) : null
+  };
+  lastDetachDecision = entry;
+  detachDecisionHistory.push(entry);
+  if (detachDecisionHistory.length > 30) detachDecisionHistory.shift();
+  return entry;
+}
+
 function isAutoGroupingEnabled() {
   try {
     return game.settings.get(MODULE_ID, SETTING_AUTO_GROUP) === true;
@@ -2991,6 +3017,7 @@ async function captureApplication(app, options, nativeDetach) {
       target = await getOrCreateHost();
       const restored = await target.restorePendingApplication(app);
       if (!restored && !target._tabbedApps.has(app.id)) await target.adopt(app, options);
+      recordDetachDecision(app, "tabbed", restored ? "restored-existing-session-tab" : "captured-by-tabbed");
       return app;
     } catch (error) {
       console.error("[" + MODULE_ID + "] Falha ao agrupar aplicação; executando detach nativo.", error);
@@ -2999,7 +3026,7 @@ async function captureApplication(app, options, nativeDetach) {
       // native detach break that parent link before attempting to close the
       // now-empty host. This avoids closing the application as a host child.
       if (target && app.parent === target) {
-        const result = await nativeDetach();
+        const result = await nativeDetach("capture-failed-after-adoption", error);
         target.release(app.id, { restorePosition: false });
         return result;
       }
@@ -3015,7 +3042,7 @@ async function captureApplication(app, options, nativeDetach) {
         }
         if (host === target) host = null;
       }
-      return nativeDetach();
+      return nativeDetach("capture-failed", error);
     }
   })();
 
@@ -3040,10 +3067,13 @@ function installDetachInterceptor() {
       MODULE_ID,
       "foundry.applications.api.ApplicationV2.prototype.detachWindow",
       function (wrapped, options = {}) {
-        const nativeDetach = () => wrapped(options);
+        const nativeDetach = (reason = "native-fallback", error = null) => {
+          recordDetachDecision(this, "native", reason, error);
+          return wrapped(options);
+        };
 
         // The host itself must always use Foundry's native detach behaviour.
-        if (this instanceof TabbedFoundryHost) return nativeDetach();
+        if (this instanceof TabbedFoundryHost) return nativeDetach("tabbed-host-itself");
 
         const parent = this.parent;
 
@@ -3051,10 +3081,10 @@ function installDetachInterceptor() {
         // only after Foundry successfully creates its native detached window.
         if (parent instanceof TabbedFoundryHost) {
           return parent._enqueueTransition(async () => {
-            if (this.parent !== parent) return nativeDetach();
+            if (this.parent !== parent) return nativeDetach("tabbed-parent-changed");
             parent.prepareForNativeDetach(this);
             try {
-              const result = await nativeDetach();
+              const result = await nativeDetach("explicit-detach-from-tabbed-child");
 
               // Foundry v14 promises to break the parent link when a managed
               // child detaches. Do not release the tab or close its host if
@@ -3083,14 +3113,14 @@ function installDetachInterceptor() {
 
         // Native Sidebar tabs are part of Foundry's interface, not independent
         // application windows for Tabbed to capture.
-        if (isNativeFoundryUIApplication(this)) return nativeDetach();
+        if (isNativeFoundryUIApplication(this)) return nativeDetach("native-foundry-ui");
+        if (!isAutoGroupingEnabled()) return nativeDetach("automatic-grouping-disabled");
+        if (this.window?.windowId) return nativeDetach("application-already-has-window-id");
 
-        // A disabled setting, already-detached applications, and applications
-        // owned by another ApplicationV2 parent always retain native behaviour.
-        if (!isAutoGroupingEnabled()) return nativeDetach();
-        if (this.window?.windowId) return nativeDetach();
-        if (parent && parent !== workspaceAnchor) return nativeDetach();
-
+        // detachWindow() is an explicit request to move this application out
+        // of its current parent. Capture it even when that parent is another
+        // ApplicationV2; renderChild() will establish the new Tabbed parent.
+        // The old parent's children map is cleaned after a successful move.
         return captureApplication(this, options, nativeDetach);
       },
       "MIXED"
@@ -3170,6 +3200,16 @@ Hooks.once("ready", async () => {
     },
     get instances() {
       return [...tabbedHosts];
+    },
+    getDetachDiagnostics() {
+      return {
+        interceptorInstalled: detachInterceptorInstalled,
+        attachInterceptorInstalled,
+        automaticGroupingEnabled: isAutoGroupingEnabled(),
+        hostCount: tabbedHosts.size,
+        last: lastDetachDecision ? { ...lastDetachDecision } : null,
+        recent: detachDecisionHistory.map(entry => ({ ...entry }))
+      };
     },
     async closeHost() {
       if (host) await host.close();

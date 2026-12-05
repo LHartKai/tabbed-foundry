@@ -276,6 +276,7 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
       appv1: { api: { Application: ApplicationV1 } }
     },
     document: doc,
+    ui: { sidebar: null, activeWindow: null },
     game: {
       modules: {
         get(id) {
@@ -312,6 +313,9 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
   vm.runInNewContext(source, context, { filename: "tabbed-popups.js" });
   for (const callback of hooks.get("init") ?? []) callback();
 
+  assert.equal(firstDocument.listeners.has("click"), false,
+    "the main Foundry Document has no permanent Tabbed listeners while no host is bound");
+
   renderRegistration = registrations.find(entry =>
     entry.target === "foundry.applications.api.ApplicationV2.prototype.render"
   );
@@ -326,6 +330,8 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
     callback(host, { ownerDocument: doc });
     callback(secondHost, { ownerDocument: doc });
   }
+  assert.equal(firstDocument.listeners.get("click")?.length, 2,
+    "the primary workspace listener is installed lazily alongside the first host's listener");
 
   for (const type of ["pointerdown", "pointerup", "click", "dblclick", "contextmenu", "keydown", "keyup", "focusin", "submit", "change", "dragstart", "drop"]) {
     assert.ok(firstDocument.listeners.has(type), "the global interaction listener observes " + type);
@@ -1190,6 +1196,37 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
     "primary-Document popups use the currently managed Tabbed front application when available");
   assert.equal(frontAppNativeCalls, 0);
   ApplicationV2.frontApp = null;
+
+  // A fresh click in a second detached session must outrank a stale global
+  // frontApp that still points at the first Tabbed host.
+  ApplicationV2.frontApp = existingJournal;
+  firstDocument.dispatch("click", secondTarget, [secondTarget, secondChild.element]);
+  const staleFrontAppDialog = new DialogV2();
+  staleFrontAppDialog.id = "primary-document-dialog-with-stale-front-app";
+  staleFrontAppDialog.element = makeElement(doc);
+  const staleFrontAppResult = await renderRegistration.fn.call(staleFrontAppDialog, nativeRender, {});
+  assert.equal(staleFrontAppResult, staleFrontAppDialog);
+  assert.equal(staleFrontAppDialog.parent, secondHost,
+    "the most recent owned interaction wins over a stale frontApp from another Tabbed session");
+  ApplicationV2.frontApp = null;
+
+  // A native root Sidebar never inherits a Tabbed interaction context.
+  const nativeRootSidebar = new ApplicationV2();
+  nativeRootSidebar.id = "native-root-sidebar";
+  nativeRootSidebar.rendered = true;
+  nativeRootSidebar.element = makeElement(doc);
+  context.ui.sidebar = nativeRootSidebar;
+  firstDocument.dispatch("click", journalTarget, [journalTarget, journalDirectory.element]);
+  let nativeSidebarRenderCalls = 0;
+  await renderRegistration.fn.call(nativeRootSidebar, async function () {
+    nativeSidebarRenderCalls += 1;
+    this.rendered = true;
+    return this;
+  }, { force: true });
+  assert.equal(nativeSidebarRenderCalls, 1);
+  assert.equal(nativeRootSidebar.parent, null,
+    "popup recovery never adopts Foundry's root Sidebar into Tabbed");
+  context.ui.sidebar = null;
 
   // An interaction in the primary Foundry workspace clears the active Tabbed
   // owner so unrelated native windows are not accidentally captured.

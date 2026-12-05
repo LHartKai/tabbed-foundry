@@ -109,6 +109,7 @@ function boot() {
     foundry: { applications: { api: { ApplicationV2 } } },
     Hooks,
     ui: { windows: {}, sidebar: null },
+    game: { modules: new Map() },
     console,
     Date,
     Symbol,
@@ -158,6 +159,19 @@ function boot() {
   first.setPosition({ left: 12, top: 34 });
   assert.ok(events.some(event => event.type === "position"),
     "position events are observed without patching the application class");
+
+  env.context.ui.combat = first;
+  env.context.game.modules.set("reference-test", {
+    id: "reference-test",
+    api: { activeApplication: first }
+  });
+  const referenceLocations = manager.findReferences(first);
+  assert.ok(referenceLocations.includes("ui.combat"),
+    "the reference manager detects direct references in Foundry's public UI registry");
+  assert.ok(referenceLocations.includes('game.modules["reference-test"].api.activeApplication'),
+    "the reference manager detects direct data references exposed by third-party module APIs");
+  delete env.context.ui.combat;
+  env.context.game.modules.clear();
 
   const second = new ApplicationV2({ id: "duplicate-id" });
   second.id = first.id;

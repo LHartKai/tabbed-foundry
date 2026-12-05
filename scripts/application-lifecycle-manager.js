@@ -319,6 +319,63 @@
       return this._records.get(app) ?? this.track(app, "lookup");
     }
 
+    findReferences(app) {
+      if (!this.isApplication(app)) return [];
+      const references = [];
+      const inspect = (container, path) => {
+        if (!container || (typeof container !== "object" && typeof container !== "function")) return;
+        if (container instanceof Map) {
+          for (const [key, value] of container.entries()) {
+            if (value === app) references.push(path + ".get(" + JSON.stringify(String(key)) + ")");
+          }
+          return;
+        }
+        let descriptors;
+        try {
+          descriptors = Object.getOwnPropertyDescriptors(container);
+        } catch (_error) {
+          return;
+        }
+        for (const [key, descriptor] of Object.entries(descriptors)) {
+          // Inspect data properties only. Do not invoke arbitrary getters from
+          // third-party modules while searching for public instance references.
+          if (Object.prototype.hasOwnProperty.call(descriptor, "value") && descriptor.value === app) {
+            references.push(path + "." + key);
+          }
+        }
+      };
+
+      const uiRoot = globalThis.ui;
+      const gameRoot = globalThis.game;
+      const foundryRegistry = globalThis.foundry?.applications?.instances;
+
+      inspect(uiRoot, "ui");
+      inspect(uiRoot?.windows, "ui.windows");
+      inspect(uiRoot?.sidebar?.tabs, "ui.sidebar.tabs");
+      inspect(uiRoot?.sidebar?.popouts, "ui.sidebar.popouts");
+      inspect(foundryRegistry, "foundry.applications.instances");
+      inspect(gameRoot, "game");
+
+      // Module APIs are a common public place to retain singleton application
+      // references. Inspect only each API's own data properties, never recurse
+      // through arbitrary module state or execute getters.
+      const modules = gameRoot?.modules;
+      try {
+        const entries = typeof modules?.values === "function"
+          ? modules.values()
+          : Object.values(modules ?? {});
+        for (const module of entries) {
+          if (!module || !module.api) continue;
+          const moduleId = String(module.id ?? module.name ?? "unknown");
+          inspect(module.api, "game.modules[" + JSON.stringify(moduleId) + "].api");
+        }
+      } catch (_error) {
+        // A non-standard module collection must not affect the lifecycle registry.
+      }
+
+      return [...new Set(references)];
+    }
+
     getSnapshot(app) {
       const record = this.getRecord(app);
       if (!record) return null;

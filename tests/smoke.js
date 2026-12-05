@@ -212,6 +212,10 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
   bindingHost.element = { ownerDocument: hostDocument };
   bindingHost._setupLayoutObservers = () => {};
   bindingHost._scheduleLayout = () => {};
+  bindingHost._removeLayoutObservers = () => {};
+  bindingHost._closeTabContextMenu = () => {};
+  bindingHost._finishDragSession = () => {};
+  bindingHost._stopDividerResize = () => {};
   await bindingHost.ensureDetachedWindow();
   assert.equal(binderCalls.length, 1,
     "ensureDetachedWindow explicitly binds the host Document after it is detached");

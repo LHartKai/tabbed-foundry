@@ -1222,7 +1222,7 @@ class TabbedFoundryHost extends HandlebarsApplication {
       throw new TypeError("Tabbed Foundry só pode agrupar instâncias ApplicationV2.");
     }
     if (isNativeFoundryUIApplication(app)) {
-      throw new Error("Aplicações nativas da Sidebar do Foundry não podem ser agrupadas pelo Tabbed Foundry.");
+      throw new Error("Aplicações da interface nativa do Foundry não podem ser agrupadas pelo Tabbed Foundry.");
     }
 
     if (this._tabbedApps.has(app.id)) {
@@ -2914,6 +2914,17 @@ function recordDetachDecision(app, decision, reason, error = null) {
   return entry;
 }
 
+function getDetachDiagnostics() {
+  return {
+    interceptorInstalled: detachInterceptorInstalled,
+    attachInterceptorInstalled,
+    automaticGroupingEnabled: isAutoGroupingEnabled(),
+    hostCount: tabbedHosts.size,
+    last: lastDetachDecision ? { ...lastDetachDecision } : null,
+    recent: detachDecisionHistory.map(entry => ({ ...entry }))
+  };
+}
+
 function isAutoGroupingEnabled() {
   try {
     return game.settings.get(MODULE_ID, SETTING_AUTO_GROUP) === true;
@@ -3176,6 +3187,7 @@ Hooks.once("init", () => {
   });
 
   game[Symbol.for("tabbed-foundry.is-native-foundry-ui-application")] = isNativeFoundryUIApplication;
+  game[Symbol.for("tabbed-foundry.get-detach-diagnostics")] = getDetachDiagnostics;
   installDetachInterceptor();
   installAttachInterceptor();
   Hooks.on("renderApplicationV2", (app) => {
@@ -3214,16 +3226,7 @@ Hooks.once("ready", async () => {
     get instances() {
       return [...tabbedHosts];
     },
-    getDetachDiagnostics() {
-      return {
-        interceptorInstalled: detachInterceptorInstalled,
-        attachInterceptorInstalled,
-        automaticGroupingEnabled: isAutoGroupingEnabled(),
-        hostCount: tabbedHosts.size,
-        last: lastDetachDecision ? { ...lastDetachDecision } : null,
-        recent: detachDecisionHistory.map(entry => ({ ...entry }))
-      };
-    },
+    getDetachDiagnostics,
     async closeHost() {
       if (host) await host.close();
     }

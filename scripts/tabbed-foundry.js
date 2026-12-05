@@ -1334,7 +1334,7 @@ class TabbedFoundryHost extends HandlebarsApplication {
     for (const record of [...(this._pendingRestore?.apps ?? [])]) {
       // A corrupted older layout may contain the native root Sidebar itself.
       // Discard that stale record instead of restoring the workspace into Tabbed.
-      if (!cloneApplications && isNativeSidebarRecord(record)) {
+      if (isNativeSidebarRecord(record)) {
         this._removeLayoutAppId(record.id);
         this._pendingRestore.apps = this._pendingRestore.apps.filter(item => item !== record);
         continue;

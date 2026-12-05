@@ -186,7 +186,7 @@ function getSidebarTabName(record) {
     app.isPopout === true &&
     app.constructor?.name === className &&
     typeof app.tabName === "string" &&
-    CONFIG.ui?.[app.tabName] === app.constructor &&
+    typeof CONFIG.ui?.[app.tabName] === "function" &&
     typeof app.renderPopout === "function"
   );
   const names = [...new Set(liveMatches.map(app => app.tabName))];

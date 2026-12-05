@@ -29,6 +29,8 @@ const documentBindings = new WeakMap();
 const documentBindingEntries = new Set();
 const documentHosts = new WeakMap();
 const hostDocumentRefs = new WeakMap();
+const detachedWindowHosts = new Map();
+const hostDocumentCleanup = new WeakSet();
 const interactionContexts = new WeakMap();
 let activeTabbedContext = null;
 let primaryDocumentBinding = null;
@@ -116,6 +118,34 @@ function getActiveTabbedContext() {
   return context;
 }
 
+function getFrontApplicationOwnerContext() {
+  const frontApp = ApplicationV2.frontApp ?? globalThis.ui?.activeWindow ?? null;
+  if (!frontApp) return null;
+
+  const frontHost = findHostInParentChain(frontApp) ?? applicationOwners.get(frontApp);
+  if (!frontHost?.rendered || !getTabbedHosts().includes(frontHost)) return null;
+
+  // In a two-step flow (for example, MEJ -> create dialog -> new Journal),
+  // frontApp can be the intermediate dialog while the latest captured
+  // interaction context still carries the originating source. Keep both;
+  // getOriginatingApplications() will expand the recorded ancestry.
+  const activeContext = getActiveTabbedContext();
+  const sourceApps = new Set([frontApp]);
+  if (activeContext?.host === frontHost) {
+    for (const sourceApp of activeContext.sourceApps ?? []) {
+      if (sourceApp) sourceApps.add(sourceApp);
+    }
+  }
+
+  return {
+    host: frontHost,
+    document: hostDocumentRefs.get(frontHost) ??
+      getApplicationDocument(frontHost) ??
+      getApplicationDocument(frontApp),
+    sourceApps: [...sourceApps]
+  };
+}
+
 function getOwnerContext(app) {
   const parentHost = findHostInParentChain(app);
   if (parentHost) {
@@ -159,6 +189,15 @@ function getOwnerContext(app) {
         sourceApps: []
       };
     }
+
+    // Some modules render a new ApplicationV2 in a separate Document before
+    // Foundry adopts it into a Tabbed-owned window. A non-primary Document
+    // without a binding is not automatically native: if Foundry still
+    // identifies a front application owned by a Tabbed host, that front app
+    // is a concrete origin for this render. This keeps cross-window module
+    // popups inside the session without borrowing an unrelated global context.
+    const frontContext = getFrontApplicationOwnerContext();
+    if (frontContext) return frontContext;
     return null;
   }
 
@@ -179,16 +218,7 @@ function getOwnerContext(app) {
   // Foundry updates its active Application when a user interacts with a
   // window. This is a useful fallback when a module creates its UI without
   // retaining the source document on the new instance.
-  const frontApp = ApplicationV2.frontApp ?? globalThis.ui?.activeWindow ?? null;
-  const frontHost = findHostInParentChain(frontApp) ?? applicationOwners.get(frontApp);
-  if (frontHost?.rendered) {
-    return {
-      host: frontHost,
-      document: hostDocumentRefs.get(frontHost) ?? getApplicationDocument(frontHost),
-      sourceApps: [frontApp]
-    };
-  }
-  return null;
+  return getFrontApplicationOwnerContext();
 }
 
 function findSourceApplication(targetHost, doc, event) {
@@ -287,6 +317,20 @@ function bindHostDocument(targetHost, doc) {
   hosts.add(targetHost);
   hostDocumentRefs.set(targetHost, doc);
 
+  const windowId = targetHost.window?.windowId;
+  if (windowId) detachedWindowHosts.set(windowId, targetHost);
+
+  if (!hostDocumentCleanup.has(targetHost)) {
+    hostDocumentCleanup.add(targetHost);
+    targetHost.addEventListener?.("close", () => {
+      const boundDocument = hostDocumentRefs.get(targetHost);
+      if (boundDocument) unbindHostFromDocument(targetHost, boundDocument);
+      for (const [id, owner] of detachedWindowHosts) {
+        if (owner === targetHost) detachedWindowHosts.delete(id);
+      }
+    }, { once: true });
+  }
+
   let binding = documentBindings.get(doc);
   if (binding) {
     binding.hosts.add(targetHost);
@@ -364,6 +408,9 @@ function unbindHostFromDocument(targetHost, doc) {
   if (activeTabbedContext?.host === targetHost && activeTabbedContext.document === doc) {
     activeTabbedContext = null;
   }
+  for (const [id, owner] of detachedWindowHosts) {
+    if (owner === targetHost) detachedWindowHosts.delete(id);
+  }
 }
 
 function bindPrimaryWorkspaceDocument() {
@@ -400,6 +447,8 @@ function bindPrimaryWorkspaceDocument() {
 }
 
 function findHostForWindow(windowId) {
+  const boundHost = detachedWindowHosts.get(windowId);
+  if (boundHost) return boundHost;
   return getTabbedHosts().find(candidate => candidate.window?.windowId === windowId) ?? null;
 }
 
@@ -527,8 +576,13 @@ function didMEJNavigateToDocument(sourceApp, targetDocument) {
   const expectedEntityId = entity?.uuid;
   if (!expectedEntityId) return false;
 
-  const activeTab = sourceApp?.tabs?.find?.(tab => tab?.active) ??
-    sourceApp?.tabs?.active?.(false) ??
+  // MEJ 14.02 defines tabs.active(findone = true). Passing false
+  // suppresses its fallback to the first tab when no explicit active flag
+  // has been restored yet, which can incorrectly make a successful open()
+  // look like a failed navigation. Use the same default contract as MEJ.
+  const activeTab = sourceApp?.tabs?.active?.() ??
+    sourceApp?.tabs?.find?.(tab => tab?.active) ??
+    sourceApp?.tabs?.[0] ??
     null;
   if (!activeTab || activeTab.entityId !== expectedEntityId) return false;
 
@@ -688,10 +742,17 @@ function rememberOwnedApplication(app, targetHost, originContext = null) {
   if (!app || !targetHost) return;
   applicationOwners.set(app, targetHost);
   if (originContext?.host === targetHost && originContext.sourceApps?.length) {
-    applicationOriginContexts.set(app, {
-      host: targetHost,
-      sourceApps: [...originContext.sourceApps]
-    });
+    // Persist the complete originating chain instead of only the immediately
+    // preceding app. This is especially important when a create flow passes
+    // through multiple dialogs and the final sheet is rendered in another
+    // Document with no direct interaction listener.
+    const sourceApps = [...getOriginatingApplications(originContext)];
+    if (sourceApps.length) {
+      applicationOriginContexts.set(app, {
+        host: targetHost,
+        sourceApps
+      });
+    }
   }
 }
 
@@ -798,6 +859,14 @@ function installApplicationCapture() {
       function (wrapped, options = {}, legacyOptions = {}) {
         if (isTabbedHost(this)) return wrapped(options, legacyOptions);
 
+        // Monk's Enhanced Journal 14.02 calls removeDuplicateTabs before it
+        // initializes tabs.active. Apply the compatibility shim inside this
+        // existing central wrapper instead of registering another wrapper
+        // for ApplicationV2.prototype.render under the same module ID.
+        if (this?.id === "MonksEnhancedJournal" || this?.constructor?.name === "EnhancedJournal") {
+          game[Symbol.for("tabbed-foundry.integrations")]?.mejCompatibility?.applyDuplicateTabsOrder?.(this);
+        }
+
         const context = getOwnerContext(this);
         if (!context?.host || (this.parent && isManagedByHost(this, context.host))) {
           lastRoutingDecision = {
@@ -834,6 +903,7 @@ function installApplicationCapture() {
       "MIXED"
     );
     popupCaptureInstalled = true;
+    game[Symbol.for("tabbed-foundry.applicationv2-router-installed")] = true;
   } catch (error) {
     console.error("[" + MODULE_ID + "] Não foi possível instalar o roteador ApplicationV2.", error);
     return false;
@@ -1054,7 +1124,11 @@ function installContextMenuCapture() {
 }
 
 function bindHostDocumentIfReady(targetHost, doc) {
-  if (!targetHost?.window?.windowId || !doc) return;
+  if (!targetHost?.rendered || !doc) return;
+  // renderApplicationV2 may run before Foundry assigns windowId. The owner
+  // document itself is already authoritative once it differs from the main
+  // workspace document; avoid binding the host's initial primary render.
+  if (!targetHost.window?.windowId && doc === globalThis.document) return;
   bindHostDocument(targetHost, doc);
 }
 

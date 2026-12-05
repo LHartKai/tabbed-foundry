@@ -659,6 +659,7 @@ function getMEJNavigationDiagnostics(sourceApp, targetDocument, app = null, embe
     sourceApp?.tabs?.[0] ??
     null;
   return {
+    routerBuild: ROUTER_BUILD,
     targetDocumentName: targetDocument?.documentName ?? null,
     targetDocumentId: targetDocument?.id ?? null,
     targetDocumentUuid: targetDocument?.uuid ?? null,

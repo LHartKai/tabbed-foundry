@@ -3,6 +3,8 @@ const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
 
+const lifecyclePath = path.join(__dirname, "..", "scripts", "application-lifecycle-manager.js");
+const lifecycleSource = fs.readFileSync(lifecyclePath, "utf8");
 const sourcePath = path.join(__dirname, "..", "scripts", "tabbed-foundry.js");
 const source = fs.readFileSync(sourcePath, "utf8");
 const stylesheetPath = path.join(__dirname, "..", "styles", "tabbed-foundry.css");
@@ -189,6 +191,9 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
   context.SVGElement = class SVGElement extends context.Element {};
   context.Event = class Event {};
   context.MouseEvent = class MouseEvent extends context.Event {};
+  // Load the generic lifecycle registry before the Tabbed host so both share
+  // the exact same Foundry ApplicationV2 constructor and Hooks instance.
+  vm.runInNewContext(lifecycleSource, context, { filename: "application-lifecycle-manager.js" });
   vm.runInNewContext(source, context, { filename: "tabbed-foundry.js" });
   for (const callback of hooks.get("init") ?? []) await callback();
 

@@ -722,14 +722,6 @@ async function routeInternalNavigation(app, navigation) {
   if (!navigation) return null;
   if (navigation.type === "reuse") return navigation.sourceApp;
 
-  // A static MEJ helper may have completed its fire-and-forget open() before
-  // this ApplicationV2 render reaches the router. Never issue that same open
-  // again when the target JournalEntry is already the active MEJ destination.
-  if (
-    navigation.verifyMEJNavigation &&
-    didMEJNavigateToDocument(navigation.sourceApp, navigation.targetDocument)
-  ) return navigation.sourceApp;
-
   const options = { ...(app?.options ?? {}) };
   // MEJ 14.02's static openJournalEntry() fires journal.open() without
   // awaiting it. When that call already owns this document, wait for the
@@ -738,6 +730,16 @@ async function routeInternalNavigation(app, navigation) {
   const pendingNavigation = navigation.verifyMEJNavigation
     ? navigation.sourceApp[MEJ_PENDING_NAVIGATION]?.(navigation.targetDocument)
     : null;
+
+  // A static MEJ helper may also have completed its fire-and-forget open()
+  // before this render reaches the router. Skip only when no open is pending
+  // and the intended JournalEntry is already the active MEJ destination.
+  if (
+    !pendingNavigation &&
+    navigation.verifyMEJNavigation &&
+    didMEJNavigateToDocument(navigation.sourceApp, navigation.targetDocument)
+  ) return navigation.sourceApp;
+
   const result = pendingNavigation
     ? await pendingNavigation
     : await navigation.sourceApp.open(navigation.targetDocument, options.newtab, options);

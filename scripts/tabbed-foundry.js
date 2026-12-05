@@ -1969,10 +1969,12 @@ class TabbedFoundryHost extends HandlebarsApplication {
         close.textContent = "×";
         close.title = "Fechar aplicação";
         close.setAttribute("aria-label", "Fechar " + activate.textContent);
-        close.addEventListener("click", (event) => {
+        close.addEventListener("click", event => {
           event.preventDefault();
           event.stopPropagation();
-          this._closeTabApplication(app);
+          this._closeTabApplication(app)?.catch(error => {
+            console.error("[" + MODULE_ID + "] Erro ao finalizar o fechamento da guia.", error);
+          });
         });
 
         tab.addEventListener("dragstart", (event) => this._startTabDrag(event, app, doc));

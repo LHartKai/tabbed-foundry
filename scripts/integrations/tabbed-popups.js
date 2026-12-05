@@ -123,12 +123,24 @@ function getFrontApplicationOwnerContext() {
   const frontHost = findHostInParentChain(frontApp) ?? applicationOwners.get(frontApp);
   if (!frontHost?.rendered || !getTabbedHosts().includes(frontHost)) return null;
 
+  // In a two-step flow (for example, MEJ -> create dialog -> new Journal),
+  // frontApp can be the intermediate dialog while the latest captured
+  // interaction context still carries the originating source. Keep both;
+  // getOriginatingApplications() will expand the recorded ancestry.
+  const activeContext = getActiveTabbedContext();
+  const sourceApps = new Set([frontApp]);
+  if (activeContext?.host === frontHost) {
+    for (const sourceApp of activeContext.sourceApps ?? []) {
+      if (sourceApp) sourceApps.add(sourceApp);
+    }
+  }
+
   return {
     host: frontHost,
     document: hostDocumentRefs.get(frontHost) ??
       getApplicationDocument(frontHost) ??
       getApplicationDocument(frontApp),
-    sourceApps: [frontApp]
+    sourceApps: [...sourceApps]
   };
 }
 
@@ -704,10 +716,17 @@ function rememberOwnedApplication(app, targetHost, originContext = null) {
   if (!app || !targetHost) return;
   applicationOwners.set(app, targetHost);
   if (originContext?.host === targetHost && originContext.sourceApps?.length) {
-    applicationOriginContexts.set(app, {
-      host: targetHost,
-      sourceApps: [...originContext.sourceApps]
-    });
+    // Persist the complete originating chain instead of only the immediately
+    // preceding app. This is especially important when a create flow passes
+    // through multiple dialogs and the final sheet is rendered in another
+    // Document with no direct interaction listener.
+    const sourceApps = [...getOriginatingApplications(originContext)];
+    if (sourceApps.length) {
+      applicationOriginContexts.set(app, {
+        host: targetHost,
+        sourceApps
+      });
+    }
   }
 }
 

@@ -1172,13 +1172,12 @@ class TabbedFoundryHost extends HandlebarsApplication {
     if (node.type === "pane") {
       const previousLength = node.tabs.length;
       node.tabs = node.tabs.filter(id => id !== appId);
-      if (node.activeId === appId) {
-        node.activeId = node.tabs.find(id => this._tabbedApps.has(id)) ?? null;
-      }
+      if (node.activeId === appId) node.activeId = node.tabs[0] ?? null;
       return node.tabs.length !== previousLength;
     }
-    return this._removeLayoutAppId(appId, node.first) |
-      this._removeLayoutAppId(appId, node.second);
+    const firstRemoved = this._removeLayoutAppId(appId, node.first);
+    const secondRemoved = this._removeLayoutAppId(appId, node.second);
+    return firstRemoved || secondRemoved;
   }
 
   _serializeLayout() {

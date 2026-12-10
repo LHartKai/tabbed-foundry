@@ -1369,15 +1369,25 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
   referenceSource.rendered = true;
   env.context.ui.combat = referenceSource;
   const referenceRecord = {
-    id: referenceSource.id,
+    // Simulate a macro saved from a previous Tabbed clone. The record has a
+    // session-specific uniqueId and id, while the live ui.combat singleton
+    // retains its canonical sidebar identity ("combat").
+    id: "tabbed-session-previous-paranormalactioncombattracker",
     className: referenceSource.constructor.name,
     configId: referenceSource.options.id,
     title: referenceSource.title,
     documentUuid: null,
-    identity: env.context.getApplicationIdentity(referenceSource),
-    options: { uniqueId: referenceSource.options.uniqueId },
+    identity: {
+      ...env.context.getApplicationIdentity(referenceSource),
+      key: "application:ParanormalActionCombatTracker:{id}:tabbed-session-previous-paranormalactioncombattracker",
+      uniqueId: "tabbed-session-previous-paranormalactioncombattracker"
+    },
+    options: { uniqueId: "tabbed-session-previous-paranormalactioncombattracker" },
     tabName: referenceSource.tabName,
-    recreation: env.context.getSessionApplicationRecreation(referenceSource),
+    recreation: {
+      ...env.context.getSessionApplicationRecreation(referenceSource),
+      uniqueId: "tabbed-session-previous-paranormalactioncombattracker"
+    },
     tabGroups: null
   };
   const referenceSnapshot = {

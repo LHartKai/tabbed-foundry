@@ -799,13 +799,30 @@ function getSessionApplicationRecreation(app) {
 }
 
 function findSessionApplicationSource(record) {
+  const recreation = record?.recreation ?? {};
   const apps = getOpenApplications().filter(app =>
     app instanceof ApplicationV2 && app.constructor?.name === record.className
   );
+
   if (record.documentUuid) {
     const documentMatches = apps.filter(app => getApplicationDocumentUuid(app) === record.documentUuid);
     if (documentMatches.length) return documentMatches.find(app => app.parent instanceof TabbedFoundryHost) ?? documentMatches[0];
   }
+
+  // A macro can be created from an already-cloned sidebar tab. Its uniqueId
+  // then contains the previous Tabbed session ID, not the canonical sidebar
+  // key (for example "combat"). Resolve the real Foundry singleton by the
+  // captured sidebar registry key before relying on per-instance identity.
+  if (recreation.type === "sidebar-tab" && typeof recreation.tabName === "string") {
+    const sidebarTab = ui?.[recreation.tabName] ??
+      ui?.sidebar?.tabs?.[recreation.tabName] ??
+      null;
+    if (
+      sidebarTab instanceof ApplicationV2 &&
+      sidebarTab.constructor?.name === record.className
+    ) return sidebarTab;
+  }
+
   const identityMatches = apps.filter(app => applicationMatchesIdentity(app, getRecordIdentity(record)));
   if (identityMatches.length) return identityMatches.find(app => app.parent instanceof TabbedFoundryHost) ?? identityMatches[0];
   return apps.find(app => String(app.id) === String(record.id)) ?? null;

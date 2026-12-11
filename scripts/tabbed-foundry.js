@@ -675,6 +675,25 @@ function cloneSerializableValue(value, depth = 0) {
   return result;
 }
 
+function getApplicationWindowOptions(app) {
+  const defaultWindow = app?.constructor?.DEFAULT_OPTIONS?.window ?? {};
+  const configuredWindow = app?.options?.window ?? {};
+  return { ...defaultWindow, ...configuredWindow };
+}
+
+// Some ApplicationV2 classes are intentionally windowless overlays/widgets.
+// They mount their DOM into another part of the Foundry UI instead of owning
+// a positioned application window. They must not be auto-grouped or restored
+// as ordinary Tabbed tabs, otherwise their host-specific DOM placement breaks.
+function isNonWindowedApplication(app) {
+  return getApplicationWindowOptions(app).positioned === false;
+}
+
+function isNonWindowedApplicationRecord(record) {
+  return record?.windowPositioned === false ||
+    record?.options?.window?.positioned === false;
+}
+
 function getSerializableApplicationOptions(app) {
   const options = cloneSerializableValue(app?.options ?? {}) ?? {};
   delete options.id;
@@ -994,7 +1013,7 @@ async function resolveKnownSessionApplicationClass(record) {
 }
 
 async function reopenSessionApplication(record, sessionId) {
-  if (!record || !record.className) return null;
+  if (!record || !record.className || isNonWindowedApplicationRecord(record)) return null;
   const recreation = record.recreation ?? null;
   const isMejRecord = isMonksEnhancedJournalRecord(record) ||
     recreation?.type === "monks-enhanced-journal";
@@ -1743,10 +1762,15 @@ class TabbedFoundryHost extends HandlebarsApplication {
   }
 
   _serializeLayout() {
-    const tree = this._cloneLayoutNode(this._layoutTree);
+    let tree = this._cloneLayoutNode(this._layoutTree);
     if (!tree) return null;
     const records = new Map();
+    const excludedIds = new Set();
     for (const app of this._tabbedApps.values()) {
+      if (isNonWindowedApplication(app)) {
+        excludedIds.add(String(app.id));
+        continue;
+      }
       records.set(String(app.id), {
         id: String(app.id),
         className: app.constructor?.name ?? "",
@@ -1756,13 +1780,19 @@ class TabbedFoundryHost extends HandlebarsApplication {
         identity: getApplicationIdentity(app),
         options: getSerializableApplicationOptions(app),
         tabName: typeof app.tabName === "string" ? app.tabName : null,
+        windowPositioned: getApplicationWindowOptions(app).positioned ?? null,
         recreation: getSessionApplicationRecreation(app),
         tabGroups: cloneSerializableValue(app.tabGroups) ?? null
       });
     }
     for (const record of this._pendingRestore?.apps ?? []) {
+      if (isNonWindowedApplicationRecord(record)) {
+        excludedIds.add(String(record.id));
+        continue;
+      }
       if (!records.has(record.id)) records.set(record.id, record);
     }
+    for (const id of excludedIds) tree = removeSessionApplicationFromTree(tree, id);
 
     const normalized = deduplicateSessionApplications(tree, [...records.values()]);
     if (normalized.duplicateIds.length) {
@@ -1895,10 +1925,19 @@ class TabbedFoundryHost extends HandlebarsApplication {
       identity: getRecordIdentity(record),
       options: cloneSerializableValue(record.options ?? {}) ?? {},
       tabName: record.tabName == null ? null : String(record.tabName),
+      windowPositioned: record.windowPositioned ?? null,
       recreation: cloneSerializableValue(record.recreation) ?? null,
       tabGroups: cloneSerializableValue(record.tabGroups) ?? null
     }));
-    const normalized = deduplicateSessionApplications(tree, restoredRecords);
+    let normalizedTree = tree;
+    const windowlessRecordIds = restoredRecords
+      .filter(isNonWindowedApplicationRecord)
+      .map(record => record.id);
+    const windowedRecords = restoredRecords.filter(record => !isNonWindowedApplicationRecord(record));
+    for (const id of windowlessRecordIds) {
+      normalizedTree = removeSessionApplicationFromTree(normalizedTree, id);
+    }
+    const normalized = deduplicateSessionApplications(normalizedTree, windowedRecords);
     if (normalized.duplicateIds.length) {
       console.warn(
         "[" + MODULE_ID + "] A restauração removeu registros duplicados da mesma aplicação.",
@@ -2082,10 +2121,13 @@ class TabbedFoundryHost extends HandlebarsApplication {
 
   async _restorePendingApplication(app, recordHint = null) {
     const pending = this._pendingRestore;
+    const currentOwner = findOwningTabbedHost(app);
     if (
       !pending ||
       !(app instanceof ApplicationV2) ||
       app === this ||
+      isNonWindowedApplication(app) ||
+      (currentOwner && currentOwner !== this) ||
       (
         isNativeFoundryUIApplication(app) &&
         app.isPopout !== true &&
@@ -3677,6 +3719,11 @@ function installDetachInterceptor() {
           });
         }
 
+        // Windowless ApplicationV2 overlays/widgets mount their DOM into a
+        // host UI container rather than owning a standalone positioned window.
+        // Preserve their native lifecycle instead of moving them into a Tabbed pane.
+        if (isNonWindowedApplication(this)) return nativeDetach("non-windowed-application");
+
         // detachWindow() is the explicit user request to place this application
         // in a separate window. Do not reject it solely because the application
         // is a native Foundry directory or another CONFIG.ui application.
@@ -3734,6 +3781,7 @@ Hooks.once("init", () => {
   installAttachInterceptor();
   Hooks.on("renderApplicationV2", (app) => {
     installExternalApplicationDrag(app);
+    if (isNonWindowedApplication(app) || findOwningTabbedHost(app)) return;
     host?.restorePendingApplication(app).catch(error => {
       console.warn("[" + MODULE_ID + "] Falha ao recuperar uma guia após o recarregamento.", error);
     });

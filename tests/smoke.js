@@ -1155,12 +1155,15 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
     title: "Legacy windowless overlay",
     documentUuid: null,
     identity: env.context.getApplicationIdentity(inlineSerializedApp),
-    options: { window: { frame: false, positioned: false } },
+    // Old macro records did not persist a window-positioned marker, and the
+    // generic option serializer intentionally omits the browser Window object.
+    options: {},
+    windowPositioned: null,
     tabName: null,
     recreation: {
       type: "live-class",
       className: inlineSerializedApp.constructor.name,
-      options: { window: { frame: false, positioned: false } }
+      options: {}
     },
     tabGroups: null
   };

@@ -838,6 +838,23 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
   assert.equal(await nativeCall(alreadyDetachedApp, { source: "already-detached" }), "native-detach");
   assert.equal(alreadyDetachedApp.nativeCalls, 1);
 
+  // Windowless ApplicationV2 overlays are not detachable windows. Their DOM
+  // is intended to be mounted by their owning module in a host UI container.
+  const WindowlessOverlay = vm.runInNewContext(`(
+    class WindowlessOverlay extends ApplicationV2 {
+      static get DEFAULT_OPTIONS() {
+        return { window: { frame: false, positioned: false } };
+      }
+    }
+  )`, env.context);
+  const windowlessOverlay = new WindowlessOverlay({ id: "windowless-overlay" });
+  windowlessOverlay.window.windowId = null;
+  assert.equal(await nativeCall(windowlessOverlay, { source: "windowless-overlay" }), "native-detach");
+  assert.equal(windowlessOverlay.nativeDetachCalls, 1,
+    "windowless overlay applications preserve their native lifecycle instead of entering Tabbed");
+  assert.equal(windowlessOverlay.parent, null,
+    "windowless overlays are not adopted into a Tabbed host");
+
   // An explicit detach from another ApplicationV2 parent is still captured.
   // The new host becomes the parent and the old parent's stale child entry is removed.
   const otherParentApp = new env.ApplicationV2({ id: "explicit-detach-from-other-parent" });
@@ -932,9 +949,17 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
   assert.match(source, /identity: getApplicationIdentity\(app\)/, "persistent application identity is saved alongside legacy layout metadata");
   assert.match(source, /applicationMatchesIdentity\(app, identity\)/, "restoration matches applications through persistent identity");
   assert.match(source, /identityMatches.length === 1/, "ambiguous identity matches are not guessed");
+  assert.match(source, /isNonWindowedApplication\(this\)/,
+    "automatic grouping preserves apps configured without a positioned window");
+  assert.match(source, /isNonWindowedApplicationRecord\(record\)/,
+    "macro restoration drops stale records for windowless overlays");
+  assert.match(source, /findOwningTabbedHost\(app\)/,
+    "a render event from an app already owned by another Tabbed host cannot race into the global host");
 
   assert.match(source, /await reopenDocumentSheet\(record\)/, "document-backed applications are recreated from saved UUIDs");
   assert.match(source, /restorePendingApplication\(app\)/, "applications created after startup can rejoin their saved tabs");
+  assert.match(source, /if \(isNonWindowedApplication\(app\) \|\| findOwningTabbedHost\(app\)\) return;/,
+    "the global restore hook skips windowless overlays and applications already owned by a session");
   assert.match(source, /PainelInvestigacao: game\.op2\?\.painelInvestigacao/, "the Ordem Paranormal investigation panel uses its public reopen function");
   assert.match(source, /PainelAcaoApp: game\.op2\?\.painelAcao/, "the Ordem Paranormal action panel uses its public reopen function");
   assert.match(source, /mej\.openJournalEntry\(\)/, "Monk's Enhanced Journal reopens without changing its active internal tab");
@@ -1098,6 +1123,29 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
     "modules can register a factory for applications that cannot be recreated from CONFIG.ui or a document UUID");
   assert.equal(typeof api?.adoptAuxiliaryApplication, "function",
     "modules can explicitly associate parentless auxiliary applications with their owning Tabbed tab");
+
+  // Windowless apps must not become serialized macro tabs, even if an older
+  // or third-party module caused one to enter the current host.
+  const serializationHost = vm.runInNewContext(
+    "new TabbedFoundryHost({}, { persistLayout: false })",
+    env.context
+  );
+  const normalSerializedApp = new env.ApplicationV2({ id: "normal-windowed-app" });
+  const inlineSerializedApp = new WindowlessOverlay({ id: "inline-windowless-app" });
+  serializationHost._tabbedApps.set(normalSerializedApp.id, normalSerializedApp);
+  serializationHost._tabbedApps.set(inlineSerializedApp.id, inlineSerializedApp);
+  serializationHost._layoutTree = {
+    type: "pane",
+    id: "tabbed-pane-windowless-serialization",
+    tabs: [normalSerializedApp.id, inlineSerializedApp.id],
+    activeId: inlineSerializedApp.id
+  };
+  serializationHost._activePaneId = serializationHost._layoutTree.id;
+  const serializedWindowedOnly = serializationHost._serializeLayout();
+  assert.deepEqual(serializedWindowedOnly.apps.map(record => record.id), [normalSerializedApp.id],
+    "macro serialization excludes non-windowed overlays");
+  assert.deepEqual(serializedWindowedOnly.tree.tabs, [normalSerializedApp.id],
+    "the corresponding hidden/ghost tab ID is removed from the serialized layout");
 
   class ModuleFactoryPanel extends env.ApplicationV2 {
     constructor(options = {}) {

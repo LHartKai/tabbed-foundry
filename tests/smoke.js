@@ -850,7 +850,7 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
   const windowlessOverlay = new WindowlessOverlay({ id: "windowless-overlay" });
   windowlessOverlay.window.windowId = null;
   assert.equal(await nativeCall(windowlessOverlay, { source: "windowless-overlay" }), "native-detach");
-  assert.equal(windowlessOverlay.nativeDetachCalls, 1,
+  assert.equal(windowlessOverlay.nativeCalls, 1,
     "windowless overlay applications preserve their native lifecycle instead of entering Tabbed");
   assert.equal(windowlessOverlay.parent, null,
     "windowless overlays are not adopted into a Tabbed host");

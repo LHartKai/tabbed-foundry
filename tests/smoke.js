@@ -1142,9 +1142,9 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
   };
   serializationHost._activePaneId = serializationHost._layoutTree.id;
   const serializedWindowedOnly = serializationHost._serializeLayout();
-  assert.deepEqual(serializedWindowedOnly.apps.map(record => record.id), [normalSerializedApp.id],
+  assert.equal(serializedWindowedOnly.apps.map(record => record.id).join(","), normalSerializedApp.id,
     "macro serialization excludes non-windowed overlays");
-  assert.deepEqual(serializedWindowedOnly.tree.tabs, [normalSerializedApp.id],
+  assert.equal(serializedWindowedOnly.tree.tabs.join(","), normalSerializedApp.id,
     "the corresponding hidden/ghost tab ID is removed from the serialized layout");
 
   class ModuleFactoryPanel extends env.ApplicationV2 {

@@ -676,7 +676,12 @@ function cloneSerializableValue(value, depth = 0) {
 }
 
 function getApplicationWindowOptions(app) {
-  const defaultWindow = app?.constructor?.DEFAULT_OPTIONS?.window ?? {};
+  let defaultWindow = {};
+  try {
+    defaultWindow = app?.constructor?.DEFAULT_OPTIONS?.window ?? {};
+  } catch (_error) {
+    // Some modules compute DEFAULT_OPTIONS from settings which may not yet exist.
+  }
   const configuredWindow = app?.options?.window ?? {};
   return { ...defaultWindow, ...configuredWindow };
 }
@@ -1961,11 +1966,33 @@ class TabbedFoundryHost extends HandlebarsApplication {
         continue;
       }
 
+      // Older macro payloads predate the explicit windowPositioned marker.
+      // Resolve their live source before cloning so non-windowed overlays can
+      // still be recognized from the source class's public ApplicationV2 options.
+      const liveSource = cloneApplications ? findSessionApplicationSource(record) : null;
+      if (liveSource && isNonWindowedApplication(liveSource)) {
+        this._removeLayoutAppId(record.id);
+        this._pendingRestore.apps = this._pendingRestore.apps.filter(item => item !== record);
+        if (cloneApplications) {
+          this._macroExpectedRecordCount = Math.max(0, (this._macroExpectedRecordCount ?? 1) - 1);
+        }
+        continue;
+      }
+
       let app = cloneApplications
         ? await reopenSessionApplication(record, this._sessionId)
         : this._findRestorableApplication(record);
       if (!cloneApplications && !app) app = await reopenKnownApplication(record);
       if (!cloneApplications && !app) app = await reopenDocumentSheet(record);
+
+      if (app && isNonWindowedApplication(app)) {
+        this._removeLayoutAppId(record.id);
+        this._pendingRestore.apps = this._pendingRestore.apps.filter(item => item !== record);
+        if (cloneApplications) {
+          this._macroExpectedRecordCount = Math.max(0, (this._macroExpectedRecordCount ?? 1) - 1);
+        }
+        continue;
+      }
 
       if (!app) {
         console.warn(

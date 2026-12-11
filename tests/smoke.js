@@ -1147,6 +1147,49 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
   assert.equal(serializedWindowedOnly.tree.tabs.join(","), normalSerializedApp.id,
     "the corresponding hidden/ghost tab ID is removed from the serialized layout");
 
+  const staleWindowlessId = "legacy-windowless-overlay";
+  const staleWindowlessRecord = {
+    id: staleWindowlessId,
+    className: inlineSerializedApp.constructor.name,
+    configId: "inline-windowless-app",
+    title: "Legacy windowless overlay",
+    documentUuid: null,
+    identity: env.context.getApplicationIdentity(inlineSerializedApp),
+    options: { window: { frame: false, positioned: false } },
+    tabName: null,
+    recreation: {
+      type: "live-class",
+      className: inlineSerializedApp.constructor.name,
+      options: { window: { frame: false, positioned: false } }
+    },
+    tabGroups: null
+  };
+  const staleWindowlessSnapshot = {
+    version: 1,
+    tree: {
+      type: "pane",
+      id: "tabbed-pane-legacy-windowless",
+      tabs: [staleWindowlessId],
+      activeId: staleWindowlessId
+    },
+    activePaneId: "tabbed-pane-legacy-windowless",
+    apps: [staleWindowlessRecord]
+  };
+  const restoredLegacyWindowlessHost = await api.openSession(
+    vm.runInNewContext(
+      "JSON.parse(" + JSON.stringify(JSON.stringify(staleWindowlessSnapshot)) + ")",
+      env.context
+    ),
+    "Legacy windowless record"
+  );
+  assert.equal(restoredLegacyWindowlessHost._tabbedApps.size, 0,
+    "an old macro drops windowless applications instead of recreating broken tabs");
+  assert.equal(restoredLegacyWindowlessHost._macroExpectedRecordCount, 0,
+    "the expected restoration count excludes legacy windowless records");
+  assert.equal(restoredLegacyWindowlessHost._collectLayoutAppIds().length, 0,
+    "the stale tab ID is removed from the restored pane tree");
+  await restoredLegacyWindowlessHost.close();
+
   class ModuleFactoryPanel extends env.ApplicationV2 {
     constructor(options = {}) {
       super(options);
@@ -1505,6 +1548,28 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
   const clonedCombatTracker = [...nativeSessionHost._tabbedApps.values()]
     .find(app => app instanceof ParanormalActionCombatTracker);
   assert.ok(clonedCombatTracker, "the macro session contains the reconstructed Combat Tracker");
+
+  // A render/restoration callback from one session must never let another
+  // host steal the same ApplicationV2 instance into an inaccessible tab.
+  const foreignOwnerGuardHost = vm.runInNewContext(
+    "new TabbedFoundryHost({}, { persistLayout: false })",
+    env.context
+  );
+  const foreignOwnerRecord = {
+    id: clonedCombatTracker.id,
+    className: clonedCombatTracker.constructor.name,
+    title: clonedCombatTracker.title
+  };
+  foreignOwnerGuardHost._pendingRestore = { apps: [foreignOwnerRecord] };
+  const originalCombatTrackerParent = clonedCombatTracker.parent;
+  assert.equal(await foreignOwnerGuardHost.restorePendingApplication(
+    clonedCombatTracker,
+    foreignOwnerRecord
+  ), false, "an app owned by another Tabbed session cannot be adopted a second time");
+  assert.equal(clonedCombatTracker.parent, originalCombatTrackerParent,
+    "the first session keeps ownership of its tab");
+  await foreignOwnerGuardHost.close();
+
   const auxiliaryTrackerPanel = new env.ApplicationV2({ id: "tracker-auxiliary-panel" });
   auxiliaryTrackerPanel.parent = clonedCombatTracker;
   clonedCombatTracker.children.set(auxiliaryTrackerPanel.id, auxiliaryTrackerPanel);

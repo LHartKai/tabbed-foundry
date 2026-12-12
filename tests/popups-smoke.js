@@ -291,6 +291,7 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
     CONFIG: { ui: { controls: SceneControls, playlists: PlaylistDirectory } },
     ui: { sidebar: null, activeWindow: null },
     game: {
+      user: { isGM: true },
       modules: {
         get(id) {
           return id === "tabbed-foundry" ? module :
@@ -325,6 +326,7 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
 
   vm.runInNewContext(source, context, { filename: "tabbed-popups.js" });
   for (const callback of hooks.get("init") ?? []) callback();
+  for (const callback of hooks.get("setup") ?? []) callback();
 
   assert.equal(firstDocument.listeners.has("click"), false,
     "the main Foundry Document has no permanent Tabbed listeners while no host is bound");
@@ -1475,6 +1477,63 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
     "a legacy overlay closes exactly once during Tabbed host cleanup");
   assert.equal(thirdDocument.listeners.has("click"), false,
     "closing a host removes its detached Document interaction listeners");
+
+  // Non-GM clients must not install any global ApplicationV2,
+  // ApplicationV1 or ContextMenu interception.
+  const playerHooks = new Map();
+  const playerRegistrations = [];
+  const PlayerApplicationV2 = class ApplicationV2 {};
+  const playerModule = { active: true, api: {} };
+  const playerContext = {
+    foundry: {
+      applications: {
+        api: { ApplicationV2: PlayerApplicationV2, DialogV2: class DialogV2 {} },
+        sidebar: { tabs: {} },
+        ux: {}
+      },
+      appv1: { api: { Application: class ApplicationV1 {} } }
+    },
+    CONFIG: { ui: {} },
+    ui: {},
+    game: {
+      user: { isGM: false },
+      modules: { get(id) { return id === "tabbed-foundry" ? playerModule : null; } }
+    },
+    Hooks: {
+      once(name, callback) {
+        const list = playerHooks.get(name) ?? [];
+        list.push(callback);
+        playerHooks.set(name, list);
+      },
+      on(name, callback) {
+        const list = playerHooks.get(name) ?? [];
+        list.push(callback);
+        playerHooks.set(name, list);
+      }
+    },
+    libWrapper: {
+      register(...args) { playerRegistrations.push(args); }
+    },
+    console,
+    Symbol,
+    WeakMap,
+    WeakSet,
+    Map,
+    Set,
+    Promise,
+    Object,
+    Array,
+    Date
+  };
+  vm.runInNewContext(source, playerContext, { filename: "tabbed-popups-player.js" });
+  for (const callback of playerHooks.get("setup") ?? []) callback();
+  for (const callback of playerHooks.get("ready") ?? []) callback();
+  assert.equal(playerRegistrations.length, 0,
+    "non-GM clients do not install popup or ContextMenu interceptors");
+  assert.equal(playerHooks.has("renderApplicationV2"), false,
+    "non-GM clients do not install popup lifecycle hooks");
+  assert.equal(playerModule.api.popupCaptureInstalled, undefined,
+    "the popup router remains inactive for non-GM clients");
 
   console.log("Tabbed Foundry global popup routing smoke tests passed.");
 })().catch(error => {

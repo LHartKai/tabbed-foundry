@@ -12,7 +12,8 @@ async function boot({
   mejActive = true,
   mejVersion = "14.02",
   standaloneActive = false,
-  routerAvailable = true
+  routerAvailable = true,
+  isGM = true
 } = {}) {
   const hooks = new Map();
   const registrations = [];
@@ -61,7 +62,7 @@ async function boot({
   const originalFixType = mej.fixType;
 
   const game = {
-    user: { id: "test-user" },
+    user: { id: "test-user", isGM },
     modules: { get(id) { return modules.get(id) ?? null; } },
     MonksEnhancedJournal: mej
   };
@@ -291,6 +292,17 @@ async function boot({
   const failedWrapper = await boot({ routerAvailable: false });
   assert.equal(failedWrapper.registrations.length, 0);
   assert.equal(failedWrapper.game[Symbol.for("tabbed-foundry.integrations")].mejCompatibility.active, false);
+
+  // The bundled MEJ adapter must remain completely inactive on player
+  // clients, leaving Monk's methods and page-sheet hooks untouched.
+  const playerClient = await boot({ isGM: false });
+  const playerState = playerClient.game[Symbol.for("tabbed-foundry.integrations")]?.mejCompatibility;
+  assert.equal(playerClient.mej.fixType, playerClient.originalFixType,
+    "non-GM clients do not patch Monk's methods");
+  assert.equal(playerClient.registrations.length, 0);
+  assert.equal(playerClient.hooks.has("renderJournalPageSheet"), false,
+    "non-GM clients do not install MEJ page-style hooks");
+  assert.match(playerState.skippedReason, /exclusivo do GM/);
 
   console.log("Tabbed Foundry MEJ integration smoke tests passed.");
 })().catch(error => {

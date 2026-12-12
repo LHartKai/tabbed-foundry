@@ -691,10 +691,16 @@ function getApplicationWindowOptions(app) {
 // a positioned application window. They must not be auto-grouped or restored
 // as ordinary Tabbed tabs, otherwise their host-specific DOM placement breaks.
 function isNonWindowedApplication(app) {
+  // AbstractSidebarTab subclasses often declare positioned:false for their
+  // in-sidebar instance, but their popped-out instances are real applications
+  // and must be preserved by session macros.
+  if (app?.isPopout === true) return false;
   return getApplicationWindowOptions(app).positioned === false;
 }
 
 function isNonWindowedApplicationRecord(record) {
+  // Explicit pop-out metadata overrides inherited sidebar-tab defaults.
+  if (record?.isPopout === true || record?.hasDetachedWindow === true) return false;
   return record?.windowPositioned === false ||
     record?.options?.window?.positioned === false;
 }
@@ -1076,6 +1082,10 @@ async function reopenSessionApplication(record, sessionId) {
     if (typeof TabClass === "function" && TabClass.name === recreation.className) {
       ApplicationClass = TabClass;
       options.uniqueId = recreation.uniqueId ?? tabName;
+      // The macro reconstructs a detached copy of this sidebar tab. In v14,
+      // native sidebar defaults may keep positioned:false for the in-sidebar
+      // instance; make the recreated pop-out a real Application window.
+      options.window = { ...(options.window ?? {}), positioned: true };
     } else {
       console.warn(
         "[" + MODULE_ID + "] A classe registrada da aba nativa '" + String(tabName) +
@@ -1785,7 +1795,9 @@ class TabbedFoundryHost extends HandlebarsApplication {
         identity: getApplicationIdentity(app),
         options: getSerializableApplicationOptions(app),
         tabName: typeof app.tabName === "string" ? app.tabName : null,
-        windowPositioned: getApplicationWindowOptions(app).positioned ?? null,
+        isPopout: app.isPopout === true,
+        hasDetachedWindow: Boolean(app.window?.windowId),
+        windowPositioned: !isNonWindowedApplication(app),
         recreation: getSessionApplicationRecreation(app),
         tabGroups: cloneSerializableValue(app.tabGroups) ?? null
       });
@@ -1930,6 +1942,8 @@ class TabbedFoundryHost extends HandlebarsApplication {
       identity: getRecordIdentity(record),
       options: cloneSerializableValue(record.options ?? {}) ?? {},
       tabName: record.tabName == null ? null : String(record.tabName),
+      isPopout: record.isPopout === true,
+      hasDetachedWindow: record.hasDetachedWindow === true,
       windowPositioned: record.windowPositioned ?? null,
       recreation: cloneSerializableValue(record.recreation) ?? null,
       tabGroups: cloneSerializableValue(record.tabGroups) ?? null

@@ -8,7 +8,7 @@ const source = fs.readFileSync(sourcePath, "utf8");
 const stylesheetPath = path.join(__dirname, "..", "styles", "tabbed-foundry.css");
 const stylesheet = fs.readFileSync(stylesheetPath, "utf8");
 
-async function boot({ libWrapperActive = true, registerThrows = false, isGM = true } = {}) {
+async function boot({ libWrapperActive = true, registerThrows = false, role = 4 } = {}) {
   const hooks = new Map();
   const settings = new Map();
   const registrations = [];
@@ -168,10 +168,13 @@ async function boot({ libWrapperActive = true, registerThrows = false, isGM = tr
         }
       },
       macros: macroCollection,
-      user: { isGM, id: "test-user" }
+      user: { role, isGM: role >= 3, id: "test-user" }
     },
     libWrapper,
-    CONST: { DOCUMENT_OWNERSHIP_LEVELS: { NONE: 0, OWNER: 3 } },
+    CONST: {
+      DOCUMENT_OWNERSHIP_LEVELS: { NONE: 0, OWNER: 3 },
+      USER_ROLES: { NONE: 0, PLAYER: 1, TRUSTED: 2, ASSISTANT: 3, GAMEMASTER: 4 }
+    },
     ui: { sidebar: null, notifications: { warn() {}, error() {}, info() {} } },
     console,
     Element: class Element {},
@@ -218,7 +221,7 @@ async function boot({ libWrapperActive = true, registerThrows = false, isGM = tr
 
   // Tabbed is a GM-only client workspace feature. Non-GM clients still load
   // the package shell, but never install detach/attach or lifecycle wrappers.
-  const playerEnv = await boot({ isGM: false });
+  const playerEnv = await boot({ role: 1 });
   assert.equal(playerEnv.registrations.length, 0,
     "non-GM clients do not install libWrapper interceptors");
   assert.equal(playerEnv.hooks.has("renderApplicationV2"), false,
@@ -237,6 +240,13 @@ async function boot({ libWrapperActive = true, registerThrows = false, isGM = tr
     "a player cannot open a Tabbed host even through the public API");
   assert.equal(await playerAPI.openSession({ version: 1 }, "Player macro"), null,
     "a player cannot recreate Tabbed macro sessions");
+
+  const assistantEnv = await boot({ role: 3 });
+  assert.equal(assistantEnv.registrations.length, 0,
+    "Assistant users are not treated as the exact Game Master role");
+  for (const callback of assistantEnv.hooks.get("ready") ?? []) await callback();
+  assert.equal(assistantEnv.moduleObjects.get("tabbed-foundry").api.availableForCurrentUser, false,
+    "the GM-only API is unavailable to Assistant users");
 
   // The host must bind its exact current Document into the popup router after
   // detachment, rather than relying solely on Electron windowId lookup.

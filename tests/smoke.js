@@ -8,7 +8,7 @@ const source = fs.readFileSync(sourcePath, "utf8");
 const stylesheetPath = path.join(__dirname, "..", "styles", "tabbed-foundry.css");
 const stylesheet = fs.readFileSync(stylesheetPath, "utf8");
 
-async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
+async function boot({ libWrapperActive = true, registerThrows = false, isGM = true } = {}) {
   const hooks = new Map();
   const settings = new Map();
   const registrations = [];
@@ -168,7 +168,7 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
         }
       },
       macros: macroCollection,
-      user: { isGM: true, id: "test-user" }
+      user: { isGM, id: "test-user" }
     },
     libWrapper,
     CONST: { DOCUMENT_OWNERSHIP_LEVELS: { NONE: 0, OWNER: 3 } },
@@ -186,6 +186,7 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
 
   vm.runInNewContext(source, context, { filename: "tabbed-foundry.js" });
   for (const callback of hooks.get("init") ?? []) await callback();
+  for (const callback of hooks.get("setup") ?? []) await callback();
 
   return {
     context,
@@ -214,6 +215,28 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
   // The wrapper must be registered through libWrapper without replacing the
   // ApplicationV2 prototype method directly.
   const env = await boot();
+
+  // Tabbed is a GM-only client workspace feature. Non-GM clients still load
+  // the package shell, but never install detach/attach or lifecycle wrappers.
+  const playerEnv = await boot({ isGM: false });
+  assert.equal(playerEnv.registrations.length, 0,
+    "non-GM clients do not install libWrapper interceptors");
+  assert.equal(playerEnv.hooks.has("renderApplicationV2"), false,
+    "non-GM clients do not install Tabbed lifecycle listeners");
+  assert.equal(
+    playerEnv.context.game[Symbol.for("tabbed-foundry.is-native-foundry-ui-application")],
+    undefined,
+    "non-GM clients do not publish Tabbed's native-UI routing predicate"
+  );
+  for (const callback of playerEnv.hooks.get("ready") ?? []) await callback();
+  const playerAPI = playerEnv.moduleObjects.get("tabbed-foundry").api;
+  assert.equal(playerAPI.isGMOnly, true);
+  assert.equal(playerAPI.availableForCurrentUser, false);
+  assert.equal(playerAPI.enabled, false);
+  assert.equal(await playerAPI.openHost(), null,
+    "a player cannot open a Tabbed host even through the public API");
+  assert.equal(await playerAPI.openSession({ version: 1 }, "Player macro"), null,
+    "a player cannot recreate Tabbed macro sessions");
 
   // The host must bind its exact current Document into the popup router after
   // detachment, rather than relying solely on Electron windowId lookup.

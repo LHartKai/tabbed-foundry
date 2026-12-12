@@ -13,7 +13,7 @@ async function boot({
   mejVersion = "14.02",
   standaloneActive = false,
   routerAvailable = true,
-  isGM = true
+  role = 4
 } = {}) {
   const hooks = new Map();
   const registrations = [];
@@ -62,7 +62,7 @@ async function boot({
   const originalFixType = mej.fixType;
 
   const game = {
-    user: { id: "test-user", isGM },
+    user: { id: "test-user", role, isGM: role >= 3 },
     modules: { get(id) { return modules.get(id) ?? null; } },
     MonksEnhancedJournal: mej
   };
@@ -96,7 +96,10 @@ async function boot({
       }
     },
     libWrapper,
-    CONST: { DOCUMENT_OWNERSHIP_LEVELS: { OBSERVER: 2 } },
+    CONST: {
+      DOCUMENT_OWNERSHIP_LEVELS: { OBSERVER: 2 },
+      USER_ROLES: { NONE: 0, PLAYER: 1, TRUSTED: 2, ASSISTANT: 3, GAMEMASTER: 4 }
+    },
     console: { info() {}, warn() {}, error() {} },
     Object,
     Symbol,
@@ -295,7 +298,7 @@ async function boot({
 
   // The bundled MEJ adapter must remain completely inactive on player
   // clients, leaving Monk's methods and page-sheet hooks untouched.
-  const playerClient = await boot({ isGM: false });
+  const playerClient = await boot({ role: 1 });
   const playerState = playerClient.game[Symbol.for("tabbed-foundry.integrations")]?.mejCompatibility;
   assert.equal(playerClient.mej.fixType, playerClient.originalFixType,
     "non-GM clients do not patch Monk's methods");
@@ -303,6 +306,12 @@ async function boot({
   assert.equal(playerClient.hooks.has("renderJournalPageSheet"), false,
     "non-GM clients do not install MEJ page-style hooks");
   assert.match(playerState.skippedReason, /exclusivo do GM/);
+
+  const assistantClient = await boot({ role: 3 });
+  const assistantState = assistantClient.game[Symbol.for("tabbed-foundry.integrations")]?.mejCompatibility;
+  assert.equal(assistantClient.mej.fixType, assistantClient.originalFixType,
+    "Assistant users do not receive the GM-only MEJ patches");
+  assert.match(assistantState.skippedReason, /exclusivo do GM/);
 
   console.log("Tabbed Foundry MEJ integration smoke tests passed.");
 })().catch(error => {

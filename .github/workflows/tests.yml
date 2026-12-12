@@ -19,6 +19,7 @@ on:
       - fix/applicationv2-popups-in-tabbed
       - restore/7d0c840
       - fix/ownership-based-interface-routing
+      - testes
 
 permissions:
   contents: read

@@ -1,6 +1,8 @@
 # Tabbed Foundry
 
-Módulo experimental para Foundry VTT v14 que organiza aplicações `ApplicationV2` destacadas em uma janela externa única, com abas e painéis divididos.
+Módulo exclusivo para o GM no Foundry VTT v14. Organiza aplicações `ApplicationV2` destacadas em uma janela externa única, com abas e painéis divididos.
+
+> **Acesso restrito ao GM:** o Tabbed Foundry, seu roteador de pop-ups e a integração embutida do Monk's Enhanced Journal só são inicializados no cliente conectado como GM. Nos clientes dos jogadores, o módulo não intercepta aplicações nem altera o comportamento nativo do Foundry.
 
 > **Prévia integrada — v1.3.3-beta.1.** Esta versão mantém o agrupamento baseado em libWrapper e incorpora uma integração opcional de compatibilidade para Monk's Enhanced Journal 14.02. Inclui a proteção do ciclo de desanexação nativa e ainda precisa de validação no Foundry Desktop v14.365.
 
@@ -40,7 +42,9 @@ O status da integração pode ser consultado em `game.modules.get("tabbed-foundr
 
 ## Configuração
 
-Em **Configurações do Jogo → Configurações de Módulos → Tabbed Foundry**, use:
+O Tabbed Foundry é exclusivo do GM. Somente o cliente GM instala os interceptores, cria a janela Tabbed, restaura layouts e executa os macros de sessão. Se um jogador executar diretamente um macro antigo do Tabbed, a API retorna sem abrir a sessão e informa que o recurso é exclusivo do GM.
+
+Em **Configurações do Jogo → Configurações de Módulos → Tabbed Foundry**, no cliente GM, use:
 
 - **Agrupar aplicações destacadas automaticamente**: ativado por padrão.
 - Desativado: os próximos destacamentos usam o comportamento nativo do Foundry.

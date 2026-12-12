@@ -6,9 +6,10 @@ on:
   pull_request:
     branches:
       - main
-  # Validate the rebased optimization branch on each push.
+  # Validate main and active development branches on each push.
   push:
     branches:
+      - main
       - feature/session-macro-instances
       - perf/safe-optimizations
       - perf/batch-layout-geometry-reads

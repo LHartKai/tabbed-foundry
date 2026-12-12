@@ -3205,7 +3205,7 @@ Hooks.once("init", () => {
   // is initialized and its GM role can be checked safely.
   game.settings.register(MODULE_ID, SETTING_AUTO_GROUP, {
     name: "Agrupar aplicações destacadas automaticamente",
-    hint: "Quando ativado, aplicações ApplicationV2 destacadas do workspace principal são organizadas em abas na janela do Tabbed Foundry. Desative para manter o destacamento nativo do Foundry.",
+    hint: "Uso exclusivo do usuário com papel GAMEMASTER. Nos clientes de jogadores e Assistant, o Tabbed não é inicializado. Quando ativado no GM, aplicações ApplicationV2 destacadas do workspace principal são organizadas em abas.",
     scope: "client",
     config: true,
     type: Boolean,

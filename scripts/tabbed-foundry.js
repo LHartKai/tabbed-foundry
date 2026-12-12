@@ -328,26 +328,155 @@ function removeSessionApplicationFromTree(node, appId) {
   return node;
 }
 
-function deduplicateSessionApplications(tree, records) {
+function findSessionTreePane(node, paneId) {
+  if (!node) return null;
+  if (node.type === "pane") return String(node.id) === String(paneId) ? node : null;
+  if (node.type !== "split") return null;
+  return findSessionTreePane(node.first, paneId) ?? findSessionTreePane(node.second, paneId);
+}
+
+function findFirstSessionTreePane(node) {
+  if (!node) return null;
+  if (node.type === "pane") return node;
+  if (node.type !== "split") return null;
+  return findFirstSessionTreePane(node.first) ?? findFirstSessionTreePane(node.second);
+}
+
+function sessionTreeHasTabs(node) {
+  if (!node) return false;
+  if (node.type === "pane") return Array.isArray(node.tabs) && node.tabs.length > 0;
+  if (node.type !== "split") return false;
+  return sessionTreeHasTabs(node.first) || sessionTreeHasTabs(node.second);
+}
+
+function normalizeSessionTree(tree, records, preferredPaneId = null) {
+  const validIds = new Set(records.map(record => String(record.id)));
+  const seenIds = new Set();
+  const duplicateTreeIds = [];
+  const staleTreeIds = [];
+
+  const visit = node => {
+    if (!node) return null;
+    if (node.type === "pane") {
+      const tabs = [];
+      for (const value of node.tabs ?? []) {
+        const id = String(value);
+        if (!validIds.has(id)) {
+          staleTreeIds.push(id);
+          continue;
+        }
+        if (seenIds.has(id)) {
+          duplicateTreeIds.push(id);
+          continue;
+        }
+        seenIds.add(id);
+        tabs.push(id);
+      }
+      const previousActiveId = node.activeId == null ? null : String(node.activeId);
+      return {
+        type: "pane",
+        id: String(node.id),
+        tabs,
+        activeId: previousActiveId && tabs.includes(previousActiveId)
+          ? previousActiveId
+          : tabs[0] ?? null
+      };
+    }
+    if (node.type !== "split" || !["horizontal", "vertical"].includes(node.direction)) return null;
+
+    const first = visit(node.first);
+    const second = visit(node.second);
+    if (!first) return second;
+    if (!second) return first;
+
+    // Empty split branches are remnants of removed/missing application IDs.
+    // Collapse them instead of restoring an inaccessible blank panel.
+    const firstHasTabs = sessionTreeHasTabs(first);
+    const secondHasTabs = sessionTreeHasTabs(second);
+    if (!firstHasTabs && secondHasTabs) return second;
+    if (firstHasTabs && !secondHasTabs) return first;
+    if (!firstHasTabs && !secondHasTabs) return first;
+
+    return {
+      type: "split",
+      id: String(node.id),
+      direction: node.direction,
+      ratio: Math.max(0.18, Math.min(0.82, Number(node.ratio) || 0.5)),
+      first,
+      second
+    };
+  };
+
+  let normalizedTree = visit(tree);
+  const missingRecordIds = records
+    .map(record => String(record.id))
+    .filter(id => !seenIds.has(id));
+
+  if (missingRecordIds.length) {
+    let targetPane = findSessionTreePane(normalizedTree, preferredPaneId) ??
+      findFirstSessionTreePane(normalizedTree);
+    if (!targetPane) {
+      normalizedTree = {
+        type: "pane",
+        id: "tabbed-pane-recovered",
+        tabs: [],
+        activeId: null
+      };
+      targetPane = normalizedTree;
+    }
+    targetPane.tabs.push(...missingRecordIds);
+    if (!targetPane.activeId) targetPane.activeId = missingRecordIds[0] ?? null;
+  }
+
+  return {
+    tree: normalizedTree,
+    duplicateTreeIds,
+    staleTreeIds,
+    missingRecordIds
+  };
+}
+
+function resolveSessionActivePaneId(tree, preferredPaneId) {
+  return findSessionTreePane(tree, preferredPaneId)?.id ??
+    findFirstSessionTreePane(tree)?.id ??
+    tree?.id ??
+    null;
+}
+
+function deduplicateSessionApplications(tree, records, preferredPaneId = null) {
   const unique = [];
   const fingerprints = new Map();
   const duplicateIds = [];
+  const seenRecordIds = new Set();
   for (const record of records ?? []) {
     if (!record || record.id == null) continue;
     const id = String(record.id);
+    if (seenRecordIds.has(id)) {
+      duplicateIds.push(id);
+      continue;
+    }
     const fingerprint = getSessionApplicationFingerprint(record);
     const existing = fingerprints.get(fingerprint);
     if (existing) {
-      if (existing.id !== id) duplicateIds.push(id);
+      if (String(existing.id) !== id) duplicateIds.push(id);
       continue;
     }
+    seenRecordIds.add(id);
     fingerprints.set(fingerprint, record);
     unique.push(record);
   }
 
-  let normalizedTree = tree;
-  for (const id of duplicateIds) normalizedTree = removeSessionApplicationFromTree(normalizedTree, id);
-  return { tree: normalizedTree, records: unique, duplicateIds };
+  let deduplicatedTree = tree;
+  for (const id of duplicateIds) deduplicatedTree = removeSessionApplicationFromTree(deduplicatedTree, id);
+  const normalized = normalizeSessionTree(deduplicatedTree, unique, preferredPaneId);
+  return {
+    tree: normalized.tree,
+    records: unique,
+    duplicateIds,
+    duplicateTreeIds: normalized.duplicateTreeIds,
+    staleTreeIds: normalized.staleTreeIds,
+    missingRecordIds: normalized.missingRecordIds
+  };
 }
 
 function getRecordIdentity(record) {
@@ -1821,7 +1950,7 @@ class TabbedFoundryHost extends HandlebarsApplication {
     return {
       version: 1,
       tree: normalized.tree,
-      activePaneId: this._activePaneId,
+      activePaneId: resolveSessionActivePaneId(normalized.tree, this._activePaneId),
       apps: normalized.records
     };
   }
@@ -1956,7 +2085,11 @@ class TabbedFoundryHost extends HandlebarsApplication {
     for (const id of windowlessRecordIds) {
       normalizedTree = removeSessionApplicationFromTree(normalizedTree, id);
     }
-    const normalized = deduplicateSessionApplications(normalizedTree, windowedRecords);
+    const normalized = deduplicateSessionApplications(
+      normalizedTree,
+      windowedRecords,
+      snapshot.activePaneId
+    );
     if (normalized.duplicateIds.length) {
       console.warn(
         "[" + MODULE_ID + "] A restauração removeu registros duplicados da mesma aplicação.",
@@ -1965,7 +2098,7 @@ class TabbedFoundryHost extends HandlebarsApplication {
     }
     this._restoringLayout = true;
     this._layoutTree = normalized.tree;
-    this._activePaneId = snapshot.activePaneId || this._firstPane()?.id || this._layoutTree.id;
+    this._activePaneId = resolveSessionActivePaneId(this._layoutTree, snapshot.activePaneId);
     this._paneSequence = Math.max(this._paneSequence, ...this._collectLayoutIds(this._layoutTree, "tabbed-pane-"));
     this._splitSequence = Math.max(this._splitSequence, ...this._collectLayoutIds(this._layoutTree, "tabbed-split-"));
     this._pendingRestore = { apps: normalized.records };

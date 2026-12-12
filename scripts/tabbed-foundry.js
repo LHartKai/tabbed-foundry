@@ -14,9 +14,10 @@ const reservedSessionMacroNames = new Set();
 const pendingCaptures = new WeakMap();
 const detachedFromTabbedApps = new WeakSet();
 // Session-created instances may reuse native sidebar classes without being
-// native Sidebar-owned applications. Keep this trust attached to the exact
-// instance; never infer it from class names, IDs, or caller-provided options.
-const sessionCloneApplications = new WeakSet();
+// native Sidebar-owned applications. Bind each trusted instance to the exact
+// pending record that created it; never infer ownership from class names,
+// IDs, or caller-provided options.
+const sessionCloneRecords = new WeakMap();
 const patchedMejCloseRoots = new WeakSet();
 let attachInterceptorInstalled = false;
 let lastDetachDecision = null;
@@ -765,9 +766,9 @@ async function reopenSessionApplication(record, sessionId) {
     if (record.tabGroups && typeof record.tabGroups === "object") {
       app._tabbedRestoredTabGroups = { ...record.tabGroups };
     }
-    // The marker is intentionally instance-scoped and is added only after
-    // validation confirms that this is a fresh, independent ApplicationV2.
-    sessionCloneApplications.add(app);
+    // Bind the exact normalized snapshot record to this fresh independent
+    // instance. Restoration can then authorize only the record that created it.
+    sessionCloneRecords.set(app, record);
     return app;
   } catch (error) {
     console.warn("[" + MODULE_ID + "] Não foi possível instanciar uma cópia independente de " + record.title + ".", error);
@@ -1615,7 +1616,7 @@ class TabbedFoundryHost extends HandlebarsApplication {
     // happens to have the same class name.
     let record = recordHint && pending.apps.includes(recordHint) ? recordHint : null;
     if (record && app.constructor?.name !== record.className) return false;
-    const isAuthorizedSessionClone = Boolean(record && sessionCloneApplications.has(app));
+    const isAuthorizedSessionClone = Boolean(record && sessionCloneRecords.get(app) === record);
     if (isNativeFoundryUIApplication(app) && app.isPopout !== true && !isAuthorizedSessionClone) {
       return false;
     }

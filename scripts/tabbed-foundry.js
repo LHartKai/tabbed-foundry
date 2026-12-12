@@ -830,8 +830,9 @@ function isNonWindowedApplication(app) {
 }
 
 function isNonWindowedApplicationRecord(record) {
-  // Explicit pop-out metadata overrides inherited sidebar-tab defaults.
-  if (record?.isPopout === true || record?.hasDetachedWindow === true) return false;
+  // Only Foundry's explicit sidebar pop-out state overrides inherited defaults.
+  // windowId may refer to the Tabbed host shared by all child applications.
+  if (record?.isPopout === true) return false;
   return record?.windowPositioned === false ||
     record?.options?.window?.positioned === false;
 }
@@ -1927,7 +1928,6 @@ class TabbedFoundryHost extends HandlebarsApplication {
         options: getSerializableApplicationOptions(app),
         tabName: typeof app.tabName === "string" ? app.tabName : null,
         isPopout: app.isPopout === true,
-        hasDetachedWindow: Boolean(app.window?.windowId),
         windowPositioned: !isNonWindowedApplication(app),
         recreation: getSessionApplicationRecreation(app),
         tabGroups: cloneSerializableValue(app.tabGroups) ?? null
@@ -2074,7 +2074,6 @@ class TabbedFoundryHost extends HandlebarsApplication {
       options: cloneSerializableValue(record.options ?? {}) ?? {},
       tabName: record.tabName == null ? null : String(record.tabName),
       isPopout: record.isPopout === true,
-      hasDetachedWindow: record.hasDetachedWindow === true,
       windowPositioned: record.windowPositioned ?? null,
       recreation: cloneSerializableValue(record.recreation) ?? null,
       tabGroups: cloneSerializableValue(record.tabGroups) ?? null

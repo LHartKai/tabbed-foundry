@@ -393,9 +393,11 @@ function normalizeSessionTree(tree, records, preferredPaneId = null) {
     // Collapse them instead of restoring an inaccessible blank panel.
     const firstHasTabs = sessionTreeHasTabs(first);
     const secondHasTabs = sessionTreeHasTabs(second);
-    if (!firstHasTabs && secondHasTabs) return second;
-    if (firstHasTabs && !secondHasTabs) return first;
-    if (!firstHasTabs && !secondHasTabs) return first;
+    const firstLostAllTabs = !firstHasTabs && sessionTreeHasTabs(node.first);
+    const secondLostAllTabs = !secondHasTabs && sessionTreeHasTabs(node.second);
+    if (firstLostAllTabs && secondHasTabs) return second;
+    if (firstHasTabs && secondLostAllTabs) return first;
+    if (firstLostAllTabs && secondLostAllTabs) return first;
 
     return {
       type: "split",

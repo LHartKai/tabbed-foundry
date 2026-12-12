@@ -953,6 +953,8 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
     "automatic grouping preserves apps configured without a positioned window");
   assert.match(source, /isNonWindowedApplicationRecord\(record\)/,
     "macro restoration drops stale records for windowless overlays");
+  assert.match(source, /options\.window = \{ \.\.\.\(options\.window \?\? \{\}\), positioned: true \}/,
+    "recreated native sidebar tabs use positioned windows even when their in-sidebar class defaults to positioned:false");
   assert.match(source, /findOwningTabbedHost\(app\)/,
     "a render event from an app already owned by another Tabbed host cannot race into the global host");
 
@@ -1132,20 +1134,35 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
   );
   const normalSerializedApp = new env.ApplicationV2({ id: "normal-windowed-app" });
   const inlineSerializedApp = new WindowlessOverlay({ id: "inline-windowless-app" });
+  const sidebarPopoutSerializedApp = new WindowlessOverlay({ id: "sidebar-popout-overlay" });
+  sidebarPopoutSerializedApp.isPopout = true;
+  sidebarPopoutSerializedApp.window.windowId = "detached-sidebar-popout-window";
   serializationHost._tabbedApps.set(normalSerializedApp.id, normalSerializedApp);
   serializationHost._tabbedApps.set(inlineSerializedApp.id, inlineSerializedApp);
+  serializationHost._tabbedApps.set(sidebarPopoutSerializedApp.id, sidebarPopoutSerializedApp);
   serializationHost._layoutTree = {
     type: "pane",
     id: "tabbed-pane-windowless-serialization",
-    tabs: [normalSerializedApp.id, inlineSerializedApp.id],
+    tabs: [normalSerializedApp.id, inlineSerializedApp.id, sidebarPopoutSerializedApp.id],
     activeId: inlineSerializedApp.id
   };
   serializationHost._activePaneId = serializationHost._layoutTree.id;
   const serializedWindowedOnly = serializationHost._serializeLayout();
-  assert.equal(serializedWindowedOnly.apps.map(record => record.id).join(","), normalSerializedApp.id,
-    "macro serialization excludes non-windowed overlays");
-  assert.equal(serializedWindowedOnly.tree.tabs.join(","), normalSerializedApp.id,
-    "the corresponding hidden/ghost tab ID is removed from the serialized layout");
+  assert.equal(
+    serializedWindowedOnly.apps.map(record => record.id).join(","),
+    [normalSerializedApp.id, sidebarPopoutSerializedApp.id].join(","),
+    "macro serialization excludes windowless overlays but preserves detached native sidebar popouts"
+  );
+  assert.equal(
+    serializedWindowedOnly.tree.tabs.join(","),
+    [normalSerializedApp.id, sidebarPopoutSerializedApp.id].join(","),
+    "only the true windowless overlay ID is removed from the serialized layout"
+  );
+  const preservedPopoutRecord = serializedWindowedOnly.apps.find(record => record.id === sidebarPopoutSerializedApp.id);
+  assert.equal(preservedPopoutRecord.isPopout, true,
+    "macro records persist the native sidebar popout identity");
+  assert.equal(preservedPopoutRecord.windowPositioned, true,
+    "a sidebar popout overrides positioned:false inherited from its in-sidebar class");
 
   const staleWindowlessId = "legacy-windowless-overlay";
   const staleWindowlessRecord = {
@@ -1192,6 +1209,50 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
   assert.equal(restoredLegacyWindowlessHost._collectLayoutAppIds().length, 0,
     "the stale tab ID is removed from the restored pane tree");
   await restoredLegacyWindowlessHost.close();
+
+  // Normalize layout topology independently of application records:
+  // one logical tab ID must occur in exactly one pane, stale IDs are discarded,
+  // missing records are recovered, and empty split branches collapse.
+  const normalizedSessionLayout = vm.runInNewContext(
+    "deduplicateSessionApplications(" +
+      JSON.stringify({
+        type: "split",
+        id: "split-duplicate-investigation",
+        direction: "horizontal",
+        ratio: 0.5,
+        first: {
+          type: "pane",
+          id: "pane-left",
+          tabs: ["investigation-copy", "action-panel", "stale-missing-id"],
+          activeId: "investigation-copy"
+        },
+        second: {
+          type: "pane",
+          id: "pane-right",
+          tabs: ["investigation-copy"],
+          activeId: "investigation-copy"
+        }
+      }) +
+      "," +
+      JSON.stringify([
+        { id: "investigation-copy", className: "InvestigationPanel", identity: { key: "investigation" } },
+        { id: "action-panel", className: "ActionPanel", identity: { key: "action" } },
+        { id: "macro-directory", className: "MacroDirectory", identity: { key: "macros" } }
+      ]) +
+      ",\"pane-left\")",
+    env.context
+  );
+  const flattenSessionTabs = node => node.type === "pane"
+    ? [...node.tabs]
+    : [...flattenSessionTabs(node.first), ...flattenSessionTabs(node.second)];
+  assert.equal(flattenSessionTabs(normalizedSessionLayout.tree).join(","),
+    "investigation-copy,action-panel,macro-directory",
+    "duplicate tab IDs are removed, missing application records are restored, and no blank split panel remains");
+  assert.equal(new Set(flattenSessionTabs(normalizedSessionLayout.tree)).size, 3,
+    "a logical application can appear in only one pane of the restored tree");
+  assert.equal(normalizedSessionLayout.duplicateTreeIds.join(","), "investigation-copy");
+  assert.equal(normalizedSessionLayout.staleTreeIds.join(","), "stale-missing-id");
+  assert.equal(normalizedSessionLayout.missingRecordIds.join(","), "macro-directory");
 
   class ModuleFactoryPanel extends env.ApplicationV2 {
     constructor(options = {}) {

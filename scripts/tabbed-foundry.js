@@ -13,6 +13,10 @@ const tabbedHosts = new Set();
 const reservedSessionMacroNames = new Set();
 const pendingCaptures = new WeakMap();
 const detachedFromTabbedApps = new WeakSet();
+// Session-created instances may reuse native sidebar classes without being
+// native Sidebar-owned applications. Keep this trust attached to the exact
+// instance; never infer it from class names, IDs, or caller-provided options.
+const sessionCloneApplications = new WeakSet();
 const patchedMejCloseRoots = new WeakSet();
 let attachInterceptorInstalled = false;
 let lastDetachDecision = null;
@@ -761,6 +765,9 @@ async function reopenSessionApplication(record, sessionId) {
     if (record.tabGroups && typeof record.tabGroups === "object") {
       app._tabbedRestoredTabGroups = { ...record.tabGroups };
     }
+    // The marker is intentionally instance-scoped and is added only after
+    // validation confirms that this is a fresh, independent ApplicationV2.
+    sessionCloneApplications.add(app);
     return app;
   } catch (error) {
     console.warn("[" + MODULE_ID + "] Não foi possível instanciar uma cópia independente de " + record.title + ".", error);
@@ -1600,14 +1607,18 @@ class TabbedFoundryHost extends HandlebarsApplication {
 
   async _restorePendingApplication(app, recordHint = null) {
     const pending = this._pendingRestore;
-    if (
-      !pending ||
-      !(app instanceof ApplicationV2) ||
-      app === this ||
-      (isNativeFoundryUIApplication(app) && app.isPopout !== true)
-    ) return false;
+    if (!pending || !(app instanceof ApplicationV2) || app === this) return false;
+
+    // Only the exact instance created by the session-clone path may bypass the
+    // native-sidebar guard, and only while restoring its own pending record.
+    // Ordinary native UI instances remain protected even when a record hint
+    // happens to have the same class name.
     let record = recordHint && pending.apps.includes(recordHint) ? recordHint : null;
     if (record && app.constructor?.name !== record.className) return false;
+    const isAuthorizedSessionClone = Boolean(record && sessionCloneApplications.has(app));
+    if (isNativeFoundryUIApplication(app) && app.isPopout !== true && !isAuthorizedSessionClone) {
+      return false;
+    }
     const identityMatches = record ? [] : pending.apps.filter(item =>
       applicationMatchesIdentity(app, getRecordIdentity(item))
     );

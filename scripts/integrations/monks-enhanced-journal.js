@@ -250,6 +250,12 @@ function publishIntegrationStatus() {
 }
 
 Hooks.once("setup", () => {
+  if (game.user?.isGM !== true) {
+    integrationStatus.skippedReason = "Tabbed Foundry é exclusivo do GM; integração do Monk's Enhanced Journal não aplicada neste cliente.";
+    publishIntegrationStatus();
+    return;
+  }
+
   const module = game.modules.get(MEJ_ID);
   if (!module?.active) {
     integrationStatus.skippedReason = "Monk's Enhanced Journal não está ativo.";

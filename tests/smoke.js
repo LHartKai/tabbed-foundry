@@ -540,6 +540,118 @@ async function boot({ libWrapperActive = true, registerThrows = false, role = 4 
     "closing an independent MEJ session clone does not clear another live MEJ singleton"
   );
 
+  // Native sidebar classes can also be instantiated as independent macro-session
+  // copies. The clone may use a core CONFIG.ui class without being a live
+  // Sidebar-owned popout, so restoration must trust only that exact clone.
+  class MacroPlaylistDirectory extends env.AbstractSidebarTab {
+    constructor(options = {}) {
+      super(options);
+      this.tabName = "playlists";
+      this.isPopout = false;
+    }
+  }
+  env.context.CONFIG.ui.playlists = MacroPlaylistDirectory;
+  const macroPlaylistRecord = {
+    id: "playlists-popout",
+    className: "MacroPlaylistDirectory",
+    configId: "playlists-popout",
+    title: "Playlist Directory",
+    documentUuid: null,
+    tabName: "playlists",
+    options: { id: "playlists-popout", uniqueId: "playlists" },
+    identity: {
+      key: "application:MacroPlaylistDirectory:playlists-popout:playlists",
+      moduleId: null,
+      className: "MacroPlaylistDirectory",
+      configuredId: "playlists-popout",
+      uniqueId: "playlists",
+      documentUuid: null
+    }
+  };
+  const macroPlaylistClone = await env.context.reopenSessionApplication(
+    macroPlaylistRecord,
+    "macro-native-sidebar"
+  );
+  assert.ok(macroPlaylistClone instanceof MacroPlaylistDirectory);
+  assert.equal(macroPlaylistClone.isPopout, false,
+    "a session clone of a native sidebar class is not required to impersonate a native popout");
+  assert.equal(env.context.isNativeFoundryUIApplication(macroPlaylistClone), true,
+    "the fixture is recognized as a native UI class through CONFIG.ui");
+
+  const macroRestoreHost = vm.runInNewContext(
+    "new TabbedFoundryHost({}, { persistLayout: false, sessionId: 'macro-native-sidebar' })",
+    env.context
+  );
+  macroRestoreHost.rendered = true;
+  macroRestoreHost._renderWorkspace = () => {};
+  macroRestoreHost._scheduleLayout = () => {};
+  macroRestoreHost._setupLayoutObservers = () => {};
+  macroRestoreHost._pendingRestore = { apps: [macroPlaylistRecord] };
+  macroRestoreHost._layoutTree = {
+    type: "pane",
+    id: "macro-native-pane",
+    tabs: [macroPlaylistRecord.id],
+    activeId: macroPlaylistRecord.id
+  };
+  macroRestoreHost._activePaneId = "macro-native-pane";
+  macroRestoreHost._restoringLayout = true;
+
+  assert.equal(
+    await macroRestoreHost.restorePendingApplication(macroPlaylistClone, macroPlaylistRecord),
+    true,
+    "a verified session clone can bypass the native-sidebar guard for its own pending record"
+  );
+  assert.equal(macroRestoreHost._tabbedApps.get(macroPlaylistClone.id), macroPlaylistClone,
+    "the native-class session clone is adopted by the Tabbed host");
+  assert.equal(macroPlaylistClone.parent, macroRestoreHost,
+    "the session clone becomes a child of the new session host");
+  assert.equal(macroRestoreHost._pendingRestore.apps.length, 0,
+    "the clone's own pending record is consumed after successful adoption");
+
+  const unownedNativePlaylist = new MacroPlaylistDirectory({ id: "native-playlists-original" });
+  const unownedNativeRecord = {
+    id: "native-playlists-original",
+    className: "MacroPlaylistDirectory",
+    title: "Playlist Directory"
+  };
+  macroRestoreHost._pendingRestore = { apps: [unownedNativeRecord] };
+  macroRestoreHost._layoutTree = {
+    type: "pane",
+    id: "native-original-pane",
+    tabs: [unownedNativeRecord.id],
+    activeId: unownedNativeRecord.id
+  };
+  macroRestoreHost._activePaneId = "native-original-pane";
+  assert.equal(
+    await macroRestoreHost.restorePendingApplication(unownedNativePlaylist, unownedNativeRecord),
+    false,
+    "a native application cannot bypass the guard merely by receiving a matching record hint"
+  );
+  assert.equal(unownedNativePlaylist.parent, null,
+    "an unowned native application remains outside the Tabbed workspace");
+
+  const existingNativePopout = new MacroPlaylistDirectory({ id: "native-playlists-popout" });
+  existingNativePopout.isPopout = true;
+  const nativePopoutRecord = {
+    id: "native-playlists-popout",
+    className: "MacroPlaylistDirectory",
+    title: "Playlist Directory"
+  };
+  macroRestoreHost._pendingRestore = { apps: [nativePopoutRecord] };
+  macroRestoreHost._layoutTree = {
+    type: "pane",
+    id: "native-popout-pane",
+    tabs: [nativePopoutRecord.id],
+    activeId: nativePopoutRecord.id
+  };
+  macroRestoreHost._activePaneId = "native-popout-pane";
+  assert.equal(
+    await macroRestoreHost.restorePendingApplication(existingNativePopout, nativePopoutRecord),
+    true,
+    "an actual native popout remains eligible for normal saved-layout restoration"
+  );
+  await macroRestoreHost.close();
+
   class ActorDirectory extends env.ApplicationV2 {
     constructor() {
       super();
@@ -923,6 +1035,12 @@ async function boot({ libWrapperActive = true, registerThrows = false, role = 4 
   assert.match(source, /async openHost\(\)/, "the public API can reopen a closed Tabbed host");
   assert.match(source, /function buildSessionMacroCommand\(/, "session macro commands are built from a serialized snapshot");
   assert.match(source, /function createSessionApplicationId\(/, "each macro session assigns fresh IDs to cloned applications");
+  assert.match(source, /const sessionCloneApplications = new WeakSet\(\)/,
+    "session clone ownership is tracked by exact application instance");
+  assert.match(source, /sessionCloneApplications\.add\(app\)/,
+    "only a successfully validated independent session clone receives the trusted marker");
+  assert.match(source, /sessionCloneApplications\.has\(app\)/,
+    "native sidebar restoration requires the exact session-clone instance marker");
   assert.match(source, /async function openSessionSnapshot\(/, "macros open a dedicated session host");
   assert.match(source, /id: "tabbed-foundry-session-" \+ sessionId/, "each macro host receives a unique ApplicationV2 ID");
   assert.match(source, /persistLayout: false/, "macro hosts are isolated from the automatic layout setting");

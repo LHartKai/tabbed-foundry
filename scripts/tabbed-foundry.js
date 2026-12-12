@@ -3222,7 +3222,7 @@ Hooks.once("init", () => {
 });
 
 Hooks.once("setup", () => {
-  if (game.user?.isGM !== true) {
+  if (game.user?.role !== CONST.USER_ROLES.GAMEMASTER) {
     console.info("[" + MODULE_ID + "] Cliente não-GM: funcionalidade exclusiva do GM não foi inicializada.");
     return;
   }
@@ -3253,7 +3253,7 @@ Hooks.once("ready", async () => {
   const module = game.modules.get(MODULE_ID);
   if (!module) return;
 
-  if (game.user?.isGM !== true) {
+  if (game.user?.role !== CONST.USER_ROLES.GAMEMASTER) {
     module.api = createGMOnlyAPI();
     console.info("[" + MODULE_ID + "] Disponível somente para o GM. Este cliente permanece no Foundry nativo.");
     return;

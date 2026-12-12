@@ -1445,7 +1445,7 @@ function installLifecycleHooks() {
 Hooks.once("setup", () => {
   // The popup router changes application rendering and ContextMenu behavior.
   // Install it only after Foundry has initialized the connected user's role.
-  if (game.user?.isGM !== true) return;
+  if (game.user?.role !== CONST.USER_ROLES.GAMEMASTER) return;
 
   game[Symbol.for("tabbed-foundry.close-host-session")] = cleanupHostSession;
   game[Symbol.for("tabbed-foundry.bind-host-document")] = (targetHost, doc) => {
@@ -1461,7 +1461,7 @@ Hooks.once("setup", () => {
 });
 
 Hooks.once("ready", () => {
-  if (game.user?.isGM !== true) return;
+  if (game.user?.role !== CONST.USER_ROLES.GAMEMASTER) return;
   const module = game.modules.get(MODULE_ID);
   if (!module) return;
   module.api = module.api ?? {};

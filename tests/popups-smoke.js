@@ -289,9 +289,10 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
     },
     document: doc,
     CONFIG: { ui: { controls: SceneControls, playlists: PlaylistDirectory } },
+    CONST: { USER_ROLES: { NONE: 0, PLAYER: 1, TRUSTED: 2, ASSISTANT: 3, GAMEMASTER: 4 } },
     ui: { sidebar: null, activeWindow: null },
     game: {
-      user: { isGM: true },
+      user: { isGM: true, role: 4 },
       modules: {
         get(id) {
           return id === "tabbed-foundry" ? module :
@@ -1494,9 +1495,10 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
       appv1: { api: { Application: class ApplicationV1 {} } }
     },
     CONFIG: { ui: {} },
+    CONST: { USER_ROLES: { NONE: 0, PLAYER: 1, TRUSTED: 2, ASSISTANT: 3, GAMEMASTER: 4 } },
     ui: {},
     game: {
-      user: { isGM: false },
+      user: { isGM: false, role: 1 },
       modules: { get(id) { return id === "tabbed-foundry" ? playerModule : null; } }
     },
     Hooks: {
@@ -1534,6 +1536,46 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
     "non-GM clients do not install popup lifecycle hooks");
   assert.equal(playerModule.api.popupCaptureInstalled, undefined,
     "the popup router remains inactive for non-GM clients");
+
+  const assistantHooks = new Map();
+  const assistantRegistrations = [];
+  const assistantModule = { active: true, api: {} };
+  const assistantContext = {
+    foundry: {
+      applications: {
+        api: { ApplicationV2: PlayerApplicationV2, DialogV2: class DialogV2 {} },
+        sidebar: { tabs: {} },
+        ux: {}
+      },
+      appv1: { api: { Application: class ApplicationV1 {} } }
+    },
+    CONFIG: { ui: {} },
+    CONST: { USER_ROLES: { NONE: 0, PLAYER: 1, TRUSTED: 2, ASSISTANT: 3, GAMEMASTER: 4 } },
+    ui: {},
+    game: {
+      user: { isGM: true, role: 3 },
+      modules: { get(id) { return id === "tabbed-foundry" ? assistantModule : null; } }
+    },
+    Hooks: {
+      once(name, callback) {
+        const list = assistantHooks.get(name) ?? [];
+        list.push(callback);
+        assistantHooks.set(name, list);
+      },
+      on(name, callback) {
+        const list = assistantHooks.get(name) ?? [];
+        list.push(callback);
+        assistantHooks.set(name, list);
+      }
+    },
+    libWrapper: { register(...args) { assistantRegistrations.push(args); } },
+    console,
+    Symbol, WeakMap, WeakSet, Map, Set, Promise, Object, Array, Date
+  };
+  vm.runInNewContext(source, assistantContext, { filename: "tabbed-popups-assistant.js" });
+  for (const callback of assistantHooks.get("setup") ?? []) callback();
+  assert.equal(assistantRegistrations.length, 0,
+    "Assistant users do not receive the popup or ContextMenu routers");
 
   console.log("Tabbed Foundry global popup routing smoke tests passed.");
 })().catch(error => {

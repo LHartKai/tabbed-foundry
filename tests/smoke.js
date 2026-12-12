@@ -1134,6 +1134,10 @@ async function boot({ libWrapperActive = true, registerThrows = false } = {}) {
   );
   const normalSerializedApp = new env.ApplicationV2({ id: "normal-windowed-app" });
   const inlineSerializedApp = new WindowlessOverlay({ id: "inline-windowless-app" });
+  // A child app can share the Tabbed host's BrowserWindow ID without owning
+  // a positioned window of its own. This must not make a windowless overlay
+  // eligible for macro serialization.
+  inlineSerializedApp.window.windowId = "shared-tabbed-host-window";
   const sidebarPopoutSerializedApp = new WindowlessOverlay({ id: "sidebar-popout-overlay" });
   sidebarPopoutSerializedApp.isPopout = true;
   sidebarPopoutSerializedApp.window.windowId = "detached-sidebar-popout-window";

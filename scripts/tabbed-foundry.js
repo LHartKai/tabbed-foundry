@@ -3172,16 +3172,37 @@ function installDetachInterceptor() {
   }
 }
 
-Hooks.once("init", () => {
-  Hooks.on("libWrapper.ConflictDetected", (packageId, conflictingPackageId, wrapperName) => {
-    if (packageId !== MODULE_ID && conflictingPackageId !== MODULE_ID) return;
-    console.warn(
-      "[" + MODULE_ID + "] Conflito de libWrapper detectado com '" +
-      (packageId === MODULE_ID ? conflictingPackageId : packageId) +
-      "' no método " + wrapperName + ". O comportamento nativo foi mantido pela cadeia MIXED sempre que possível."
-    );
-  });
+function createGMOnlyAPI() {
+  const notifyGMOnly = () => {
+    ui.notifications?.warn("Tabbed Foundry é exclusivo do GM neste mundo.");
+    return null;
+  };
+  return {
+    isGMOnly: true,
+    availableForCurrentUser: false,
+    enabled: false,
+    get host() { return null; },
+    get workspaceAnchor() { return null; },
+    get instances() { return []; },
+    get detachInterceptorInstalled() { return false; },
+    get attachInterceptorInstalled() { return false; },
+    openHost: async () => notifyGMOnly(),
+    openSession: async () => notifyGMOnly(),
+    getDetachDiagnostics: () => ({
+      available: false,
+      reason: "gm-only",
+      hostCount: 0,
+      interceptorInstalled: false,
+      attachInterceptorInstalled: false
+    }),
+    closeHost: async () => false
+  };
+}
 
+Hooks.once("init", () => {
+  // Package settings must be registered during init on every client. All
+  // runtime behavior and interception are deferred until setup, when game.user
+  // is initialized and its GM role can be checked safely.
   game.settings.register(MODULE_ID, SETTING_AUTO_GROUP, {
     name: "Agrupar aplicações destacadas automaticamente",
     hint: "Quando ativado, aplicações ApplicationV2 destacadas do workspace principal são organizadas em abas na janela do Tabbed Foundry. Desative para manter o destacamento nativo do Foundry.",
@@ -3198,6 +3219,22 @@ Hooks.once("init", () => {
     type: Object,
     default: null
   });
+});
+
+Hooks.once("setup", () => {
+  if (game.user?.isGM !== true) {
+    console.info("[" + MODULE_ID + "] Cliente não-GM: funcionalidade exclusiva do GM não foi inicializada.");
+    return;
+  }
+
+  Hooks.on("libWrapper.ConflictDetected", (packageId, conflictingPackageId, wrapperName) => {
+    if (packageId !== MODULE_ID && conflictingPackageId !== MODULE_ID) return;
+    console.warn(
+      "[" + MODULE_ID + "] Conflito de libWrapper detectado com '" +
+      (packageId === MODULE_ID ? conflictingPackageId : packageId) +
+      "' no método " + wrapperName + ". O comportamento nativo foi mantido pela cadeia MIXED sempre que possível."
+    );
+  });
 
   game[Symbol.for("tabbed-foundry.is-native-foundry-ui-application")] = isNativeFoundryUIApplication;
   game[Symbol.for("tabbed-foundry.get-detach-diagnostics")] = getDetachDiagnostics;
@@ -3213,13 +3250,24 @@ Hooks.once("init", () => {
 });
 
 Hooks.once("ready", async () => {
+  const module = game.modules.get(MODULE_ID);
+  if (!module) return;
+
+  if (game.user?.isGM !== true) {
+    module.api = createGMOnlyAPI();
+    console.info("[" + MODULE_ID + "] Disponível somente para o GM. Este cliente permanece no Foundry nativo.");
+    return;
+  }
+
   try {
     await getOrCreateWorkspaceAnchor();
   } catch (error) {
     console.error("[" + MODULE_ID + "] Não foi possível preparar o ponto de retorno ao workspace principal.", error);
   }
 
-  game.modules.get(MODULE_ID).api = {
+  module.api = {
+    isGMOnly: true,
+    availableForCurrentUser: true,
     get host() { return host; },
     get workspaceAnchor() { return workspaceAnchor; },
     get enabled() { return detachInterceptorInstalled && isAutoGroupingEnabled(); },

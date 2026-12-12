@@ -630,6 +630,25 @@ async function boot({ libWrapperActive = true, registerThrows = false, role = 4 
   assert.equal(unownedNativePlaylist.parent, null,
     "an unowned native application remains outside the Tabbed workspace");
 
+  const mismatchedSessionRecord = {
+    id: "another-playlists-tab",
+    className: "MacroPlaylistDirectory",
+    title: "Another Playlist Directory"
+  };
+  macroRestoreHost._pendingRestore = { apps: [mismatchedSessionRecord] };
+  macroRestoreHost._layoutTree = {
+    type: "pane",
+    id: "mismatched-session-pane",
+    tabs: [mismatchedSessionRecord.id],
+    activeId: mismatchedSessionRecord.id
+  };
+  macroRestoreHost._activePaneId = "mismatched-session-pane";
+  assert.equal(
+    await macroRestoreHost.restorePendingApplication(macroPlaylistClone, mismatchedSessionRecord),
+    false,
+    "a verified session clone cannot be reassigned to a different pending record of the same class"
+  );
+
   const existingNativePopout = new MacroPlaylistDirectory({ id: "native-playlists-popout" });
   existingNativePopout.isPopout = true;
   const nativePopoutRecord = {
@@ -1035,12 +1054,12 @@ async function boot({ libWrapperActive = true, registerThrows = false, role = 4 
   assert.match(source, /async openHost\(\)/, "the public API can reopen a closed Tabbed host");
   assert.match(source, /function buildSessionMacroCommand\(/, "session macro commands are built from a serialized snapshot");
   assert.match(source, /function createSessionApplicationId\(/, "each macro session assigns fresh IDs to cloned applications");
-  assert.match(source, /const sessionCloneApplications = new WeakSet\(\)/,
-    "session clone ownership is tracked by exact application instance");
-  assert.match(source, /sessionCloneApplications\.add\(app\)/,
-    "only a successfully validated independent session clone receives the trusted marker");
-  assert.match(source, /sessionCloneApplications\.has\(app\)/,
-    "native sidebar restoration requires the exact session-clone instance marker");
+  assert.match(source, /const sessionCloneRecords = new WeakMap\(\)/,
+    "session clone ownership is bound to the exact pending restore record");
+  assert.match(source, /sessionCloneRecords\.set\(app, record\)/,
+    "only a successfully validated independent session clone receives its record binding");
+  assert.match(source, /sessionCloneRecords\.get\(app\) === record/,
+    "native sidebar restoration requires the exact record that created the clone");
   assert.match(source, /async function openSessionSnapshot\(/, "macros open a dedicated session host");
   assert.match(source, /id: "tabbed-foundry-session-" \+ sessionId/, "each macro host receives a unique ApplicationV2 ID");
   assert.match(source, /persistLayout: false/, "macro hosts are isolated from the automatic layout setting");

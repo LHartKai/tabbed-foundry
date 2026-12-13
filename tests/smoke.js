@@ -1422,7 +1422,7 @@ async function boot({ libWrapperActive = true, registerThrows = false, role = 4 
   assert.equal(firstMacroHost._layoutTree.first.tabs[0], originalTab.id,
     "the saved pane points to the original application's ID");
   assert.equal(firstMacroHost._layoutTree.second.id, macroSnapshot.tree.second.id);
-  assert.deepEqual(firstMacroHost._layoutTree.second.tabs, [],
+  assert.equal(firstMacroHost._layoutTree.second.tabs.length, 0,
     "internal Journal page views are removed from the macro layout instead of becoming separate Tabbed tabs");
   assert.equal(firstMacroHost._layoutTree.second.activeId, null,
     "a pane emptied by filtering internal Journal pages has no stale active tab");

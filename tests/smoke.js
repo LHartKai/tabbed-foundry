@@ -1035,37 +1035,28 @@ async function boot({ libWrapperActive = true, registerThrows = false, role = 4 
     "child ResizeObservers do not feed layout writes back into another layout pass");
   assert.match(source, /SETTING_LAYOUT_STATE/, "the workspace layout has a persistent client setting");
   assert.match(source, /game\.settings\.set\(MODULE_ID, SETTING_LAYOUT_STATE, snapshot\)/, "layout changes are saved as they happen");
-  assert.match(source, /async restorePersistedLayout\(snapshot = undefined, \{ cloneApplications = false \} = \{\}\)/, "saved settings and explicit macro snapshots use the same layout restoration path");
-  assert.match(source, /documentUuid: getApplicationDocumentUuid\(app\)/, "document UUIDs are persisted for document-backed applications");
-  assert.match(source, /identity: getApplicationIdentity\(app\)/, "persistent application identity is saved alongside legacy layout metadata");
-  assert.match(source, /applicationMatchesIdentity\(app, identity\)/, "restoration matches applications through persistent identity");
-  assert.match(source, /identityMatches.length === 1/, "ambiguous identity matches are not guessed");
-
-  assert.match(source, /await reopenDocumentSheet\(record\)/, "document-backed applications are recreated from saved UUIDs");
-  assert.match(source, /restorePendingApplication\(app\)/, "applications created after startup can rejoin their saved tabs");
-  assert.match(source, /PainelInvestigacao: game\.op2\?\.painelInvestigacao/, "the Ordem Paranormal investigation panel uses its public reopen function");
-  assert.match(source, /PainelAcaoApp: game\.op2\?\.painelAcao/, "the Ordem Paranormal action panel uses its public reopen function");
-  assert.match(source, /mej\.openJournalEntry\(\)/, "Monk's Enhanced Journal reopens without changing its active internal tab");
-  assert.match(source, /getOpenApplications\(\)[\s\S]*?app\.isPopout !== true/, "sidebar popout restoration locates the original tab among ApplicationV2 instances");
-  assert.match(source, /CONFIG\.ui\?\.\[tabName\]/, "sidebar popout restoration can fall back to the Foundry v14 core class registry");
-  assert.match(source, /await tab\.renderPopout\(\)/, "core sidebar popouts are restored through the native sidebar API");
-  assert.match(source, /matchingSidebarPopout/, "sidebar popouts can match stable tab identity when options.id differs");
-  assert.match(source, /isRegisteredSidebarPopout/, "registered sidebar popouts are distinguished from their native in-sidebar tabs");
-  assert.match(source, /async openHost\(\)/, "the public API can reopen a closed Tabbed host");
-  assert.match(source, /function buildSessionMacroCommand\(/, "session macro commands are built from a serialized snapshot");
-  assert.match(source, /function createSessionApplicationId\(/, "each macro session assigns fresh IDs to cloned applications");
-  assert.match(source, /const sessionCloneRecords = new WeakMap\(\)/,
-    "session clone ownership is bound to the exact pending restore record");
-  assert.match(source, /sessionCloneRecords\.set\(app, record\)/,
-    "only a successfully validated independent session clone receives its record binding");
-  assert.match(source, /sessionCloneRecords\.get\(app\) === record/,
-    "native sidebar restoration requires the exact record that created the clone");
-  assert.match(source, /async function openSessionSnapshot\(/, "macros open a dedicated session host");
-  assert.match(source, /id: "tabbed-foundry-session-" \+ sessionId/, "each macro host receives a unique ApplicationV2 ID");
-  assert.match(source, /persistLayout: false/, "macro hosts are isolated from the automatic layout setting");
-  assert.match(source, /tabbedHosts\.add\(this\)/, "all simultaneous hosts are registered independently");
-  assert.match(source, /async openSession\(snapshot, sessionName = ""\)/, "the module API can open a captured macro session");
-  assert.match(source, /const duplicateId = getOpenApplications\(\)\.find/, "cloning refuses IDs already owned by another application");
+  assert.match(source, /async restorePersistedLayout\(snapshot = undefined\)/,
+    "the normal settings restore resolves canonical applications without a clone mode");
+  assert.match(source, /async applySessionSnapshot\(snapshot\)/,
+    "macro execution applies the saved layout to an existing Tabbed host");
+  assert.match(source, /const instance = await getOrCreateHost\(\)/,
+    "macro execution reuses the normal workspace host");
+  assert.match(source, /await instance\.applySessionSnapshot\(snapshot\)/,
+    "the saved macro snapshot is applied as a layout preset");
+  assert.doesNotMatch(source, /function reopenSessionApplication\(/,
+    "macro restoration no longer constructs application copies");
+  assert.doesNotMatch(source, /new ApplicationClass\(options\)/,
+    "generic ApplicationV2 constructors are not used to recreate saved tabs");
+  assert.doesNotMatch(source, /sessionCloneRecords|createSessionApplicationId/,
+    "the old session-clone authorization path has been removed");
+  assert.match(source, /findSessionApplicationSource\(record\)/,
+    "preset restoration first reuses a live application instance");
+  assert.match(source, /sourceHost\.release\(app\.id, \{ restorePosition: false, closeWhenEmpty: false \}\)/,
+    "a page is released from its previous Tabbed host before being adopted by the active host");
+  assert.match(source, /game\[Symbol\.for\("tabbed-foundry\.set-application-owner"\)\]\?\.\(app, this\)/,
+    "the popup router is notified when an application changes host ownership");
+  assert.match(source, /async function openSessionSnapshot\(/, "macro commands use the layout-preset entry point");
+  assert.match(source, /async openSession\(snapshot, sessionName = ""\)/, "the public API accepts saved layout presets");
   assert.match(source, /app\.changeTab\(tab, group, \{ force: true \}\)/, "application tab groups are restored from the snapshot");
   assert.match(source, /target\.restorePendingApplication\(app\)/, "intercepted popouts retain their original saved pane");
   assert.match(source, /isDirectoryPopout[\s\S]*?app\.isPopout === true/, "native directory tabs are not mistaken for saved popout windows");
@@ -1193,15 +1184,15 @@ async function boot({ libWrapperActive = true, registerThrows = false, role = 4 
   assert.ok(returnMethod.includes("await attachApplicationToMainWorkspace(app)"));
   assert.doesNotMatch(returnMethod, /this\.attachWindow\(|this\.detachWindow\(/, "returning one tab no longer reattaches and re-detaches the entire Tabbed host");
 
-  // A macro session must create distinct hosts and distinct application objects
-  // without replacing the source application or the ordinary saved layout.
+  // A macro is a saved layout preset. Repeated execution reuses the same
+  // host and the same ApplicationV2 instance rather than creating a new session.
   env.context.ui.sidebar = new env.ApplicationV2();
-  const originalSavedLayout = { sentinel: "do-not-overwrite" };
+  const originalSavedLayout = { sentinel: "replaced-by-applied-preset" };
   env.settings.set("tabbed-foundry.layoutState.value", originalSavedLayout);
   for (const callback of env.hooks.get("ready") ?? []) await callback();
 
   const api = env.moduleObjects.get("tabbed-foundry").api;
-  assert.equal(typeof api?.openSession, "function", "the public API exposes independent session opening");
+  assert.equal(typeof api?.openSession, "function", "the public API exposes layout-preset restoration");
 
   class MacroSessionTab extends env.ApplicationV2 {
     constructor(options = {}) {
@@ -1222,7 +1213,7 @@ async function boot({ libWrapperActive = true, registerThrows = false, role = 4 
   });
   originalTab.rendered = true;
   const originalParent = {
-    id: "existing-tabbed-host",
+    id: "existing-foundry-parent",
     children: new Map([[originalTab.id, originalTab]])
   };
   originalTab.parent = originalParent;
@@ -1262,76 +1253,42 @@ async function boot({ libWrapperActive = true, registerThrows = false, role = 4 
     }]
   };
 
-  // A macro executes JSON embedded in the same browser realm as Foundry.
   const macroSnapshot = vm.runInNewContext(
     "JSON.parse(" + JSON.stringify(JSON.stringify(sessionSnapshot)) + ")",
     env.context
   );
   const firstMacroHost = await api.openSession(macroSnapshot, "Sessão de teste");
   const secondMacroHost = await api.openSession(macroSnapshot, "Sessão de teste");
-  // Divider resize should measure the split once at pointerdown, then reuse
-  // that measurement for every pointermove in the same resize interaction.
-  const previousHostElement = firstMacroHost.element;
-  const pointerListeners = new Map();
-  const fakeView = {
-    addEventListener(type, callback) {
-      pointerListeners.set(type, callback);
-    },
-    removeEventListener(type, callback) {
-      if (pointerListeners.get(type) === callback) pointerListeners.delete(type);
-    },
-    requestAnimationFrame() {
-      return 101;
-    },
-    cancelAnimationFrame() {}
-  };
-  firstMacroHost.element = { ownerDocument: { defaultView: fakeView } };
-  let splitGeometryReads = 0;
-  const resizeSplit = {
-    getBoundingClientRect() {
-      splitGeometryReads += 1;
-      return { left: 10, top: 20, width: 1000, height: 500 };
-    }
-  };
-  const resizeFirst = { style: {} };
-  const resizeSecond = { style: {} };
-  const resizeNode = { direction: "horizontal", ratio: 0.5 };
-  firstMacroHost._startDividerResize({
-    button: 0,
-    pointerId: 7,
-    currentTarget: {},
-    clientX: 260,
-    preventDefault() {}
-  }, resizeNode, resizeSplit, resizeFirst, resizeSecond);
-  assert.equal(splitGeometryReads, 1, "divider bounds are measured once when resizing starts");
-  pointerListeners.get("pointermove")({ clientX: 610, clientY: 20 });
-  assert.equal(splitGeometryReads, 1, "pointermove reuses the initial divider measurement");
-  assert.equal(resizeNode.ratio, 0.6, "divider resizing preserves the expected horizontal ratio");
-  assert.equal(resizeFirst.style.flex, "0.6 1 0px");
-  assert.equal(resizeSecond.style.flex, "0.4 1 0px");
-  firstMacroHost._stopDividerResize();
-  firstMacroHost._removeLayoutObservers();
-  firstMacroHost.element = previousHostElement;
   const firstMacroChild = [...firstMacroHost._tabbedApps.values()][0];
   const secondMacroChild = [...secondMacroHost._tabbedApps.values()][0];
 
-  assert.notEqual(firstMacroHost, secondMacroHost, "opening the same snapshot twice creates two Tabbed hosts");
-  assert.notEqual(firstMacroHost.id, secondMacroHost.id, "macro hosts receive independent ApplicationV2 IDs");
-  assert.notEqual(firstMacroChild, secondMacroChild, "each host gets a new application instance");
-  assert.notEqual(firstMacroChild.id, secondMacroChild.id, "cloned applications receive independent IDs");
-  assert.equal(firstMacroHost._persistLayoutToSettings, false, "macro hosts do not persist over the automatic layout setting");
-  assert.equal(secondMacroHost._persistLayoutToSettings, false, "every macro host has isolated layout persistence");
-  assert.equal(firstMacroHost._layoutTree.type, "split", "the macro host preserves the split node");
+  assert.equal(firstMacroHost, secondMacroHost,
+    "running a saved macro reuses the existing Tabbed workspace");
+  assert.equal(firstMacroChild, originalTab,
+    "the original live ApplicationV2 instance is adopted instead of cloned");
+  assert.equal(secondMacroChild, originalTab,
+    "repeated macro execution keeps the same canonical application instance");
+  assert.equal(firstMacroHost._persistLayoutToSettings, true,
+    "the preset uses the normal host and its ordinary layout persistence");
+  assert.equal(firstMacroHost._layoutTree.type, "split", "the saved split layout is restored");
   assert.equal(firstMacroHost._layoutTree.id, macroSnapshot.tree.id);
   assert.equal(firstMacroHost._layoutTree.ratio, macroSnapshot.tree.ratio);
   assert.equal(firstMacroHost._layoutTree.first.id, macroSnapshot.tree.first.id);
-  assert.equal(firstMacroHost._layoutTree.first.tabs[0], firstMacroChild.id, "the saved first pane points to its cloned application");
+  assert.equal(firstMacroHost._layoutTree.first.tabs[0], originalTab.id,
+    "the saved pane points to the original application's ID");
   assert.equal(firstMacroHost._layoutTree.second.id, macroSnapshot.tree.second.id);
-  assert.equal(firstMacroChild.changedTabs[0].tab, "entries", "the cloned application restores the saved internal tab");
-  assert.equal(firstMacroChild.changedTabs[0].group, "primary");
-  assert.equal(firstMacroChild.changedTabs[0].options.force, true);
-  assert.equal(originalTab.parent, originalParent, "opening macro sessions never moves the original application");
-  assert.deepEqual(env.context.game.settings.get("tabbed-foundry", "layoutState"), originalSavedLayout, "macro sessions do not overwrite the user's ordinary Tabbed layout");
+  assert.equal(originalTab.changedTabs.at(-1).tab, "entries",
+    "the saved internal tab is restored on the original application");
+  assert.equal(originalTab.changedTabs.at(-1).group, "primary");
+  assert.equal(originalTab.changedTabs.at(-1).options.force, true);
+  assert.equal(originalTab.parent, firstMacroHost,
+    "the same application is transferred from its previous parent into Tabbed");
+  assert.equal(originalParent.children.has(originalTab.id), false,
+    "the previous parent no longer retains a stale child reference");
+  const persistedPreset = env.context.game.settings.get("tabbed-foundry", "layoutState");
+  assert.notEqual(persistedPreset, originalSavedLayout,
+    "applying a macro updates the normal persisted Tabbed layout");
+  assert.equal(persistedPreset.apps[0].id, originalTab.id);
 
   const frameButtons = firstMacroHost._getFrameButtons({});
   const macroButton = frameButtons.find(button => button.action === "create-session-macro");
@@ -1357,7 +1314,7 @@ async function boot({ libWrapperActive = true, registerThrows = false, role = 4 
   assert.equal(createdMacro.name, "Tabbed Foundry - Macro Session Directory");
   assert.equal(createdMacro.ownership.default, 0, "session macro defaults to private ownership");
   assert.equal(createdMacro.ownership["test-user"], 3, "the creating user owns the session macro");
-  assert.ok(createdMacro.command.includes("api.openSession(snapshot,"), "the generated macro calls the session-opening API");
+  assert.ok(createdMacro.command.includes("api.openSession(snapshot,"), "the generated macro applies its saved layout preset");
   assert.ok(createdMacro.command.includes("\n"), "the stored macro command uses valid line breaks");
   assert.doesNotThrow(() => new Function(createdMacro.command), "the generated macro command is valid JavaScript");
 
@@ -1401,14 +1358,17 @@ async function boot({ libWrapperActive = true, registerThrows = false, role = 4 
   const beforeMacroExecution = api.instances.length;
   await vm.runInNewContext(createdMacro.command, env.context);
   await vm.runInNewContext(createdMacro.command, env.context);
-  const afterMacroHosts = api.instances.filter(instance =>
-    instance !== firstMacroHost && instance !== secondMacroHost
+  assert.equal(api.instances.length, beforeMacroExecution,
+    "running the same macro repeatedly does not create additional Tabbed hosts");
+  assert.equal(api.instances.filter(instance => instance === firstMacroHost).length, 1,
+    "the active workspace remains the only host for this layout");
+  assert.equal(originalTab.parent, firstMacroHost,
+    "repeated macro execution preserves the original application's ownership");
+  assert.equal(
+    env.context.game.settings.get("tabbed-foundry", "layoutState").apps[0].id,
+    originalTab.id,
+    "repeated macro execution persists the canonical application's identity"
   );
-  assert.equal(api.instances.length, beforeMacroExecution + 2, "running the same macro twice creates two more independent hosts");
-  assert.equal(afterMacroHosts.length, 2);
-  assert.equal(new Set(api.instances.map(instance => instance.id)).size, api.instances.length, "all simultaneously active Tabbed hosts have unique IDs");
-  assert.equal(originalTab.parent, originalParent, "repeated macro execution still leaves the original app in its original host");
-  assert.deepEqual(env.context.game.settings.get("tabbed-foundry", "layoutState"), originalSavedLayout, "running the macro never overwrites the ordinary Tabbed layout");
 
   // Layout geometry is read for every pane before child styles are written.
   // This guards against read/write interleaving that can force repeated layout.

@@ -1147,6 +1147,29 @@ async function boot({ libWrapperActive = true, registerThrows = false, role = 4 
   originalTab.parent = originalParent;
 
   const originalIdentity = env.context.getApplicationIdentity(originalTab);
+
+  // A live page of the same class must not be mistaken for the saved page
+  // when the document identity points elsewhere.
+  class SameClassDocumentPage extends env.ApplicationV2 {}
+  const wrongTabbedPage = new SameClassDocumentPage();
+  wrongTabbedPage.document = { uuid: "JournalEntry.wrong" };
+  const rightDocumentPage = new SameClassDocumentPage();
+  rightDocumentPage.document = { uuid: "JournalEntry.right" };
+  const fakeHostPrototype = vm.runInNewContext("TabbedFoundryHost.prototype", env.context);
+  const fakeOwnerHost = Object.create(fakeHostPrototype);
+  fakeOwnerHost._tabbedApps = new Map([[wrongTabbedPage.id, wrongTabbedPage]]);
+  wrongTabbedPage.parent = fakeOwnerHost;
+  assert.equal(
+    env.context.findSessionApplicationSource({
+      id: "old-saved-page-id",
+      className: "SameClassDocumentPage",
+      documentUuid: "JournalEntry.right",
+      identity: env.context.getApplicationIdentity(rightDocumentPage)
+    }),
+    rightDocumentPage,
+    "an unrelated Tabbed page of the same class cannot override the saved document identity"
+  );
+
   const sessionSnapshot = {
     version: 1,
     tree: {

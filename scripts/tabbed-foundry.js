@@ -1724,6 +1724,11 @@ class TabbedFoundryHost extends HandlebarsApplication {
         resolved.push({ record, app });
       }
 
+      const mejOwner =
+        resolved.find(({ app }) => isMonksEnhancedJournalApplication(app))?.app ??
+        [...this._tabbedApps.values()].find(isMonksEnhancedJournalApplication) ??
+        null;
+
       const previousTree = this._cloneLayoutNode(this._layoutTree);
       const previousActivePaneId = this._activePaneId;
       const previousApps = [...this._tabbedApps.values()];
@@ -1753,6 +1758,33 @@ class TabbedFoundryHost extends HandlebarsApplication {
         // normal workspace; they are not closed or left orphaned in the host.
         for (const app of previousApps) {
           if (desiredApplications.has(app)) continue;
+
+          const pageDocument = app.document ?? app.object;
+          const documentUuid = getApplicationDocumentUuid(app);
+          const isMEJOwnedPage =
+            hasMEJSession &&
+            (
+              isJournalEntryPageApplication(app) ||
+              documentUuid?.includes(".JournalEntryPage.")
+            );
+          const isInternalJournalView =
+            isInternalJournalPageApplication(app, hasMEJSession) || isMEJOwnedPage;
+
+          if (isInternalJournalView) {
+            // A page that was previously captured as its own Tabbed tab must
+            // return to the MEJ owner, not to Foundry's main workspace.
+            // Re-open it through MEJ before releasing the stale application
+            // wrapper, and do not restore a separate window position.
+            if (isMEJOwnedPage && pageDocument && mejOwner?.open) {
+              const navigationResult = await mejOwner.open(pageDocument);
+              if (navigationResult === false) {
+                throw new Error("O Monk's Enhanced Journal recusou a página que deveria ser restaurada internamente.");
+              }
+            }
+            this.release(app.id, { restorePosition: false, closeWhenEmpty: false });
+            continue;
+          }
+
           if (app.parent === this) await attachApplicationToMainWorkspace(app);
           this.release(app.id, { restorePosition: true, closeWhenEmpty: false });
         }

@@ -47,12 +47,38 @@ function isMEJEmbeddedJournalPage(app) {
     typeof owner.renderSubSheet === "function";
 }
 
-function isInternalJournalPageApplication(app) {
-  return isInlineApplicationViewOptions(app?.options) || isMEJEmbeddedJournalPage(app);
+function isMonksEnhancedJournalApplication(app) {
+  return app?.id === "MonksEnhancedJournal" ||
+    app?.options?.id === "MonksEnhancedJournal" ||
+    app?.constructor?.name === "EnhancedJournal";
 }
 
-function isInternalJournalPageRecord(record) {
-  return isInlineApplicationViewOptions(record?.options) || record?.embeddedJournalPage === true;
+function isMonksEnhancedJournalRecord(record) {
+  return record?.id === "MonksEnhancedJournal" ||
+    record?.configId === "MonksEnhancedJournal" ||
+    record?.className === "EnhancedJournal";
+}
+
+function isJournalEntryPageApplication(app) {
+  const document = app?.document ?? app?.object;
+  return document?.documentName === "JournalEntryPage";
+}
+
+function isJournalEntryPageRecord(record) {
+  return typeof record?.documentUuid === "string" &&
+    record.documentUuid.includes(".JournalEntryPage.");
+}
+
+function isInternalJournalPageApplication(app, hasMEJOwner = false) {
+  return isInlineApplicationViewOptions(app?.options) ||
+    isMEJEmbeddedJournalPage(app) ||
+    (hasMEJOwner && isJournalEntryPageApplication(app));
+}
+
+function isInternalJournalPageRecord(record, hasMEJSession = false) {
+  return isInlineApplicationViewOptions(record?.options) ||
+    record?.embeddedJournalPage === true ||
+    (hasMEJSession && isJournalEntryPageRecord(record));
 }
 
 const HandlebarsApplication = HandlebarsApplicationMixin(ApplicationV2);
@@ -1132,7 +1158,8 @@ class TabbedFoundryHost extends HandlebarsApplication {
     if (isKeepNativeApplication(app)) {
       throw new Error("Esta aplicação está configurada para permanecer no workspace nativo do Foundry.");
     }
-    if (isInternalJournalPageApplication(app)) {
+    const hasMEJOwner = [...this._tabbedApps.values()].some(isMonksEnhancedJournalApplication);
+    if (isInternalJournalPageApplication(app, hasMEJOwner)) {
       throw new Error("Uma visualização interna de página de Journal deve permanecer dentro da aplicação que a contém.");
     }
 
@@ -1398,8 +1425,11 @@ class TabbedFoundryHost extends HandlebarsApplication {
     const tree = this._cloneLayoutNode(this._layoutTree);
     if (!tree) return null;
     const records = new Map();
+    const hasMEJOwner =
+      [...this._tabbedApps.values()].some(isMonksEnhancedJournalApplication) ||
+      (this._pendingRestore?.apps ?? []).some(isMonksEnhancedJournalRecord);
     for (const app of this._tabbedApps.values()) {
-      if (isInternalJournalPageApplication(app)) {
+      if (isInternalJournalPageApplication(app, hasMEJOwner)) {
         this._removeLayoutAppId(String(app.id), tree);
         continue;
       }
@@ -1417,7 +1447,7 @@ class TabbedFoundryHost extends HandlebarsApplication {
       });
     }
     for (const record of this._pendingRestore?.apps ?? []) {
-      if (isInternalJournalPageRecord(record)) {
+      if (isInternalJournalPageRecord(record, hasMEJOwner)) {
         this._removeLayoutAppId(String(record.id), tree);
         continue;
       }
@@ -1555,10 +1585,15 @@ class TabbedFoundryHost extends HandlebarsApplication {
       tabGroups: cloneSerializableValue(record.tabGroups) ?? null,
       embeddedJournalPage: record.embeddedJournalPage === true
     }));
-    const inlinePageRecords = savedRecords.filter(isInternalJournalPageRecord);
+    const hasMEJSession = savedRecords.some(isMonksEnhancedJournalRecord);
+    const inlinePageRecords = savedRecords.filter(record =>
+      isInternalJournalPageRecord(record, hasMEJSession)
+    );
     for (const record of inlinePageRecords) this._removeLayoutAppId(record.id, tree);
     this._pendingRestore = {
-      apps: savedRecords.filter(record => !isInternalJournalPageRecord(record))
+      apps: savedRecords.filter(record =>
+        !isInternalJournalPageRecord(record, hasMEJSession)
+      )
     };
     this._renderWorkspace();
     for (const record of [...(this._pendingRestore?.apps ?? [])]) {
@@ -1647,8 +1682,10 @@ class TabbedFoundryHost extends HandlebarsApplication {
       tabGroups: cloneSerializableValue(record.tabGroups) ?? null,
       embeddedJournalPage: record.embeddedJournalPage === true
     }));
+    const hasMEJSession = records.some(isMonksEnhancedJournalRecord);
     const excludedRecords = records.filter(record =>
-      isKeepNativeApplicationRecord(record) || isInternalJournalPageRecord(record)
+      isKeepNativeApplicationRecord(record) ||
+      isInternalJournalPageRecord(record, hasMEJSession)
     );
     for (const record of excludedRecords) this._removeLayoutAppId(record.id, requestedTree);
     if (excludedRecords.length) {
@@ -1895,7 +1932,10 @@ class TabbedFoundryHost extends HandlebarsApplication {
     const pending = this._pendingRestore;
     if (!pending || !(app instanceof ApplicationV2) || app === this) return false;
 
-    if (isInternalJournalPageApplication(app)) {
+    const hasMEJOwner =
+      [...this._tabbedApps.values()].some(isMonksEnhancedJournalApplication) ||
+      (pending.apps ?? []).some(isMonksEnhancedJournalRecord);
+    if (isInternalJournalPageApplication(app, hasMEJOwner)) {
       const documentUuid = getApplicationDocumentUuid(app);
       const obsoleteRecords = pending.apps.filter(record =>
         String(record.id) === String(app.id) ||

@@ -1059,10 +1059,30 @@ class TabbedFoundryHost extends HandlebarsApplication {
       throw new Error("A Sidebar principal do Foundry não pode ser agrupada pelo Tabbed Foundry.");
     }
 
-    if (this._tabbedApps.has(app.id)) {
+    const registeredApplication = this._tabbedApps.get(app.id);
+    if (registeredApplication === app && app.parent === this) {
       const pane = this._findPaneForApp(app.id);
       if (pane) this.activate(app.id, pane.id);
       return app;
+    }
+    if (registeredApplication && registeredApplication !== app) {
+      throw new Error("Já existe outra aplicação com o ID " + app.id + " neste workspace.");
+    }
+    if (registeredApplication === app && app.parent !== this) {
+      // The previous parent may have been changed by Foundry or another host
+      // without releasing this host's registry. Remove only the stale
+      // ownership bookkeeping and keep the saved pane slot for the same ID.
+      const staleListeners = this._childListeners.get(app.id);
+      if (staleListeners) {
+        staleListeners.app.removeEventListener("render", staleListeners.onRender);
+        staleListeners.app.removeEventListener("position", staleListeners.onPosition);
+        staleListeners.app.removeEventListener("close", staleListeners.onClose);
+        this._childListeners.delete(app.id);
+      }
+      this.children?.delete?.(app.id);
+      this._tabbedApps.delete(app.id);
+      this._originalPositions.delete(app.id);
+      this._detachingApps.delete(app.id);
     }
 
     await this.ensureDetachedWindow();
@@ -1455,7 +1475,10 @@ class TabbedFoundryHost extends HandlebarsApplication {
       const previousActivePaneId = this._activePaneId;
       const previousApps = [...this._tabbedApps.values()];
       const previousPositions = new Map(this._originalPositions);
-      const previousParents = new Map(resolved.map(({ app }) => [app, app.parent]));
+      const previousParents = new Map([
+        ...previousApps.map(app => [app, app.parent]),
+        ...resolved.map(({ app }) => [app, app.parent])
+      ]);
       const previousHostLayouts = new Map();
       for (const parent of previousParents.values()) {
         if (parent instanceof TabbedFoundryHost && parent !== this && !previousHostLayouts.has(parent)) {

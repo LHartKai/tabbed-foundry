@@ -32,8 +32,10 @@ function isInlineApplicationViewOptions(options) {
   const windowOptions = options?.window;
   return options?.tag === "div" &&
     options?.mode === "view" &&
-    windowOptions?.frame === false &&
-    windowOptions?.positioned === false;
+    (
+      !windowOptions ||
+      (windowOptions.frame === false && windowOptions.positioned === false)
+    );
 }
 
 function isMEJEmbeddedJournalPage(app) {

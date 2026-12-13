@@ -5,6 +5,8 @@ const vm = require("node:vm");
 
 const sourcePath = path.join(__dirname, "..", "scripts", "tabbed-foundry.js");
 const source = fs.readFileSync(sourcePath, "utf8");
+const combatDockCompatibilityPath = path.join(__dirname, "..", "scripts", "integrations", "combat-tracker-dock.js");
+const combatDockCompatibilitySource = fs.readFileSync(combatDockCompatibilityPath, "utf8");
 const stylesheetPath = path.join(__dirname, "..", "styles", "tabbed-foundry.css");
 const stylesheet = fs.readFileSync(stylesheetPath, "utf8");
 
@@ -218,6 +220,84 @@ async function boot({ libWrapperActive = true, registerThrows = false, role = 4 
   // The wrapper must be registered through libWrapper without replacing the
   // ApplicationV2 prototype method directly.
   const env = await boot();
+
+  // Carousel Combat Tracker constructs a fresh CombatDock whenever a combat
+  // becomes active. Its constructor closes ui.combatDock before assigning the
+  // new instance. The compatibility should reuse a live dock already managed
+  // by Tabbed, update its combat, and leave its tab ownership untouched.
+  env.moduleObjects.set("combat-tracker-dock", { active: true });
+  let combatDockConstructorCalls = 0;
+  class CarouselCombatDock extends env.ApplicationV2 {
+    constructor(combat) {
+      super({ id: "combat-dock" });
+      combatDockConstructorCalls += 1;
+      env.context.ui.combatDock?.close();
+      env.context.ui.combatDock = this;
+      this.combat = combat;
+      this.portraits = [];
+      this._playAnimation = false;
+      this._combatTrackerRefreshed = true;
+      this.removeHooksCalls = 0;
+      this.setHooksCalls = 0;
+      this.dragReorder = null;
+    }
+  }
+
+  env.context.CONFIG.combatTrackerDock = { CombatDock: CarouselCombatDock };
+  const existingDock = new CarouselCombatDock({ id: "combat-before" });
+  existingDock.rendered = true;
+  const dockOwner = { id: "tabbed-host-owner", children: new Map([[existingDock.id, existingDock]]) };
+  existingDock.parent = dockOwner;
+  let destroyedPortraits = 0;
+  existingDock.portraits = [{ destroy() { destroyedPortraits += 1; } }];
+  let destroyedReorder = 0;
+  existingDock.dragReorder = { destroy() { destroyedReorder += 1; } };
+
+  const setupCountBeforeCompatibility = env.hooks.get("setup")?.length ?? 0;
+  vm.runInNewContext(combatDockCompatibilitySource, env.context, {
+    filename: "combat-tracker-dock.js"
+  });
+  const compatibilitySetupHooks = (env.hooks.get("setup") ?? []).slice(setupCountBeforeCompatibility);
+  assert.equal(compatibilitySetupHooks.length, 1,
+    "the Carousel compatibility registers one setup hook");
+  await compatibilitySetupHooks[0]();
+
+  const CompatibleCombatDock = env.context.CONFIG.combatTrackerDock.CombatDock;
+  assert.notEqual(CompatibleCombatDock, CarouselCombatDock,
+    "the compatibility wraps the Carousel class without modifying its source class");
+
+  const replacementCombat = { id: "combat-after" };
+  const reusedDock = new CompatibleCombatDock(replacementCombat);
+  assert.equal(reusedDock, existingDock,
+    "constructing a dock for a new combat returns the already-open singleton");
+  assert.equal(combatDockConstructorCalls, 1,
+    "the original constructor is not invoked for a live singleton");
+  assert.equal(reusedDock.combat, replacementCombat,
+    "the existing dock is rebound to the newly active combat");
+  assert.equal(reusedDock.parent, dockOwner,
+    "the existing dock keeps its original Tabbed parent");
+  assert.equal(dockOwner.children.get(reusedDock.id), existingDock,
+    "the owner's child registry keeps the same dock reference");
+  assert.equal(env.context.ui.combatDock, existingDock,
+    "ui.combatDock continues pointing to the reused instance");
+  assert.equal(destroyedPortraits, 1,
+    "portraits from the previous combat are cleaned before the dock rerenders");
+  assert.equal(destroyedReorder, 1,
+    "the old combat's drag-reorder helper is destroyed before rerender");
+  assert.equal(reusedDock.portraits.length, 0);
+  assert.equal(reusedDock.dragReorder, null);
+  assert.equal(reusedDock._playAnimation, true,
+    "the new combat can play its initial dock animation");
+  assert.equal(reusedDock._combatTrackerRefreshed, false,
+    "the new combat refreshes the native combat tracker");
+
+  // If there is no live singleton to reuse, the wrapped class delegates to
+  // the original constructor so normal first-time creation is unchanged.
+  env.context.ui.combatDock = null;
+  const firstTimeDock = new CompatibleCombatDock({ id: "combat-third" });
+  assert.ok(firstTimeDock instanceof CarouselCombatDock);
+  assert.equal(combatDockConstructorCalls, 2);
+  assert.equal(env.context.ui.combatDock, firstTimeDock);
 
   // Tabbed is a GM-only client workspace feature. Non-GM clients still load
   // the package shell, but never install detach/attach or lifecycle wrappers.

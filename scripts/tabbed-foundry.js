@@ -3050,7 +3050,7 @@ async function openSessionSnapshot(snapshot, sessionName = "") {
     throw new TypeError("O macro não contém uma organização válida do Tabbed Foundry.");
   }
 
-  const instance = await getOrCreateHost();
+  const instance = await getOrCreateHost({ restoreSavedLayout: false });
   await instance.applySessionSnapshot(snapshot);
   ui.notifications?.info(
     "Organização do Tabbed Foundry aplicada: " +
@@ -3059,7 +3059,7 @@ async function openSessionSnapshot(snapshot, sessionName = "") {
   return instance;
 }
 
-async function getOrCreateHost() {
+async function getOrCreateHost({ restoreSavedLayout = true } = {}) {
   // A return-to-workspace operation temporarily attaches the host to the main
   // window. Wait for that transfer before deciding whether it needs detaching.
   if (hostCreation) return hostCreation;
@@ -3078,7 +3078,7 @@ async function getOrCreateHost() {
     host = candidate;
     try {
       await candidate.ensureDetachedWindow();
-      await candidate.restorePersistedLayout();
+      if (restoreSavedLayout) await candidate.restorePersistedLayout();
       return candidate;
     } catch (error) {
       if (host === candidate) host = null;

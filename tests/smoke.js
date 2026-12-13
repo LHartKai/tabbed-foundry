@@ -291,7 +291,7 @@ async function boot({ libWrapperActive = true, registerThrows = false, role = 4 
     "the native dock is not adopted into the Tabbed registry");
   assert.equal(nativeDockRestoreHost._pendingRestore, null,
     "removing the stale CombatDock entry completes the old layout restore");
-  assert.deepEqual(nativeDockRestoreHost._collectLayoutAppIds(), [],
+  assert.equal(nativeDockRestoreHost._collectLayoutAppIds().length, 0,
     "the obsolete CombatDock tab ID is removed from the saved layout tree");
   await nativeDockRestoreHost.close();
 

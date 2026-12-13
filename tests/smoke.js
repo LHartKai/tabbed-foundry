@@ -1444,7 +1444,37 @@ async function boot({ libWrapperActive = true, registerThrows = false, role = 4 
     env.context
   );
   const firstMacroHost = await api.openSession(macroSnapshot, "Sessão de teste");
+
+  // Simulate a legacy JournalEntryPage that was already captured as its own
+  // Tabbed tab by an older build. Reapplying a macro that includes MEJ must
+  // return this page to the existing MEJ owner, without restoring a window
+  // position or leaving it in the Tabbed child registry.
+  const staleMEJPageDocument = {
+    documentName: "JournalEntryPage",
+    id: "stale-mej-page",
+    uuid: "JournalEntry.stale-parent.JournalEntryPage.stale-mej-page"
+  };
+  const staleMEJPage = new env.ApplicationV2({ id: "stale-mej-page-tab" });
+  staleMEJPage.document = staleMEJPageDocument;
+  staleMEJPage.rendered = true;
+  staleMEJPage.parent = firstMacroHost;
+  staleMEJPage.setPosition = () => {
+    throw new Error("An internal Journal page must not be restored as a standalone window");
+  };
+  firstMacroHost._tabbedApps.set(staleMEJPage.id, staleMEJPage);
+  firstMacroHost.children.set(staleMEJPage.id, staleMEJPage);
+  firstMacroHost._originalPositions.set(staleMEJPage.id, {
+    left: 10, top: 10, width: 400, height: 300
+  });
+  firstMacroHost._layoutTree.second.tabs.push(staleMEJPage.id);
+
   const secondMacroHost = await api.openSession(macroSnapshot, "Sessão de teste");
+  assert.equal(existingMEJ.openedDocuments.at(-1), staleMEJPageDocument,
+    "a legacy JournalEntryPage is routed back through the owning MEJ.open(document)");
+  assert.equal(firstMacroHost._tabbedApps.has(staleMEJPage.id), false,
+    "the legacy JournalEntryPage is removed from Tabbed after MEJ accepts it");
+  assert.equal(firstMacroHost.children.has(staleMEJPage.id), false,
+    "the Tabbed host no longer owns the legacy JournalEntryPage");
   const firstMacroChild = [...firstMacroHost._tabbedApps.values()][0];
   const secondMacroChild = [...secondMacroHost._tabbedApps.values()][0];
 

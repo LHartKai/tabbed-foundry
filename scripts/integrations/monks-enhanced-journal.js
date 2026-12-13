@@ -16,6 +16,7 @@ const integrationStatus = {
   applied: {
     fixType: false,
     pageRenderPromise: false,
+    pageOnRenderPromise: false,
     duplicateTabsOrder: false,
     navigationPromise: false,
     subsheetRenderLifecycle: false,
@@ -110,6 +111,73 @@ function patchEnhancedJournalSheetRender(mej) {
   Object.defineProperty(patchedRender, "original", { value: prototype.render });
   prototype.render = patchedRender;
   return true;
+}
+
+function patchEnhancedJournalSheetOnRender(mej) {
+  const prototype = findEnhancedJournalSheetPrototype(mej);
+  if (!prototype || typeof prototype._onRender !== "function") return false;
+  if (prototype._onRender[PATCH_MARKER]) return true;
+
+  const parentOnRender = Object.getPrototypeOf(prototype)?._onRender;
+  if (typeof parentOnRender !== "function") return false;
+
+  // MEJ 14.02's EnhancedJournalSheet._onRender calls super._onRender()
+  // without awaiting it, then immediately activates page listeners and runs
+  // subRender(). JournalEntrySheet._renderPageViews awaits this page lifecycle;
+  // the missing await can therefore let a page view finish before Foundry has
+  // completed its own render hooks. Reproduce MEJ's method with the same
+  // behavior, but await the inherited ApplicationV2/DocumentSheet lifecycle.
+  const patchedOnRender = async function (context, options) {
+    await parentOnRender.call(this, context, options);
+
+    if (!this.enhancedjournal) {
+      $(this.trueElement)
+        .attr("entity-type", this.document.type)
+        .attr("entity-id", this.document.id)
+        .attr("entity-uuid", this.document.uuid)
+        .removeClass("dnd5e2 dnd5e2-journal");
+
+      if (setting("background-image") !== "none") {
+        $(this.trueElement).attr("background-image", setting("background-image"));
+      } else {
+        $(this.trueElement).removeAttr("background-image");
+      }
+
+      if (setting("sidebar-image") !== "none") {
+        $(this.trueElement).attr("sidebar-image", setting("sidebar-image"));
+      } else {
+        $(this.trueElement).removeAttr("sidebar-image");
+      }
+
+      if (!this._backgroundsound?.playing) {
+        const sound = this.document.getFlag("monks-enhanced-journal", "sound");
+        if (sound?.audiofile && sound?.autoplay) {
+          this._playSound(sound).then(soundfile => {
+            this._backgroundsound = soundfile;
+          });
+        }
+
+        this._soundHook = Hooks.on(
+          game.modules.get("monks-sound-enhancements")?.active
+            ? "globalSoundEffectVolumeChanged"
+            : "globalInterfaceVolumeChanged",
+          volume => {
+            this._backgroundsound.volume = volume * getVolume();
+          }
+        );
+      }
+
+      this.constructor.updateStyle.call(this);
+    }
+
+    await this.activateListeners(this.trueElement);
+    await this.subRender(context, options);
+  };
+
+  Object.defineProperty(patchedOnRender, PATCH_MARKER, { value: true });
+  Object.defineProperty(patchedOnRender, "original", { value: prototype._onRender });
+  prototype._onRender = patchedOnRender;
+  return prototype._onRender === patchedOnRender;
 }
 
 function patchRemoveDuplicateTabsForInstance(instance) {
@@ -364,6 +432,7 @@ Hooks.once("setup", () => {
 
   integrationStatus.applied.fixType = patchFixType(mej);
   integrationStatus.applied.pageRenderPromise = patchEnhancedJournalSheetRender(mej);
+  integrationStatus.applied.pageOnRenderPromise = patchEnhancedJournalSheetOnRender(mej);
   integrationStatus.applyDuplicateTabsOrder = instance => patchRemoveDuplicateTabsForInstance(instance);
   integrationStatus.applyNavigationPromise = instance => patchEnhancedJournalOpen(instance);
   integrationStatus.applySubsheetRenderLifecycle = instance =>

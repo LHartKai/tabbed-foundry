@@ -1120,6 +1120,60 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
   assert.equal(host._tabbedApps.has(preRenderedJournalSheet.id), false,
     "the pre-rendered MEJ page is not duplicated as another Tabbed tab");
 
+  // Foundry's JournalEntrySheet.getPageSheet() creates inline page-view
+  // applications with tag=div, mode=view, and an unframed/unpositioned
+  // window. Their native render must create sheet.element so the parent
+  // JournalEntrySheet._renderPageView() can remove its class and append it to
+  // the journal page container. They are not document navigation requests.
+  const inlineViewParent = {
+    documentName: "JournalEntry",
+    id: "inline-view-parent",
+    uuid: "JournalEntry.inline-view-parent"
+  };
+  enhancedJournal.document = inlineViewParent;
+  firstDocument.dispatch("click", enhancedJournalTarget, [enhancedJournalTarget, enhancedJournal.element]);
+  const inlineViewDocument = {
+    documentName: "JournalEntryPage",
+    id: "inline-view-page",
+    uuid: "JournalEntry.inline-view-parent.JournalEntryPage.inline-view-page",
+    parent: inlineViewParent
+  };
+  class InlineJournalPageView extends ApplicationV2 {}
+  const inlinePageView = new InlineJournalPageView();
+  inlinePageView.id = "inline-view-page-application";
+  inlinePageView.document = inlineViewDocument;
+  inlinePageView.options = {
+    id: "inline-view-page-application",
+    tag: "div",
+    mode: "view",
+    window: { frame: false, positioned: false }
+  };
+  inlinePageView.element = undefined;
+  const previousMEJNavigationCount = enhancedJournal.openedDocuments.length;
+  let inlinePageNativeRenderCalls = 0;
+  const inlinePageRenderResult = await renderRegistration.fn.call(
+    inlinePageView,
+    async function () {
+      inlinePageNativeRenderCalls += 1;
+      this.element = makeElement(doc);
+      this.rendered = true;
+      return this;
+    },
+    { force: true }
+  );
+  assert.equal(inlinePageNativeRenderCalls, 1,
+    "inline Journal page views use Foundry's native renderer");
+  assert.equal(inlinePageRenderResult, inlinePageView,
+    "the inline page view render resolves to the page-sheet instance");
+  assert.ok(inlinePageView.element,
+    "the native inline render creates the element required by _renderPageView()");
+  assert.equal(inlinePageView.parent, null,
+    "an inline page view is not adopted as a separate Tabbed application");
+  assert.equal(host._tabbedApps.has(inlinePageView.id), false,
+    "an inline page view does not create a separate Tabbed tab");
+  assert.equal(enhancedJournal.openedDocuments.length, previousMEJNavigationCount,
+    "rendering an inline page view does not trigger MEJ.open() navigation");
+
   // A create flow can cross an intermediate DialogV2 and then construct its
   // JournalEntry sheet in a separate, not-yet-registered Document. Preserve
   // the front dialog's full origin chain and return the entry to MEJ.

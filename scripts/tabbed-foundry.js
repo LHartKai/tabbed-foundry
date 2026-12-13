@@ -3021,7 +3021,7 @@ async function openSessionSnapshot(snapshot, sessionName = "") {
   return instance;
 }
 
-async function getOrCreateHost() {async function getOrCreateHost() {
+async function getOrCreateHost() {
   // A return-to-workspace operation temporarily attaches the host to the main
   // window. Wait for that transfer before deciding whether it needs detaching.
   if (hostCreation) return hostCreation;

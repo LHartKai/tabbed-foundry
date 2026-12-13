@@ -221,10 +221,9 @@ async function boot({ libWrapperActive = true, registerThrows = false, role = 4 
   // ApplicationV2 prototype method directly.
   const env = await boot();
 
-  // Carousel Combat Tracker constructs a fresh CombatDock whenever a combat
-  // becomes active. Its constructor closes ui.combatDock before assigning the
-  // new instance. The compatibility should reuse a live dock already managed
-  // by Tabbed, update its combat, and leave its tab ownership untouched.
+  // Carousel's CombatDock is a floating HUD/window owned by the Carousel.
+  // Tabbed must keep it out of its workspace and leave its singleton lifecycle
+  // untouched: the Carousel closes/recreates it when the active combat changes.
   env.moduleObjects.set("combat-tracker-dock", { active: true });
   let combatDockConstructorCalls = 0;
   class CarouselCombatDock extends env.ApplicationV2 {
@@ -234,24 +233,9 @@ async function boot({ libWrapperActive = true, registerThrows = false, role = 4 
       env.context.ui.combatDock?.close();
       env.context.ui.combatDock = this;
       this.combat = combat;
-      this.portraits = [];
-      this._playAnimation = false;
-      this._combatTrackerRefreshed = true;
-      this.removeHooksCalls = 0;
-      this.setHooksCalls = 0;
-      this.dragReorder = null;
     }
   }
-
   env.context.CONFIG.combatTrackerDock = { CombatDock: CarouselCombatDock };
-  const existingDock = new CarouselCombatDock({ id: "combat-before" });
-  existingDock.rendered = true;
-  const dockOwner = { id: "tabbed-host-owner", children: new Map([[existingDock.id, existingDock]]) };
-  existingDock.parent = dockOwner;
-  let destroyedPortraits = 0;
-  existingDock.portraits = [{ destroy() { destroyedPortraits += 1; } }];
-  let destroyedReorder = 0;
-  existingDock.dragReorder = { destroy() { destroyedReorder += 1; } };
 
   const setupCountBeforeCompatibility = env.hooks.get("setup")?.length ?? 0;
   vm.runInNewContext(combatDockCompatibilitySource, env.context, {
@@ -262,42 +246,75 @@ async function boot({ libWrapperActive = true, registerThrows = false, role = 4 
     "the Carousel compatibility registers one setup hook");
   await compatibilitySetupHooks[0]();
 
-  const CompatibleCombatDock = env.context.CONFIG.combatTrackerDock.CombatDock;
-  assert.notEqual(CompatibleCombatDock, CarouselCombatDock,
-    "the compatibility wraps the Carousel class without modifying its source class");
-
-  const replacementCombat = { id: "combat-after" };
-  const reusedDock = new CompatibleCombatDock(replacementCombat);
-  assert.equal(reusedDock, existingDock,
-    "constructing a dock for a new combat returns the already-open singleton");
+  assert.equal(env.context.CONFIG.combatTrackerDock.CombatDock, CarouselCombatDock,
+    "the Carousel's original CombatDock constructor remains untouched");
+  const firstDock = new CarouselCombatDock({ id: "combat-one" });
   assert.equal(combatDockConstructorCalls, 1,
-    "the original constructor is not invoked for a live singleton");
-  assert.equal(reusedDock.combat, replacementCombat,
-    "the existing dock is rebound to the newly active combat");
-  assert.equal(reusedDock.parent, dockOwner,
-    "the existing dock keeps its original Tabbed parent");
-  assert.equal(dockOwner.children.get(reusedDock.id), existingDock,
-    "the owner's child registry keeps the same dock reference");
-  assert.equal(env.context.ui.combatDock, existingDock,
-    "ui.combatDock continues pointing to the reused instance");
-  assert.equal(destroyedPortraits, 1,
-    "portraits from the previous combat are cleaned before the dock rerenders");
-  assert.equal(destroyedReorder, 1,
-    "the old combat's drag-reorder helper is destroyed before rerender");
-  assert.equal(reusedDock.portraits.length, 0);
-  assert.equal(reusedDock.dragReorder, null);
-  assert.equal(reusedDock._playAnimation, true,
-    "the new combat can play its initial dock animation");
-  assert.equal(reusedDock._combatTrackerRefreshed, false,
-    "the new combat refreshes the native combat tracker");
+    "the Carousel remains responsible for creating its own dock instances");
+  const keepNative = env.context.game[Symbol.for("tabbed-foundry.is-keep-native-application")];
+  assert.equal(typeof keepNative, "function",
+    "Tabbed exposes a shared predicate for explicitly native ApplicationV2 classes");
+  assert.equal(keepNative(firstDock), true,
+    "the Carousel CombatDock class is registered to remain outside Tabbed");
+  assert.equal(keepNative(new env.ApplicationV2()), false,
+    "the exclusion does not affect unrelated ApplicationV2 applications");
 
-  // If there is no live singleton to reuse, the wrapped class delegates to
-  // the original constructor so normal first-time creation is unchanged.
-  env.context.ui.combatDock = null;
-  const firstTimeDock = new CompatibleCombatDock({ id: "combat-third" });
-  assert.ok(firstTimeDock instanceof CarouselCombatDock);
-  assert.equal(combatDockConstructorCalls, 2);
-  assert.equal(env.context.ui.combatDock, firstTimeDock);
+  // The native app is not adopted, even if a saved layout from an older
+  // version still contains its tab.
+  const nativeDockRestoreHost = vm.runInNewContext(
+    "new TabbedFoundryHost({}, { persistLayout: false })",
+    env.context
+  );
+  nativeDockRestoreHost.rendered = true;
+  nativeDockRestoreHost._renderWorkspace = () => {};
+  nativeDockRestoreHost._scheduleLayout = () => {};
+  nativeDockRestoreHost.persistLayout = () => Promise.resolve();
+  nativeDockRestoreHost._pendingRestore = {
+    apps: [{
+      id: "combat-dock",
+      className: "CarouselCombatDock",
+      configId: null,
+      title: "Combat Dock",
+      identity: {}
+    }]
+  };
+  nativeDockRestoreHost._layoutTree = {
+    type: "pane",
+    id: "native-dock-stale-pane",
+    tabs: ["combat-dock"],
+    activeId: "combat-dock"
+  };
+  nativeDockRestoreHost._activePaneId = "native-dock-stale-pane";
+  assert.equal(await nativeDockRestoreHost.restorePendingApplication(firstDock), false,
+    "an old saved CombatDock tab is discarded instead of being restored");
+  assert.equal(nativeDockRestoreHost._tabbedApps.has("combat-dock"), false,
+    "the native dock is not adopted into the Tabbed registry");
+  assert.equal(nativeDockRestoreHost._pendingRestore, null,
+    "removing the stale CombatDock entry completes the old layout restore");
+  assert.deepEqual(nativeDockRestoreHost._collectLayoutAppIds(), [],
+    "the obsolete CombatDock tab ID is removed from the saved layout tree");
+  await nativeDockRestoreHost.close();
+
+  // Calling the native detach path for CombatDock must never trigger
+  // Tabbed's automatic capture.
+  const detachWrapper = env.registrations.find(entry =>
+    entry.target === "foundry.applications.api.ApplicationV2.prototype.detachWindow"
+  );
+  assert.ok(detachWrapper, "the core detach interceptor is registered");
+  let nativeDetachCalls = 0;
+  const nativeDetachResult = await detachWrapper.fn.call(
+    firstDock,
+    async options => {
+      nativeDetachCalls += 1;
+      return { native: true, options };
+    },
+    { fromCarousel: true }
+  );
+  assert.equal(nativeDetachCalls, 1,
+    "the registered native dock delegates its detach to Foundry");
+  assert.deepEqual(nativeDetachResult, { native: true, options: { fromCarousel: true } });
+  assert.equal(combatDockConstructorCalls, 1,
+    "Tabbed does not replace or proxy Carousel's constructor");
 
   // Tabbed is a GM-only client workspace feature. Non-GM clients still load
   // the package shell, but never install detach/attach or lifecycle wrappers.
@@ -1106,10 +1123,11 @@ async function boot({ libWrapperActive = true, registerThrows = false, role = 4 
   assert.match(source, /_enqueueTransition\(operation\)/, "state transitions are serialized");
   assert.match(source, /async _replaceClosingApplication\(previousApp, app, options = \{\}\)/,
     "a closing application can be replaced by a same-ID instance without changing its pane");
-  assert.match(source, /activeHost\.replaceClosingApplication\(app\)/,
-    "the replacement is detected from Foundry's generic ApplicationV2 render lifecycle");
-  assert.match(source, /previousInstanceIsClosing/,
-    "same-ID replacement is allowed only when the currently-owned instance is already closing");
+  assert.match(source, /isKeepNativeApplication\(app\)/,
+    "registered native application classes are excluded from Tabbed adoption");
+  assert.match(source, /application-registered-to-remain-native/,
+    "registered native applications use Foundry's native detach implementation");
+
   assert.match(source, /if \(this\._tabbedApps\.get\(app\.id\) !== app\) return;/,
     "late close callbacks cannot release a newer instance with the same ID");
   assert.match(source, /await existingHost\._transitionQueue/, "new captures wait for an active return transition");

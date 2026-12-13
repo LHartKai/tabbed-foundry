@@ -629,6 +629,7 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
   class FilePicker extends ApplicationV2 {}
   const filePicker = new FilePicker();
   filePicker.id = "file-picker";
+  filePicker.rendered = true; // It may already be open in Foundry's main workspace.
   filePicker.element = makeElement(doc);
   const filePickerResult = await renderRegistration.fn.call(filePicker, nativeRender, { force: true });
   assert.equal(filePickerResult, filePicker);
@@ -1080,6 +1081,44 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
     "a matching MEJ JournalEntry remains internal even if pageId is not rewritten");
   assert.equal(host._tabbedApps.has(existingJournalPageSheet.id), false,
     "a page belonging to an already-open MEJ JournalEntry is not duplicated as a Tabbed tab");
+
+  // A JournalEntryPage sheet can already have been rendered as a standalone
+  // application before MEJ claims it. Its previous rendered state must not
+  // bypass MEJ's open() contract or send the page back to Foundry's workspace.
+  firstDocument.dispatch("click", enhancedJournalTarget, [enhancedJournalTarget, enhancedJournal.element]);
+  const preRenderedJournalEntity = {
+    documentName: "JournalEntry",
+    id: "pre-rendered-entry",
+    uuid: "JournalEntry.pre-rendered-entry"
+  };
+  const preRenderedJournalPage = {
+    documentName: "JournalEntryPage",
+    id: "pre-rendered-page",
+    uuid: "JournalEntry.pre-rendered-entry.JournalEntryPage.pre-rendered-page",
+    parent: preRenderedJournalEntity
+  };
+  const preRenderedJournalSheet = new NewlyCreatedJournalEntrySheet();
+  preRenderedJournalSheet.id = "pre-rendered-journal-page-sheet";
+  preRenderedJournalSheet.document = preRenderedJournalPage;
+  preRenderedJournalSheet.rendered = true;
+  preRenderedJournalSheet.element = makeElement(doc);
+  let preRenderedSheetNativeCalls = 0;
+  const preRenderedSheetResult = await renderRegistration.fn.call(
+    preRenderedJournalSheet,
+    async function () {
+      preRenderedSheetNativeCalls += 1;
+      return this;
+    },
+    { force: true }
+  );
+  assert.equal(preRenderedSheetResult, enhancedJournal,
+    "an already-rendered JournalEntryPage is still routed through its MEJ owner");
+  assert.equal(enhancedJournal.openedDocuments.at(-1).document, preRenderedJournalPage,
+    "MEJ receives the previously rendered page as its navigation target");
+  assert.equal(preRenderedSheetNativeCalls, 0,
+    "the pre-rendered sheet does not escape to the main Foundry workspace");
+  assert.equal(host._tabbedApps.has(preRenderedJournalSheet.id), false,
+    "the pre-rendered MEJ page is not duplicated as another Tabbed tab");
 
   // A create flow can cross an intermediate DialogV2 and then construct its
   // JournalEntry sheet in a separate, not-yet-registered Document. Preserve

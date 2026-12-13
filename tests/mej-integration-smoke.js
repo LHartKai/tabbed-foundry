@@ -32,15 +32,27 @@ async function boot({
     }
   }
 
+  const pageLifecycle = [];
   class SheetBase {
     render(options) {
       return Promise.resolve({ renderer: "parent", options });
+    }
+    async _onRender(_context, options) {
+      pageLifecycle.push("parent-start");
+      if (options?.parentGate) await options.parentGate;
+      pageLifecycle.push("parent-end");
     }
   }
   class EnhancedJournalSheet extends SheetBase {
     render() {
       // The broken 14.02 implementation forgot to return its inner Promise.
       this.originalRenderWasCalled = true;
+    }
+    async _onRender(context, options) {
+      // Reproduce the actual MEJ 14.02 bug: super is started but not awaited.
+      super._onRender(context, options);
+      await this.activateListeners(this.trueElement);
+      await this.subRender(context, options);
     }
   }
   class PersonSheet extends EnhancedJournalSheet {
@@ -111,7 +123,8 @@ async function boot({
 
   return {
     context, game, hooks, registrations, modules, mej, originalFixType,
-    ApplicationV2, EnhancedJournalSheet, PersonSheet, originalFixTypeCalls
+    ApplicationV2, EnhancedJournalSheet, PersonSheet, originalFixTypeCalls,
+    pageLifecycle
   };
 }
 
@@ -128,6 +141,7 @@ async function boot({
       duplicateTabsOrder: true,
       navigationPromise: true,
       subsheetRenderLifecycle: true,
+      pageOnRenderPromise: true,
       pageStyles: true
     }
   );
@@ -168,6 +182,23 @@ async function boot({
   // The MEJ page-sheet renderer now returns the inner render Promise.
   const personSheet = new env.PersonSheet();
   personSheet.enhancedjournal = { render: options => Promise.resolve({ renderer: "enhanced-journal", options }) };
+  personSheet.trueElement = {};
+  personSheet.activateListeners = async () => pageLifecycle.push("listeners");
+  personSheet.subRender = async () => pageLifecycle.push("subrender");
+
+  let finishPageParentRender;
+  const pageParentGate = new Promise(resolve => {
+    finishPageParentRender = resolve;
+  });
+  const pageOnRender = personSheet._onRender({}, { parentGate: pageParentGate });
+  await Promise.resolve();
+  assert.deepEqual(pageLifecycle, ["parent-start"],
+    "the page sheet does not activate its body before Foundry's parent lifecycle finishes");
+  finishPageParentRender();
+  await pageOnRender;
+  assert.deepEqual(pageLifecycle, ["parent-start", "parent-end", "listeners", "subrender"],
+    "MEJ page listeners and subRender run after the inherited Foundry page render completes");
+
   const renderResult = personSheet.render({ force: false });
   assert.equal(typeof renderResult?.then, "function");
   const rendered = await renderResult;

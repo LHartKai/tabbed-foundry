@@ -516,18 +516,11 @@ function findSessionApplicationSource(record) {
   const apps = getOpenApplications().filter(app =>
     app instanceof ApplicationV2 && app.constructor?.name === record.className
   );
+  const identity = getRecordIdentity(record);
 
-  const isTabbedOwned = app =>
-    app.parent instanceof TabbedFoundryHost ||
-    [...tabbedHosts].some(instance => instance._tabbedApps?.get(app.id) === app);
-  const tabbedMatches = apps.filter(isTabbedOwned);
-  if (tabbedMatches.length === 1) return tabbedMatches[0];
-  if (tabbedMatches.length > 1) {
-    const identityMatches = tabbedMatches.filter(app =>
-      applicationMatchesIdentity(app, getRecordIdentity(record))
-    );
-    return identityMatches.length === 1 ? identityMatches[0] : null;
-  }
+  const matchesRecord = app =>
+    applicationMatchesIdentity(app, identity) ||
+    (!record.documentUuid && String(app.id) === String(record.id));
 
   if (record.documentUuid) {
     const documentMatches = apps.filter(app =>
@@ -537,8 +530,16 @@ function findSessionApplicationSource(record) {
     if (documentMatches.length > 1) return null;
   }
 
+  const isTabbedOwned = app =>
+    app.parent instanceof TabbedFoundryHost ||
+    [...tabbedHosts].some(instance => instance._tabbedApps?.get(app.id) === app);
+  const tabbedMatches = apps.filter(isTabbedOwned);
+  const tabbedIdentityMatches = tabbedMatches.filter(matchesRecord);
+  if (tabbedIdentityMatches.length === 1) return tabbedIdentityMatches[0];
+  if (tabbedIdentityMatches.length > 1) return null;
+
   const identityMatches = apps.filter(app =>
-    applicationMatchesIdentity(app, getRecordIdentity(record))
+    applicationMatchesIdentity(app, identity)
   );
   const tabName = record.tabName || getSidebarTabName(record);
   if (tabName) {

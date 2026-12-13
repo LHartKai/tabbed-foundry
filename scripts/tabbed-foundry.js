@@ -27,6 +27,32 @@ function isKeepNativeApplicationRecord(record) {
     )
   );
 }
+
+function isInlineApplicationViewOptions(options) {
+  const windowOptions = options?.window;
+  return options?.tag === "div" &&
+    options?.mode === "view" &&
+    windowOptions?.frame === false &&
+    windowOptions?.positioned === false;
+}
+
+function isMEJEmbeddedJournalPage(app) {
+  const document = app?.document ?? app?.object;
+  const owner = app?.enhancedjournal;
+  return document?.documentName === "JournalEntryPage" &&
+    owner &&
+    typeof owner.open === "function" &&
+    typeof owner.renderSubSheet === "function";
+}
+
+function isInternalJournalPageApplication(app) {
+  return isInlineApplicationViewOptions(app?.options) || isMEJEmbeddedJournalPage(app);
+}
+
+function isInternalJournalPageRecord(record) {
+  return isInlineApplicationViewOptions(record?.options) || record?.embeddedJournalPage === true;
+}
+
 const HandlebarsApplication = HandlebarsApplicationMixin(ApplicationV2);
 
 let host = null;
@@ -1091,7 +1117,7 @@ class TabbedFoundryHost extends HandlebarsApplication {
     });
   }
 
-  async _adoptApplication(app, options = {}, { preserveLayout = false, focusHost = true } = {}) {
+  async _adoptApplication(app, options = {}, { preserveLayout = false } = {}) {
     if (!(app instanceof ApplicationV2) || app === this) {
       throw new TypeError("Tabbed Foundry só pode agrupar instâncias ApplicationV2.");
     }
@@ -1103,6 +1129,9 @@ class TabbedFoundryHost extends HandlebarsApplication {
     }
     if (isKeepNativeApplication(app)) {
       throw new Error("Esta aplicação está configurada para permanecer no workspace nativo do Foundry.");
+    }
+    if (isInternalJournalPageApplication(app)) {
+      throw new Error("Uma visualização interna de página de Journal deve permanecer dentro da aplicação que a contém.");
     }
 
     const registeredApplication = this._tabbedApps.get(app.id);
@@ -1200,7 +1229,7 @@ class TabbedFoundryHost extends HandlebarsApplication {
       this._renderWorkspace();
       this._scheduleLayout();
       if (!this._restoringLayout) this.persistLayout();
-      if (focusHost) this.bringToFront();
+      this.bringToFront();
       return app;
     } catch (error) {
       this.release(app.id);
@@ -1368,6 +1397,10 @@ class TabbedFoundryHost extends HandlebarsApplication {
     if (!tree) return null;
     const records = new Map();
     for (const app of this._tabbedApps.values()) {
+      if (isInternalJournalPageApplication(app)) {
+        this._removeLayoutAppId(String(app.id), tree);
+        continue;
+      }
       records.set(String(app.id), {
         id: String(app.id),
         className: app.constructor?.name ?? "",
@@ -1377,10 +1410,15 @@ class TabbedFoundryHost extends HandlebarsApplication {
         identity: getApplicationIdentity(app),
         options: getSerializableApplicationOptions(app),
         tabName: typeof app.tabName === "string" ? app.tabName : null,
-        tabGroups: cloneSerializableValue(app.tabGroups) ?? null
+        tabGroups: cloneSerializableValue(app.tabGroups) ?? null,
+        embeddedJournalPage: isMEJEmbeddedJournalPage(app)
       });
     }
     for (const record of this._pendingRestore?.apps ?? []) {
+      if (isInternalJournalPageRecord(record)) {
+        this._removeLayoutAppId(String(record.id), tree);
+        continue;
+      }
       if (!records.has(record.id)) records.set(record.id, record);
     }
     return {
@@ -1503,18 +1541,22 @@ class TabbedFoundryHost extends HandlebarsApplication {
     this._activePaneId = snapshot.activePaneId || this._firstPane()?.id || tree.id;
     this._paneSequence = Math.max(this._paneSequence, ...this._collectLayoutIds(tree, "tabbed-pane-"));
     this._splitSequence = Math.max(this._splitSequence, ...this._collectLayoutIds(tree, "tabbed-split-"));
+    const savedRecords = snapshot.apps.filter(record => record && record.id).map(record => ({
+      id: String(record.id),
+      className: String(record.className ?? ""),
+      configId: record.configId == null ? null : String(record.configId),
+      title: String(record.title ?? ""),
+      documentUuid: record.documentUuid == null ? null : String(record.documentUuid),
+      identity: getRecordIdentity(record),
+      options: cloneSerializableValue(record.options ?? {}) ?? {},
+      tabName: record.tabName == null ? null : String(record.tabName),
+      tabGroups: cloneSerializableValue(record.tabGroups) ?? null,
+      embeddedJournalPage: record.embeddedJournalPage === true
+    }));
+    const inlinePageRecords = savedRecords.filter(isInternalJournalPageRecord);
+    for (const record of inlinePageRecords) this._removeLayoutAppId(record.id, tree);
     this._pendingRestore = {
-      apps: snapshot.apps.filter(record => record && record.id).map(record => ({
-        id: String(record.id),
-        className: String(record.className ?? ""),
-        configId: record.configId == null ? null : String(record.configId),
-        title: String(record.title ?? ""),
-        documentUuid: record.documentUuid == null ? null : String(record.documentUuid),
-        identity: getRecordIdentity(record),
-        options: cloneSerializableValue(record.options ?? {}) ?? {},
-        tabName: record.tabName == null ? null : String(record.tabName),
-        tabGroups: cloneSerializableValue(record.tabGroups) ?? null
-      }))
+      apps: savedRecords.filter(record => !isInternalJournalPageRecord(record))
     };
     this._renderWorkspace();
     for (const record of [...(this._pendingRestore?.apps ?? [])]) {
@@ -1600,9 +1642,12 @@ class TabbedFoundryHost extends HandlebarsApplication {
       identity: getRecordIdentity(record),
       options: cloneSerializableValue(record.options ?? {}) ?? {},
       tabName: record.tabName == null ? null : String(record.tabName),
-      tabGroups: cloneSerializableValue(record.tabGroups) ?? null
+      tabGroups: cloneSerializableValue(record.tabGroups) ?? null,
+      embeddedJournalPage: record.embeddedJournalPage === true
     }));
-    const excludedRecords = records.filter(isKeepNativeApplicationRecord);
+    const excludedRecords = records.filter(record =>
+      isKeepNativeApplicationRecord(record) || isInternalJournalPageRecord(record)
+    );
     for (const record of excludedRecords) this._removeLayoutAppId(record.id, requestedTree);
     if (excludedRecords.length) {
       const excludedIds = new Set(excludedRecords.map(record => record.id));
@@ -1673,7 +1718,7 @@ class TabbedFoundryHost extends HandlebarsApplication {
           this.release(app.id, { restorePosition: true, closeWhenEmpty: false });
         }
 
-        const mappedTree = this._cloneLayoutNode(snapshot.tree);
+        const mappedTree = requestedTree;
         for (const { record, app } of resolved) {
           if (record.id !== String(app.id)) {
             this._replaceLayoutAppId(record.id, String(app.id), mappedTree);
@@ -1696,9 +1741,7 @@ class TabbedFoundryHost extends HandlebarsApplication {
           }
 
           if (this._tabbedApps.get(app.id) !== app || app.parent !== this) {
-            // The preset is restored as one batch. Defer host focus until every
-            // saved application has been adopted and the final layout is rendered.
-            await this._adoptApplication(app, {}, { preserveLayout: true, focusHost: false });
+            await this._adoptApplication(app, {}, { preserveLayout: true });
           }
 
           for (const [group, tab] of Object.entries(record.tabGroups ?? {})) {
@@ -1849,6 +1892,26 @@ class TabbedFoundryHost extends HandlebarsApplication {
   async _restorePendingApplication(app) {
     const pending = this._pendingRestore;
     if (!pending || !(app instanceof ApplicationV2) || app === this) return false;
+
+    if (isInternalJournalPageApplication(app)) {
+      const documentUuid = getApplicationDocumentUuid(app);
+      const obsoleteRecords = pending.apps.filter(record =>
+        String(record.id) === String(app.id) ||
+        (documentUuid && record.documentUuid === documentUuid)
+      );
+      for (const record of obsoleteRecords) this._removeLayoutAppId(record.id);
+      if (obsoleteRecords.length) {
+        const obsoleteSet = new Set(obsoleteRecords);
+        pending.apps = pending.apps.filter(record => !obsoleteSet.has(record));
+        this._renderWorkspace();
+        if (pending.apps.length === 0) {
+          this._pendingRestore = null;
+          this._restoringLayout = false;
+          await this.persistLayout();
+        }
+      }
+      return false;
+    }
 
     // Registered native HUDs/windows never become Tabbed children. If an
     // earlier layout snapshot contained one, discard that stale record so its

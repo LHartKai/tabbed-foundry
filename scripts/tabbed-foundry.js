@@ -1,7 +1,6 @@
 const MODULE_ID = "tabbed-foundry";
 const SETTING_AUTO_GROUP = "autoGrouping";
 const SETTING_LAYOUT_STATE = "layoutState";
-const APPLICATION_REPLACEMENT_GRACE_MS = 1500;
 
 const { ApplicationV2, HandlebarsApplicationMixin } = foundry.applications.api;
 const HandlebarsApplication = HandlebarsApplicationMixin(ApplicationV2);
@@ -698,7 +697,6 @@ class TabbedFoundryHost extends HandlebarsApplication {
     this._transitionQueue = Promise.resolve();
     this._detachingHostPromise = null;
     this._closingTabApplications = new Map();
-    this._pendingApplicationReplacements = new Map();
     this._sessionClosing = false;
     this._hostClosePromise = null;
     this._persistQueue = Promise.resolve();
@@ -795,10 +793,6 @@ class TabbedFoundryHost extends HandlebarsApplication {
       this._originalPositions.clear();
       this._detachingApps.clear();
       this._closingTabApplications.clear();
-      for (const pending of this._pendingApplicationReplacements.values()) {
-        clearTimeout(pending.timer);
-      }
-      this._pendingApplicationReplacements.clear();
       this._pendingRestore = null;
       this._pendingApplicationRestores = new WeakMap();
       this._paneContentElements.clear();
@@ -1054,53 +1048,19 @@ class TabbedFoundryHost extends HandlebarsApplication {
     return this._enqueueTransition(() => this._adoptApplication(app, options));
   }
 
-  _deferClosingApplicationRelease(app) {
-    const appId = String(app?.id ?? "");
-    if (!appId || this._tabbedApps.get(appId) !== app) return false;
-
-    const previous = this._pendingApplicationReplacements.get(appId);
-    if (previous?.app === app) return true;
-    if (previous) clearTimeout(previous.timer);
-
-    const timer = setTimeout(() => {
-      this._enqueueTransition(() => {
-        const pending = this._pendingApplicationReplacements.get(appId);
-        if (pending?.app !== app) return false;
-        this._pendingApplicationReplacements.delete(appId);
-        if (this._tabbedApps.get(appId) === app) {
-          this.release(appId);
-        }
-        return true;
-      }).catch(error => {
-        console.warn("[" + MODULE_ID + "] Não foi possível limpar uma aba cuja aplicação foi encerrada.", error);
-      });
-    }, APPLICATION_REPLACEMENT_GRACE_MS);
-
-    this._pendingApplicationReplacements.set(appId, { app, timer });
-    return true;
-  }
-
   replaceClosingApplication(app) {
     if (!(app instanceof ApplicationV2) || app === this) return Promise.resolve(false);
     const appId = String(app.id);
-    const pending = this._pendingApplicationReplacements.get(appId);
-    const previousApp = pending?.app ?? this._tabbedApps.get(appId);
+    const previousApp = this._tabbedApps.get(appId);
     if (
       !previousApp ||
       previousApp === app ||
-      this._tabbedApps.get(appId) !== previousApp ||
       previousApp.constructor !== app.constructor ||
       (previousApp._closed !== true && previousApp.rendered !== false)
     ) return Promise.resolve(false);
 
     return this._enqueueTransition(async () => {
-      const latestPending = this._pendingApplicationReplacements.get(appId);
-      if (latestPending && latestPending.app !== previousApp) return false;
       if (this._tabbedApps.get(appId) !== previousApp) return false;
-      if (latestPending) {
-        clearTimeout(latestPending.timer);
-        this._pendingApplicationReplacements.delete(appId);
-      }
       await this._replaceClosingApplication(previousApp, app);
       return true;
     });
@@ -1187,21 +1147,7 @@ class TabbedFoundryHost extends HandlebarsApplication {
       // releasing here would close an empty host before the new window settles.
       if (this._detachingApps.has(app.id)) return;
 
-      const replacements = getOpenApplications().filter(candidate =>
-        candidate !== app &&
-        candidate instanceof ApplicationV2 &&
-        candidate.id === app.id &&
-        candidate.constructor === app.constructor &&
-        candidate._closed !== true
-      );
-      if (replacements.length === 1) {
-        this.replaceClosingApplication(replacements[0]).catch(error => {
-          console.warn("[" + MODULE_ID + "] Não foi possível substituir uma aplicação encerrada pela nova instância.", error);
-        });
-        return;
-      }
-
-      this._deferClosingApplicationRelease(app);
+      this.release(app.id);
     };
 
     app.addEventListener("render", onRender);

@@ -32,15 +32,27 @@ async function boot({
     }
   }
 
+  const pageLifecycle = [];
   class SheetBase {
     render(options) {
       return Promise.resolve({ renderer: "parent", options });
+    }
+    async _onRender(_context, options) {
+      pageLifecycle.push("parent-start");
+      if (options?.parentGate) await options.parentGate;
+      pageLifecycle.push("parent-end");
     }
   }
   class EnhancedJournalSheet extends SheetBase {
     render() {
       // The broken 14.02 implementation forgot to return its inner Promise.
       this.originalRenderWasCalled = true;
+    }
+    async _onRender(context, options) {
+      // Reproduce the actual MEJ 14.02 bug: super is started but not awaited.
+      super._onRender(context, options);
+      await this.activateListeners(this.trueElement);
+      await this.subRender(context, options);
     }
   }
   class PersonSheet extends EnhancedJournalSheet {
@@ -111,7 +123,8 @@ async function boot({
 
   return {
     context, game, hooks, registrations, modules, mej, originalFixType,
-    ApplicationV2, EnhancedJournalSheet, PersonSheet, originalFixTypeCalls
+    ApplicationV2, EnhancedJournalSheet, PersonSheet, originalFixTypeCalls,
+    pageLifecycle
   };
 }
 
@@ -127,6 +140,8 @@ async function boot({
       pageRenderPromise: true,
       duplicateTabsOrder: true,
       navigationPromise: true,
+      subsheetRenderLifecycle: true,
+      pageOnRenderPromise: true,
       pageStyles: true
     }
   );
@@ -134,6 +149,8 @@ async function boot({
     "MEJ compatibility does not register a second ApplicationV2.render wrapper");
   assert.equal(typeof state.applyDuplicateTabsOrder, "function",
     "the instance-local duplicate-tab patch is exposed to Tabbed's central router");
+  assert.equal(typeof state.applySubsheetRenderLifecycle, "function",
+    "the MEJ subsheet lifecycle adapter is exposed to Tabbed's central render router");
 
   // MEJ's missing-document compendium call becomes a safe no-op.
   assert.doesNotThrow(() => env.mej.fixType(undefined));
@@ -165,6 +182,23 @@ async function boot({
   // The MEJ page-sheet renderer now returns the inner render Promise.
   const personSheet = new env.PersonSheet();
   personSheet.enhancedjournal = { render: options => Promise.resolve({ renderer: "enhanced-journal", options }) };
+  personSheet.trueElement = {};
+  personSheet.activateListeners = async () => env.pageLifecycle.push("listeners");
+  personSheet.subRender = async () => env.pageLifecycle.push("subrender");
+
+  let finishPageParentRender;
+  const pageParentGate = new Promise(resolve => {
+    finishPageParentRender = resolve;
+  });
+  const pageOnRender = personSheet._onRender({}, { parentGate: pageParentGate });
+  await Promise.resolve();
+  assert.deepEqual(env.pageLifecycle, ["parent-start"],
+    "the page sheet does not activate its body before Foundry's parent lifecycle finishes");
+  finishPageParentRender();
+  await pageOnRender;
+  assert.deepEqual(env.pageLifecycle, ["parent-start", "parent-end", "listeners", "subrender"],
+    "MEJ page listeners and subRender run after the inherited Foundry page render completes");
+
   const renderResult = personSheet.render({ force: false });
   assert.equal(typeof renderResult?.then, "function");
   const rendered = await renderResult;
@@ -178,6 +212,18 @@ async function boot({
       super();
       this.id = "MonksEnhancedJournal";
       this.tabs = [];
+      this.subsheetRenderEvents = [];
+    }
+    async _onRender(_context, options) {
+      // Reproduce MEJ 14.02: renderSubSheet() is started but not awaited.
+      this.renderSubSheet(options);
+      return "journal-host-rendered";
+    }
+    async renderSubSheet(options) {
+      this.subsheetRenderEvents.push("start:" + options.page);
+      if (options.gate) await options.gate;
+      this.subsheetRenderEvents.push("end:" + options.page);
+      return options.page;
     }
     async _preFirstRender(context, options) {
       await super._preFirstRender(context, options);
@@ -207,10 +253,51 @@ async function boot({
 
   const enhancedJournal = new EnhancedJournal();
   state.applyDuplicateTabsOrder(enhancedJournal);
+  assert.equal(state.applySubsheetRenderLifecycle(enhancedJournal), true,
+    "the first EnhancedJournal render receives the awaited subsheet lifecycle patch");
   await enhancedJournal.render(true, {});
   assert.equal(enhancedJournal.tabs.length, 2);
   assert.equal(enhancedJournal.tabs[0].active, true, "the active duplicate survives without tabs.active being initialized");
   assert.equal(typeof enhancedJournal.tabs.active, "function", "Monk initializes tabs.active after duplicate removal");
+
+  // MEJ 14.02 does not await renderSubSheet() from _onRender(). Tabbed must
+  // await that async page render and serialize a following Journal tab switch
+  // so both pages cannot replace the same .content > section concurrently.
+  let finishFirstSubsheet;
+  const firstSubsheetGate = new Promise(resolve => {
+    finishFirstSubsheet = resolve;
+  });
+  let firstHostRenderFinished = false;
+  const firstSubsheetRender = enhancedJournal._onRender({}, {
+    page: "first-page",
+    gate: firstSubsheetGate
+  }).then(result => {
+    firstHostRenderFinished = true;
+    return result;
+  });
+  await Promise.resolve();
+  assert.deepEqual(enhancedJournal.subsheetRenderEvents, ["start:first-page"],
+    "the first Journal page begins rendering");
+  assert.equal(firstHostRenderFinished, false,
+    "EnhancedJournal._onRender remains pending while its subsheet is rendering");
+
+  const secondSubsheetRender = enhancedJournal._onRender({}, { page: "second-page" });
+  await Promise.resolve();
+  assert.deepEqual(enhancedJournal.subsheetRenderEvents, ["start:first-page"],
+    "the next Journal page waits until the first page releases the shared content element");
+
+  finishFirstSubsheet();
+  const [firstHostRenderResult, secondHostRenderResult] = await Promise.all([
+    firstSubsheetRender,
+    secondSubsheetRender
+  ]);
+  assert.equal(firstHostRenderResult, "journal-host-rendered");
+  assert.equal(secondHostRenderResult, "journal-host-rendered");
+  assert.deepEqual(
+    enhancedJournal.subsheetRenderEvents,
+    ["start:first-page", "end:first-page", "start:second-page", "end:second-page"],
+    "MEJ page bodies finish in order without overlapping their DOM replacement"
+  );
 
   // MEJ 14.02 starts open() without awaiting it from openJournalEntry().
   // Tabbed's instance patch must serialize a subsequent route request behind

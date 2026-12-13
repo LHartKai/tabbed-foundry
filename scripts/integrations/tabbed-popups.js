@@ -8,7 +8,11 @@
  */
 const MODULE_ID = "tabbed-foundry";
 const POPUP_CLASS = "tabbed-foundry-popup";
-const ROUTER_BUILD = "2026-12-05-core-ui-sidebar-mej-inflight-navigation-primary-focus-guard-v3";
+
+function isRegisteredNativeApplication(app) {
+  return game[Symbol.for("tabbed-foundry.is-keep-native-application")]?.(app) === true;
+}
+const ROUTER_BUILD = "2026-12-13-inline-application-view-native-render-v4";
 const MEJ_PENDING_NAVIGATION = Symbol.for("tabbed-foundry.mej-pending-navigation");
 let lastRoutingDecision = null;
 
@@ -206,9 +210,8 @@ function getFrontApplicationOwnerContext({ preferRecentInteraction = false } = {
 }
 
 function getOwnerContext(app) {
-  // Native Sidebar tabs and PlaceableTabs remain part of Foundry's workspace.
-  if (isNativeFoundryUIApplication(app)) return null;
-
+  // Actual instance ownership takes precedence over class-based native UI
+  // classification. A native sidebar subclass can be a live Tabbed child.
   const parentHost = findHostInParentChain(app);
   if (parentHost) {
     return {
@@ -226,6 +229,9 @@ function getOwnerContext(app) {
       sourceApps: []
     };
   }
+
+  // Only unowned native applications stay in Foundry's own workspace.
+  if (isNativeFoundryUIApplication(app)) return null;
 
   const applicationDocument = getApplicationDocument(app);
   const documentContext = applicationDocument
@@ -861,6 +867,30 @@ function isOverlayApplication(app) {
     OVERLAY_APPLICATIONS.has(app?.constructor?.name);
 }
 
+function isInlineApplicationView(app) {
+  const options = app?.options;
+  const windowOptions = options?.window;
+  const document = app?.document ?? app?.object;
+  const embeddedOwner = app?.enhancedjournal;
+  const isMEJEmbeddedPage =
+    document?.documentName === "JournalEntryPage" &&
+    embeddedOwner &&
+    typeof embeddedOwner.open === "function" &&
+    typeof embeddedOwner.renderSubSheet === "function";
+
+  // Foundry's JournalEntrySheet creates page-view applications with this
+  // explicit configuration. MEJ can also supply a JournalEntryPage sheet
+  // whose options are not the core inline-view defaults, but whose
+  // enhancedjournal reference identifies the owning Journal application.
+  // Both are render targets inside a parent sheet, not independent tabs.
+  return isMEJEmbeddedPage || (
+    options?.tag === "div" &&
+    options?.mode === "view" &&
+    windowOptions?.frame === false &&
+    windowOptions?.positioned === false
+  );
+}
+
 function disableGlobalModalForTabbedDialog(app) {
   if (!(app instanceof DialogV2) || app?.options?.modal !== true) return true;
   const originalDescriptor = Object.getOwnPropertyDescriptor(app, "options");
@@ -996,22 +1026,58 @@ async function routeApplication(app, targetHost, options, originContext, nativeR
     !(app instanceof ApplicationV2) ||
     !targetHost?.rendered ||
     app === targetHost ||
-    isNativeFoundryUIApplication(app)
+    isRegisteredNativeApplication(app)
   ) {
     return nativeRender();
   }
 
-  const embedded = isEmbeddedApplicationOfContext(app, originContext);
-  if (isManagedByHost(app, targetHost) && !embedded) return nativeRender();
+  // Inline page views must keep Foundry's native render lifecycle. In
+  // particular, MEJ's JournalEntrySheet.getPageSheet() creates these with
+  // tag="div", mode="view", and a frameless/unpositioned window. Routing one
+  // through Tabbed treats it as a standalone document navigation; the native
+  // JournalEntrySheet._renderPageView() then finds sheet.element undefined.
+  if (isInlineApplicationView(app)) {
+    lastRoutingDecision = {
+      build: ROUTER_BUILD,
+      type: "native",
+      application: app?.constructor?.name ?? "Unknown",
+      activeHost: targetHost.id,
+      reason: "inline-application-view"
+    };
+    return nativeRender();
+  }
 
-  if (app.rendered && !embedded && !app.parent) return nativeRender();
+  const embedded = isEmbeddedApplicationOfContext(app, originContext);
+  const alreadyManaged = isManagedByHost(app, targetHost);
+  if (isNativeFoundryUIApplication(app) && !alreadyManaged && !embedded) {
+    return nativeRender();
+  }
+  if (alreadyManaged && !embedded) return nativeRender();
+
+  // Resolve the internal navigation owner before the "already rendered"
+  // native-window shortcut. A Journal sheet can already be rendered without
+  // being embedded in MEJ's DOM; MEJ must still get the opportunity to switch
+  // its own active entry instead of letting that sheet escape to Foundry.
+  const internalNavigation = findInternalNavigationOwner(app, originContext);
+
+  // Existing overlay singletons (especially Foundry's FilePicker) are often
+  // already rendered in the primary workspace when an action inside Tabbed
+  // opens them again. Reparent those utility windows into the originating
+  // host rather than treating their previous native render as an ownership
+  // decision. Ordinary already-open document sheets remain native unless an
+  // explicit composite owner such as MEJ claims the navigation.
+  if (
+    app.rendered &&
+    !embedded &&
+    !app.parent &&
+    !isOverlayApplication(app) &&
+    !internalNavigation?.verifyMEJNavigation
+  ) return nativeRender();
 
   // MEJ can render a newly-created Journal sheet inside its own DOM. That
   // makes the sheet look "embedded" to the generic ownership test, but the
   // journal is still meant to be navigated through EnhancedJournal.open().
-  // Resolve and perform this explicit owner contract before the generic
-  // embedded-sheet shortcut can adopt the sheet as a second Tabbed tab.
-  const internalNavigation = findInternalNavigationOwner(app, originContext);
+  // Its navigation contract takes priority over ordinary sheet adoption.
   if (internalNavigation?.verifyMEJNavigation) {
     try {
       const navigationResult = await routeInternalNavigation(app, internalNavigation);
@@ -1108,16 +1174,16 @@ function installApplicationCapture() {
       "foundry.applications.api.ApplicationV2.prototype.render",
       function (wrapped, options = {}, legacyOptions = {}) {
         if (isTabbedHost(this)) return wrapped(options, legacyOptions);
-        if (isNativeFoundryUIApplication(this)) {
+        if (isRegisteredNativeApplication(this)) {
           lastRoutingDecision = {
             build: ROUTER_BUILD,
             type: "native",
             application: this?.constructor?.name ?? "Unknown",
-            reason: "native-foundry-ui-application"
+            activeHost: activeTabbedContext?.host?.id ?? null,
+            reason: "application-registered-to-remain-native"
           };
           return wrapped(options, legacyOptions);
         }
-
         // Monk's Enhanced Journal 14.02 calls removeDuplicateTabs before it
         // initializes tabs.active. Apply the compatibility shim inside this
         // existing central wrapper instead of registering another wrapper
@@ -1126,6 +1192,7 @@ function installApplicationCapture() {
           const compatibility = game[Symbol.for("tabbed-foundry.integrations")]?.mejCompatibility;
           compatibility?.applyDuplicateTabsOrder?.(this);
           compatibility?.applyNavigationPromise?.(this);
+          compatibility?.applySubsheetRenderLifecycle?.(this);
         }
 
         const context = getOwnerContext(this);
@@ -1395,6 +1462,7 @@ function bindHostDocumentIfReady(targetHost, doc) {
 
 function installLifecycleHooks() {
   Hooks.on("renderApplicationV2", (app, element) => {
+    if (isRegisteredNativeApplication(app)) return;
     const doc = element?.ownerDocument ?? getApplicationDocument(app);
     if (isTabbedHost(app)) {
       bindHostDocumentIfReady(app, doc);
@@ -1448,6 +1516,18 @@ Hooks.once("setup", () => {
   if (game.user?.role !== CONST.USER_ROLES.GAMEMASTER) return;
 
   game[Symbol.for("tabbed-foundry.close-host-session")] = cleanupHostSession;
+  game[Symbol.for("tabbed-foundry.set-application-owner")] = (app, targetHost) => {
+    if (!app) return false;
+    if (targetHost?.rendered) {
+      applicationOwners.set(app, targetHost);
+      const origin = applicationOriginContexts.get(app);
+      if (origin) applicationOriginContexts.set(app, { ...origin, host: targetHost });
+    } else {
+      applicationOwners.delete(app);
+      applicationOriginContexts.delete(app);
+    }
+    return true;
+  };
   game[Symbol.for("tabbed-foundry.bind-host-document")] = (targetHost, doc) => {
     if (!targetHost?.rendered || !doc) return false;
     bindHostDocument(targetHost, doc);

@@ -325,6 +325,10 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
     Promise
   };
 
+  const registeredNativeClasses = new WeakSet();
+  context.game[Symbol.for("tabbed-foundry.is-keep-native-application")] = app =>
+    Boolean(app && registeredNativeClasses.has(app.constructor));
+
   vm.runInNewContext(source, context, { filename: "tabbed-popups.js" });
   for (const callback of hooks.get("init") ?? []) callback();
   for (const callback of hooks.get("setup") ?? []) callback();
@@ -378,12 +382,78 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
   resolveDelayedAction();
   const confirmationResult = await delayedOpen;
   assert.equal(confirmationResult, confirmation);
+
+  // A native floating HUD can be launched by an action originating inside a
+  // Tabbed page. It must still render in Foundry's primary workspace instead
+  // of being mistaken for a popup that belongs to the source tab.
+  class CarouselCombatDock extends ApplicationV2 {}
+  registeredNativeClasses.add(CarouselCombatDock);
+  const combatDock = new CarouselCombatDock();
+  combatDock.id = "combat-dock";
+  combatDock.element = makeElement(doc);
+  const combatDockResult = await renderRegistration.fn.call(
+    combatDock,
+    nativeRender.bind(combatDock),
+    { force: true }
+  );
+  assert.equal(combatDockResult, combatDock,
+    "a registered native HUD renders through Foundry's native render path");
+  assert.equal(combatDock.nativeRenderCalls, undefined,
+    "the test uses the native render callback without constructing a Tabbed copy");
+  assert.equal(combatDock.parent, null,
+    "the native HUD is not parented to the Tabbed host");
+  assert.equal(host._tabbedApps.has(combatDock.id), false,
+    "the native HUD is not added to the source host's tab registry");
+  assert.equal(host.adoptedApps?.includes(combatDock) ?? false, false,
+    "the render router does not adopt the native HUD even when the action originated inside Tabbed");
   assert.equal(confirmation.parent, host, "a generic async action opens its DialogV2 inside the originating host");
   assert.equal(host.children.get(confirmation.id), confirmation);
   assert.equal(confirmation.element.classList.contains("tabbed-foundry-popup"), true);
   assert.equal(confirmation.renderOptions.force, true);
 
-  // Foundry's own Sidebar tabs and placeable panels must remain native,
+  // A PlaceableTab that has been explicitly adopted by Tabbed remains
+  // owned by that host despite its native Foundry class. Its own pop-ups must
+  // inherit the same host context.
+  const managedNativePlaceables = new PlaceableTab();
+  managedNativePlaceables.id = "managed-native-placeables-tab";
+  managedNativePlaceables.element = makeElement(doc);
+  managedNativePlaceables.parent = host;
+  host.children.set(managedNativePlaceables.id, managedNativePlaceables);
+  host._tabbedApps.set(managedNativePlaceables.id, managedNativePlaceables);
+  let managedNativeRenderCalls = 0;
+  const managedNativeResult = await renderRegistration.fn.call(
+    managedNativePlaceables,
+    async function () {
+      managedNativeRenderCalls += 1;
+      managedNativePlaceables.rendered = true;
+      return managedNativePlaceables;
+    },
+    {}
+  );
+  assert.equal(managedNativeResult, managedNativePlaceables);
+  assert.equal(managedNativeRenderCalls, 1);
+  assert.equal(managedNativePlaceables.parent, host,
+    "a native-class application already owned by Tabbed is not detached from its host");
+
+  const managedNativeTarget = {};
+  managedNativePlaceables.element = makeElement(doc, [managedNativeTarget]);
+  firstDocument.dispatch("click", managedNativeTarget, [
+    managedNativeTarget,
+    managedNativePlaceables.element
+  ]);
+  const managedNativePopup = new DialogV2();
+  managedNativePopup.id = "managed-native-placeables-popup";
+  managedNativePopup.element = makeElement(doc);
+  const managedNativePopupResult = await renderRegistration.fn.call(
+    managedNativePopup,
+    nativeRender,
+    { force: true }
+  );
+  assert.equal(managedNativePopupResult, managedNativePopup);
+  assert.equal(managedNativePopup.parent, host,
+    "pop-ups launched by a native-class page inside Tabbed remain in the same host");
+
+  // Unowned Foundry Sidebar tabs and placeable panels must remain native,
   // even when the last interaction belonged to a Tabbed-managed application.
   const nativePlaceables = new PlaceableTab();
   nativePlaceables.id = "native-placeables-tab";
@@ -559,6 +629,7 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
   class FilePicker extends ApplicationV2 {}
   const filePicker = new FilePicker();
   filePicker.id = "file-picker";
+  filePicker.rendered = true; // It may already be open in Foundry's main workspace.
   filePicker.element = makeElement(doc);
   const filePickerResult = await renderRegistration.fn.call(filePicker, nativeRender, { force: true });
   assert.equal(filePickerResult, filePicker);
@@ -1011,6 +1082,130 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
   assert.equal(host._tabbedApps.has(existingJournalPageSheet.id), false,
     "a page belonging to an already-open MEJ JournalEntry is not duplicated as a Tabbed tab");
 
+  // A JournalEntryPage sheet can already have been rendered as a standalone
+  // application before MEJ claims it. Its previous rendered state must not
+  // bypass MEJ's open() contract or send the page back to Foundry's workspace.
+  firstDocument.dispatch("click", enhancedJournalTarget, [enhancedJournalTarget, enhancedJournal.element]);
+  const preRenderedJournalEntity = {
+    documentName: "JournalEntry",
+    id: "pre-rendered-entry",
+    uuid: "JournalEntry.pre-rendered-entry"
+  };
+  const preRenderedJournalPage = {
+    documentName: "JournalEntryPage",
+    id: "pre-rendered-page",
+    uuid: "JournalEntry.pre-rendered-entry.JournalEntryPage.pre-rendered-page",
+    parent: preRenderedJournalEntity
+  };
+  const preRenderedJournalSheet = new NewlyCreatedJournalEntrySheet();
+  preRenderedJournalSheet.id = "pre-rendered-journal-page-sheet";
+  preRenderedJournalSheet.document = preRenderedJournalPage;
+  preRenderedJournalSheet.rendered = true;
+  preRenderedJournalSheet.element = makeElement(doc);
+  let preRenderedSheetNativeCalls = 0;
+  const preRenderedSheetResult = await renderRegistration.fn.call(
+    preRenderedJournalSheet,
+    async function () {
+      preRenderedSheetNativeCalls += 1;
+      return this;
+    },
+    { force: true }
+  );
+  assert.equal(preRenderedSheetResult, enhancedJournal,
+    "an already-rendered JournalEntryPage is still routed through its MEJ owner");
+  assert.equal(enhancedJournal.openedDocuments.at(-1).document, preRenderedJournalPage,
+    "MEJ receives the previously rendered page as its navigation target");
+  assert.equal(preRenderedSheetNativeCalls, 0,
+    "the pre-rendered sheet does not escape to the main Foundry workspace");
+  assert.equal(host._tabbedApps.has(preRenderedJournalSheet.id), false,
+    "the pre-rendered MEJ page is not duplicated as another Tabbed tab");
+
+  // Foundry's JournalEntrySheet.getPageSheet() creates inline page-view
+  // applications with tag=div, mode=view, and an unframed/unpositioned
+  // window. Their native render must create sheet.element so the parent
+  // JournalEntrySheet._renderPageView() can remove its class and append it to
+  // the journal page container. They are not document navigation requests.
+  const inlineViewParent = {
+    documentName: "JournalEntry",
+    id: "inline-view-parent",
+    uuid: "JournalEntry.inline-view-parent"
+  };
+  enhancedJournal.document = inlineViewParent;
+  firstDocument.dispatch("click", enhancedJournalTarget, [enhancedJournalTarget, enhancedJournal.element]);
+  const inlineViewDocument = {
+    documentName: "JournalEntryPage",
+    id: "inline-view-page",
+    uuid: "JournalEntry.inline-view-parent.JournalEntryPage.inline-view-page",
+    parent: inlineViewParent
+  };
+  class InlineJournalPageView extends ApplicationV2 {}
+  const inlinePageView = new InlineJournalPageView();
+  inlinePageView.id = "inline-view-page-application";
+  inlinePageView.document = inlineViewDocument;
+  inlinePageView.options = {
+    id: "inline-view-page-application",
+    tag: "div",
+    mode: "view",
+    window: { frame: false, positioned: false }
+  };
+  inlinePageView.element = undefined;
+  const previousMEJNavigationCount = enhancedJournal.openedDocuments.length;
+  let inlinePageNativeRenderCalls = 0;
+  const inlinePageRenderResult = await renderRegistration.fn.call(
+    inlinePageView,
+    async function () {
+      inlinePageNativeRenderCalls += 1;
+      this.element = makeElement(doc);
+      this.rendered = true;
+      return this;
+    }.bind(inlinePageView),
+    { force: true }
+  );
+  assert.equal(inlinePageNativeRenderCalls, 1,
+    "inline Journal page views use Foundry's native renderer");
+  assert.equal(inlinePageRenderResult, inlinePageView,
+    "the inline page view render resolves to the page-sheet instance");
+  assert.ok(inlinePageView.element,
+    "the native inline render creates the element required by _renderPageView()");
+  assert.equal(inlinePageView.parent, null,
+    "an inline page view is not adopted as a separate Tabbed application");
+  assert.equal(host._tabbedApps.has(inlinePageView.id), false,
+    "an inline page view does not create a separate Tabbed tab");
+  assert.equal(enhancedJournal.openedDocuments.length, previousMEJNavigationCount,
+    "rendering an inline page view does not trigger MEJ.open() navigation");
+
+  // MEJ-owned JournalEntryPage sheets can use options other than Foundry's
+  // core inline-view defaults. The explicit enhancedjournal owner reference
+  // must still keep them inside the owning Journal application.
+  enhancedJournal.renderSubSheet = async () => {};
+  const embeddedMEJPageSheet = new InlineJournalPageView();
+  embeddedMEJPageSheet.id = "embedded-mej-page-sheet";
+  embeddedMEJPageSheet.document = inlineViewDocument;
+  embeddedMEJPageSheet.options = {
+    id: "embedded-mej-page-sheet",
+    tag: "form",
+    mode: "edit",
+    window: { frame: true, positioned: true }
+  };
+  embeddedMEJPageSheet.enhancedjournal = enhancedJournal;
+  let embeddedMEJPageNativeCalls = 0;
+  const embeddedMEJPageResult = await renderRegistration.fn.call(
+    embeddedMEJPageSheet,
+    async function () {
+      embeddedMEJPageNativeCalls += 1;
+      this.rendered = true;
+      return this;
+    }.bind(embeddedMEJPageSheet),
+    { force: true }
+  );
+  assert.equal(embeddedMEJPageNativeCalls, 1,
+    "MEJ-owned JournalEntryPage sheets bypass independent Tabbed adoption even without core inline-view options");
+  assert.equal(embeddedMEJPageResult, embeddedMEJPageSheet);
+  assert.equal(embeddedMEJPageSheet.parent, null);
+  assert.equal(host._tabbedApps.has(embeddedMEJPageSheet.id), false);
+  assert.equal(enhancedJournal.openedDocuments.length, previousMEJNavigationCount,
+    "rendering an MEJ-owned internal page does not create another MEJ navigation");
+
   // A create flow can cross an intermediate DialogV2 and then construct its
   // JournalEntry sheet in a separate, not-yet-registered Document. Preserve
   // the front dialog's full origin chain and return the entry to MEJ.
@@ -1365,8 +1560,10 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
   assert.equal(nativeLegacyResult, nativeLegacy);
   assert.equal(nativeLegacy.element[0].parentElement, null, "ApplicationV1 windows created from the native workspace stay native");
 
-  // Existing applications are never adopted a second time, and their render
-  // calls do not consume an interaction needed by a subsequent new window.
+  // A previously-rendered FilePicker is a reusable utility overlay, not an
+  // ordinary document application. Opening it from a Tabbed child moves that
+  // existing singleton into the originating host instead of leaving it in
+  // Foundry's main workspace.
   detachedMacroDocument.dispatch("click", detachedTarget, [detachedTarget, secondChild.element]);
   const existingApp = new FilePicker();
   existingApp.id = "existing-file-picker";
@@ -1377,8 +1574,9 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
     existingNativeCalls += 1;
     return this;
   }, { force: true });
-  assert.equal(existingNativeCalls, 1);
-  assert.equal(existingApp.parent, null);
+  assert.equal(existingNativeCalls, 0);
+  assert.equal(existingApp.parent, secondHost);
+  assert.equal(existingApp.element.classList.contains("tabbed-foundry-popup"), true);
 
   const afterExisting = new DialogV2();
   afterExisting.id = "after-existing-render";

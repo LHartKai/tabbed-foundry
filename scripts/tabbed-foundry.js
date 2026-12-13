@@ -1,8 +1,86 @@
 const MODULE_ID = "tabbed-foundry";
 const SETTING_AUTO_GROUP = "autoGrouping";
 const SETTING_LAYOUT_STATE = "layoutState";
+const KEEP_NATIVE_APPLICATION = Symbol.for("tabbed-foundry.keep-native-application");
+const keepNativeApplicationClasses = new Set();
 
 const { ApplicationV2, HandlebarsApplicationMixin } = foundry.applications.api;
+
+function isKeepNativeApplication(app) {
+  const ApplicationClass = app?.constructor;
+  return Boolean(
+    app?.[KEEP_NATIVE_APPLICATION] === true ||
+    ApplicationClass?.[KEEP_NATIVE_APPLICATION] === true ||
+    ApplicationClass?.prototype?.[KEEP_NATIVE_APPLICATION] === true ||
+    (ApplicationClass && keepNativeApplicationClasses.has(ApplicationClass))
+  );
+}
+
+function isKeepNativeApplicationRecord(record) {
+  if (!record?.className) return false;
+  return [...keepNativeApplicationClasses].some(ApplicationClass =>
+    ApplicationClass.name === record.className &&
+    (
+      record.configId == null ||
+      ApplicationClass.DEFAULT_OPTIONS?.id == null ||
+      String(ApplicationClass.DEFAULT_OPTIONS.id) === String(record.configId)
+    )
+  );
+}
+
+function isInlineApplicationViewOptions(options) {
+  const windowOptions = options?.window;
+  return options?.tag === "div" &&
+    options?.mode === "view" &&
+    (
+      !windowOptions ||
+      (windowOptions.frame === false && windowOptions.positioned === false)
+    );
+}
+
+function isMEJEmbeddedJournalPage(app) {
+  const document = app?.document ?? app?.object;
+  const owner = app?.enhancedjournal;
+  return document?.documentName === "JournalEntryPage" &&
+    owner &&
+    typeof owner.open === "function" &&
+    typeof owner.renderSubSheet === "function";
+}
+
+function isMonksEnhancedJournalApplication(app) {
+  return app?.id === "MonksEnhancedJournal" ||
+    app?.options?.id === "MonksEnhancedJournal" ||
+    app?.constructor?.name === "EnhancedJournal";
+}
+
+function isMonksEnhancedJournalRecord(record) {
+  return record?.id === "MonksEnhancedJournal" ||
+    record?.configId === "MonksEnhancedJournal" ||
+    record?.className === "EnhancedJournal";
+}
+
+function isJournalEntryPageApplication(app) {
+  const document = app?.document ?? app?.object;
+  return document?.documentName === "JournalEntryPage";
+}
+
+function isJournalEntryPageRecord(record) {
+  return typeof record?.documentUuid === "string" &&
+    record.documentUuid.includes(".JournalEntryPage.");
+}
+
+function isInternalJournalPageApplication(app, hasMEJOwner = false) {
+  return isInlineApplicationViewOptions(app?.options) ||
+    isMEJEmbeddedJournalPage(app) ||
+    (hasMEJOwner && isJournalEntryPageApplication(app));
+}
+
+function isInternalJournalPageRecord(record, hasMEJSession = false) {
+  return isInlineApplicationViewOptions(record?.options) ||
+    record?.embeddedJournalPage === true ||
+    (hasMEJSession && isJournalEntryPageRecord(record));
+}
+
 const HandlebarsApplication = HandlebarsApplicationMixin(ApplicationV2);
 
 let host = null;
@@ -516,12 +594,46 @@ function findSessionApplicationSource(record) {
   const apps = getOpenApplications().filter(app =>
     app instanceof ApplicationV2 && app.constructor?.name === record.className
   );
+  const identity = getRecordIdentity(record);
+
+  const matchesRecord = app =>
+    applicationMatchesIdentity(app, identity) ||
+    (!record.documentUuid && String(app.id) === String(record.id));
+
   if (record.documentUuid) {
-    const documentMatches = apps.filter(app => getApplicationDocumentUuid(app) === record.documentUuid);
-    if (documentMatches.length) return documentMatches.find(app => app.parent instanceof TabbedFoundryHost) ?? documentMatches[0];
+    const documentMatches = apps.filter(app =>
+      getApplicationDocumentUuid(app) === record.documentUuid
+    );
+    if (documentMatches.length === 1) return documentMatches[0];
+    if (documentMatches.length > 1) return null;
   }
-  const identityMatches = apps.filter(app => applicationMatchesIdentity(app, getRecordIdentity(record)));
-  if (identityMatches.length) return identityMatches.find(app => app.parent instanceof TabbedFoundryHost) ?? identityMatches[0];
+
+  const isTabbedOwned = app =>
+    app.parent instanceof TabbedFoundryHost ||
+    [...tabbedHosts].some(instance => instance._tabbedApps?.get(app.id) === app);
+  const tabbedMatches = apps.filter(isTabbedOwned);
+  const tabbedIdentityMatches = tabbedMatches.filter(matchesRecord);
+  if (tabbedIdentityMatches.length === 1) return tabbedIdentityMatches[0];
+  if (tabbedIdentityMatches.length > 1) return null;
+
+  const identityMatches = apps.filter(app =>
+    applicationMatchesIdentity(app, identity)
+  );
+  const tabName = record.tabName || getSidebarTabName(record);
+  if (tabName) {
+    // A native in-sidebar controller is not the detached application saved
+    // in a Tabbed layout. Prefer the real pop-out and let renderPopout() reopen
+    // it when no pop-out instance is currently available.
+    const popouts = identityMatches.filter(app => app.isPopout === true);
+    if (popouts.length === 1) return popouts[0];
+    if (popouts.length > 1) return null;
+    const nonNative = identityMatches.filter(app => !isNativeFoundryUIApplication(app));
+    if (nonNative.length === 1) return nonNative[0];
+    return null;
+  }
+
+  if (identityMatches.length === 1) return identityMatches[0];
+  if (identityMatches.length > 1) return null;
   return apps.find(app => String(app.id) === String(record.id)) ?? null;
 }
 
@@ -564,210 +676,6 @@ function buildSessionMacroCommand(snapshot, sessionName = "Sessão") {
   ].join("\n");
 }
 
-function createSessionApplicationId(sessionId, record) {
-  const base = String(record.className || "application").toLowerCase().replace(/[^a-z0-9_-]/g, "-");
-  return "tabbed-session-" + sessionId + "-" + base + "-" + foundry.utils.randomID();
-}
-
-function isMonksEnhancedJournalRecord(record) {
-  return record?.className === "EnhancedJournal" ||
-    String(record?.id ?? "") === "MonksEnhancedJournal" ||
-    record?.identity?.moduleId === "monks-enhanced-journal";
-}
-
-function preserveMejSingletonOnSessionClone(app) {
-  const mej = game.MonksEnhancedJournal;
-  if (!mej || typeof app?.close !== "function") return;
-
-  const originalClose = app.close;
-  app.close = async function (...args) {
-    const existingSingleton = mej.journal;
-    try {
-      return await originalClose.apply(this, args);
-    } finally {
-      // EnhancedJournal.close() always clears the module-wide singleton. A
-      // macro clone is not that singleton, so keep an already-open native MEJ
-      // instance registered when the clone is closed, even if close rejects.
-      if (
-        existingSingleton &&
-        existingSingleton !== this &&
-        (!mej.journal || mej.journal === this)
-      ) {
-        mej.journal = existingSingleton;
-      }
-    }
-  };
-}
-
-async function resolveKnownSessionApplicationClass(record) {
-  if (isMonksEnhancedJournalRecord(record)) {
-    const mej = game.MonksEnhancedJournal;
-    if (typeof mej?.openJournalEntry !== "function") return null;
-
-    let referenceApp = mej.journal;
-    let openedForResolution = false;
-    try {
-      // MEJ exposes its EnhancedJournal constructor through its singleton.
-      // Do not infer this class from record.documentUuid: that UUID belongs
-      // to the internal JournalEntrySheet, not to the outer MEJ application.
-      if (!(referenceApp instanceof ApplicationV2)) {
-        const opened = await mej.openJournalEntry();
-        if (!opened) return null;
-        referenceApp = mej.journal;
-        openedForResolution = true;
-      }
-      if (!(referenceApp instanceof ApplicationV2)) return null;
-      return referenceApp.constructor;
-    } catch (error) {
-      console.warn(
-        "[" + MODULE_ID + "] Não foi possível resolver a classe do Monk's Enhanced Journal pela API do módulo.",
-        error
-      );
-      return null;
-    } finally {
-      // If the singleton had to be opened only to discover its constructor,
-      // close that temporary source again. Never close an instance that was
-      // already open before this resolution attempt.
-      if (
-        openedForResolution &&
-        referenceApp instanceof ApplicationV2 &&
-        referenceApp.rendered &&
-        !referenceApp.parent
-      ) {
-        try {
-          const result = await referenceApp.close();
-          if (result === false) {
-            console.warn("[" + MODULE_ID + "] A instância temporária do Monk's Enhanced Journal recusou o fechamento.");
-          }
-        } catch (error) {
-          console.warn("[" + MODULE_ID + "] Não foi possível fechar a instância temporária do Monk's Enhanced Journal.", error);
-        }
-      }
-    }
-  }
-
-  // Ordem Paranormal 2 keeps these ApplicationV2 classes module-scoped and
-  // exposes only singleton openers through game.op2. Ask the public API for
-  // an instance when no live source exists, then use its constructor to make
-  // the independent copy required by a session macro.
-  const op2Openers = {
-    PainelInvestigacao: game.op2?.painelInvestigacao,
-    PainelAcaoApp: game.op2?.painelAcao
-  };
-  const opener = op2Openers[record?.className];
-  if (typeof opener !== "function") return null;
-
-  let referenceApp = null;
-  try {
-    referenceApp = await opener.call(game.op2);
-    if (!(referenceApp instanceof ApplicationV2)) return null;
-
-    // The public opener starts rendering without awaiting it. Await a render
-    // request here before closing this temporary source instance.
-    await referenceApp.render({ force: true });
-    return referenceApp.constructor;
-  } catch (error) {
-    console.warn(
-      "[" + MODULE_ID + "] Não foi possível resolver a classe da aplicação " +
-      record.title + " pela API do Ordem Paranormal 2.",
-      error
-    );
-    return null;
-  } finally {
-    // Never close an instance that the system (or another Tabbed host) has
-    // already attached to a parent. A temporary standalone source can close.
-    if (referenceApp instanceof ApplicationV2 && referenceApp.rendered && !referenceApp.parent) {
-      try {
-        await referenceApp.close();
-      } catch (error) {
-        console.warn(
-          "[" + MODULE_ID + "] Não foi possível fechar a instância temporária usada para resolver " +
-          record.title + ".",
-          error
-        );
-      }
-    }
-  }
-}
-
-async function reopenSessionApplication(record, sessionId) {
-  if (!record || !record.className) return null;
-  const source = findSessionApplicationSource(record);
-  const isMejRecord = isMonksEnhancedJournalRecord(record);
-  // EnhancedJournal is the outer application; its saved document UUID points
-  // to its internal JournalEntrySheet and must never be used to clone the tab.
-  const documentUuid = isMejRecord
-    ? null
-    : record.documentUuid ?? record.identity?.documentUuid ?? null;
-  let document = null;
-  if (documentUuid && typeof fromUuid === "function") {
-    try {
-      document = await fromUuid(documentUuid);
-    } catch (error) {
-      console.warn("[" + MODULE_ID + "] Não foi possível localizar o documento da macro " + record.title + ".", error);
-    }
-  }
-
-  let ApplicationClass = source?.constructor ?? null;
-  let options = {
-    ...(record.options ?? {}),
-    id: createSessionApplicationId(sessionId, record)
-  };
-  if (document) options.document = document;
-
-  // Core sidebar tabs can be created from CONFIG.ui even after their original
-  // pop-out has been moved into another Tabbed instance.
-  const tabName = record.tabName || getSidebarTabName(record);
-  const TabClass = tabName ? CONFIG.ui?.[tabName] : null;
-  if (typeof TabClass === "function" && TabClass.name === record.className) {
-    ApplicationClass = TabClass;
-    options.uniqueId = record.identity?.uniqueId ?? tabName;
-  }
-
-  if (!ApplicationClass && document?.sheet instanceof ApplicationV2) {
-    ApplicationClass = document.sheet.constructor;
-  }
-
-  if (!ApplicationClass) {
-    ApplicationClass = await resolveKnownSessionApplicationClass(record);
-  }
-
-  if (typeof ApplicationClass !== "function") {
-    console.warn("[" + MODULE_ID + "] Não há uma classe disponível para recriar a guia " + record.title + ".");
-    return null;
-  }
-
-  try {
-    const app = new ApplicationClass(options);
-    if (!(app instanceof ApplicationV2) || app === source) return null;
-    if (app.rendered || app.parent) {
-      console.warn(
-        "[" + MODULE_ID + "] A aplicação " + record.title +
-        " retornou uma instância já aberta; ela não será movida da sessão original."
-      );
-      return null;
-    }
-    const duplicateId = getOpenApplications().find(candidate =>
-      candidate !== app && String(candidate.id) === String(app.id)
-    );
-    if (duplicateId) {
-      console.warn(
-        "[" + MODULE_ID + "] A aplicação " + record.title +
-        " não aceitou um identificador independente; a sessão original foi preservada."
-      );
-      return null;
-    }
-    if (isMejRecord) preserveMejSingletonOnSessionClone(app);
-    if (record.tabGroups && typeof record.tabGroups === "object") {
-      app._tabbedRestoredTabGroups = { ...record.tabGroups };
-    }
-    return app;
-  } catch (error) {
-    console.warn("[" + MODULE_ID + "] Não foi possível instanciar uma cópia independente de " + record.title + ".", error);
-    return null;
-  }
-}
-
 function findApplicationById(appId) {
   const windows = ui?.windows;
   const direct = windows?.get?.(appId) ?? windows?.[appId];
@@ -781,6 +689,7 @@ function installExternalDragSources() {
 
 function installExternalApplicationDrag(app) {
   if (!(app instanceof ApplicationV2) || app instanceof TabbedFoundryHost ||
+      isKeepNativeApplication(app) ||
       ![...tabbedHosts].some(instance => instance.rendered)) return false;
   if (!app.window?.windowId || app.parent instanceof TabbedFoundryHost) return false;
   if (app.parent && app.parent !== workspaceAnchor) return false;
@@ -841,10 +750,9 @@ class TabbedFoundryHost extends HandlebarsApplication {
     main: { template: "modules/tabbed-foundry/templates/host.hbs" }
   };
 
-  constructor(options = {}, { persistLayout = true, sessionId = null } = {}) {
+  constructor(options = {}, { persistLayout = true } = {}) {
     super(options);
     this._persistLayoutToSettings = persistLayout;
-    this._sessionId = sessionId;
     tabbedHosts.add(this);
     installCrossRealmElementCompatibility();
     this._tabbedApps = new Map();
@@ -1219,6 +1127,24 @@ class TabbedFoundryHost extends HandlebarsApplication {
     return this._enqueueTransition(() => this._adoptApplication(app, options));
   }
 
+  replaceClosingApplication(app) {
+    if (!(app instanceof ApplicationV2) || app === this) return Promise.resolve(false);
+    const appId = String(app.id);
+    const previousApp = this._tabbedApps.get(appId);
+    if (
+      !previousApp ||
+      previousApp === app ||
+      previousApp.constructor !== app.constructor ||
+      (previousApp._closed !== true && previousApp.rendered !== false)
+    ) return Promise.resolve(false);
+
+    return this._enqueueTransition(async () => {
+      if (this._tabbedApps.get(appId) !== previousApp) return false;
+      await this._replaceClosingApplication(previousApp, app);
+      return true;
+    });
+  }
+
   async _adoptApplication(app, options = {}, { preserveLayout = false } = {}) {
     if (!(app instanceof ApplicationV2) || app === this) {
       throw new TypeError("Tabbed Foundry só pode agrupar instâncias ApplicationV2.");
@@ -1229,11 +1155,51 @@ class TabbedFoundryHost extends HandlebarsApplication {
     if (app === ui?.sidebar) {
       throw new Error("A Sidebar principal do Foundry não pode ser agrupada pelo Tabbed Foundry.");
     }
+    if (isKeepNativeApplication(app)) {
+      throw new Error("Esta aplicação está configurada para permanecer no workspace nativo do Foundry.");
+    }
+    const hasMEJOwner = [...this._tabbedApps.values()].some(isMonksEnhancedJournalApplication);
+    if (isInternalJournalPageApplication(app, hasMEJOwner)) {
+      throw new Error("Uma visualização interna de página de Journal deve permanecer dentro da aplicação que a contém.");
+    }
 
-    if (this._tabbedApps.has(app.id)) {
+    const registeredApplication = this._tabbedApps.get(app.id);
+    if (registeredApplication === app && app.parent === this) {
       const pane = this._findPaneForApp(app.id);
       if (pane) this.activate(app.id, pane.id);
       return app;
+    }
+    if (registeredApplication && registeredApplication !== app) {
+      const previousInstanceIsClosing =
+        registeredApplication._closed === true ||
+        registeredApplication.rendered === false;
+      if (
+        registeredApplication.constructor !== app.constructor ||
+        !previousInstanceIsClosing
+      ) {
+        throw new Error("Já existe outra aplicação com o ID " + app.id + " neste workspace.");
+      }
+      // Some applications recreate their singleton with the same stable ID
+      // when its backing document changes (for example, a tracker following
+      // the newly-created Combat). Replace the instance in its existing pane
+      // instead of treating it as a second tab or retaining the closing object.
+      return this._replaceClosingApplication(registeredApplication, app, options);
+    }
+    if (registeredApplication === app && app.parent !== this) {
+      // The previous parent may have been changed by Foundry or another host
+      // without releasing this host's registry. Remove only the stale
+      // ownership bookkeeping and keep the saved pane slot for the same ID.
+      const staleListeners = this._childListeners.get(app.id);
+      if (staleListeners) {
+        staleListeners.app.removeEventListener("render", staleListeners.onRender);
+        staleListeners.app.removeEventListener("position", staleListeners.onPosition);
+        staleListeners.app.removeEventListener("close", staleListeners.onClose);
+        this._childListeners.delete(app.id);
+      }
+      this.children?.delete?.(app.id);
+      this._tabbedApps.delete(app.id);
+      this._originalPositions.delete(app.id);
+      this._detachingApps.delete(app.id);
     }
 
     await this.ensureDetachedWindow();
@@ -1258,10 +1224,15 @@ class TabbedFoundryHost extends HandlebarsApplication {
     };
     const onPosition = () => this._scheduleLayout();
     const onClose = () => {
+      // A previous instance can finish closing after a replacement with the
+      // same stable ID has already taken its tab. Never let that late event
+      // release the replacement.
+      if (this._tabbedApps.get(app.id) !== app) return;
       // Foundry may emit the close lifecycle while a child is being moved to
       // its own native window. Let the detach wrapper finish the transition;
       // releasing here would close an empty host before the new window settles.
       if (this._detachingApps.has(app.id)) return;
+
       this.release(app.id);
     };
 
@@ -1273,6 +1244,7 @@ class TabbedFoundryHost extends HandlebarsApplication {
     try {
       const previousParent = app.parent;
       await this.renderChild(app, options);
+      game[Symbol.for("tabbed-foundry.set-application-owner")]?.(app, this);
       // renderChild establishes the new parent relationship, but clean a stale
       // entry from the previous parent's child registry defensively. This is
       // important when an explicit detach originated inside another app.
@@ -1290,6 +1262,103 @@ class TabbedFoundryHost extends HandlebarsApplication {
       return app;
     } catch (error) {
       this.release(app.id);
+      throw error;
+    }
+  }
+
+  async _replaceClosingApplication(previousApp, app, options = {}) {
+    const appId = String(app.id);
+    if (
+      this._tabbedApps.get(appId) !== previousApp ||
+      previousApp.constructor !== app.constructor ||
+      (previousApp._closed !== true && previousApp.rendered !== false)
+    ) {
+      throw new Error("A aplicação anterior ainda está ativa ou não corresponde à instância substituta.");
+    }
+
+    await this.ensureDetachedWindow();
+
+    const previousPosition = this._originalPositions.get(appId) ?? previousApp.position;
+    if (!this._originalPositions.has(appId) && previousPosition) {
+      this._originalPositions.set(appId, { ...previousPosition });
+    }
+
+    const previousListeners = this._childListeners.get(appId);
+    if (previousListeners?.app === previousApp) {
+      previousApp.removeEventListener("render", previousListeners.onRender);
+      previousApp.removeEventListener("position", previousListeners.onPosition);
+      previousApp.removeEventListener("close", previousListeners.onClose);
+      this._childListeners.delete(appId);
+    }
+
+    this._clearChildPresentation(previousApp);
+    const previousAppParent = previousApp.parent;
+    const replacementPreviousParent = app.parent;
+
+    // Keep the existing ID in _layoutTree and in its pane. Only the live
+    // ApplicationV2 reference changes.
+    this._tabbedApps.set(appId, app);
+    this._detachingApps.delete(appId);
+
+    const onRender = () => {
+      if (this._tabbedApps.get(appId) !== app) return;
+      this._decorateChild(app);
+      this._applyOptionalIntegrations(app);
+      this._scheduleLayout();
+    };
+    const onPosition = () => {
+      if (this._tabbedApps.get(appId) === app) this._scheduleLayout();
+    };
+    const onClose = () => {
+      if (this._tabbedApps.get(appId) !== app) return;
+      if (this._detachingApps.has(appId)) return;
+      this.release(appId);
+    };
+
+    app.addEventListener("render", onRender);
+    app.addEventListener("position", onPosition);
+    app.addEventListener("close", onClose);
+    this._childListeners.set(appId, { app, onRender, onPosition, onClose });
+
+    try {
+      await this.renderChild(app, options);
+      if (app.parent !== this) {
+        throw new Error("O Foundry não confirmou a substituição da aplicação no workspace Tabbed.");
+      }
+
+      if (
+        previousAppParent &&
+        previousAppParent.children?.get(appId) === previousApp
+      ) previousAppParent.children.delete(appId);
+      if (previousApp.parent === previousAppParent) previousApp.parent = null;
+
+      if (
+        replacementPreviousParent &&
+        replacementPreviousParent !== this &&
+        replacementPreviousParent.children?.get(appId) === app
+      ) replacementPreviousParent.children.delete(appId);
+
+      game[Symbol.for("tabbed-foundry.set-application-owner")]?.(app, this);
+      if (!this._findPaneForApp(appId)) this._insertIntoActivePane(appId);
+      this._decorateChild(app);
+      this._applyOptionalIntegrations(app);
+      this._renderWorkspace();
+      this._scheduleLayout();
+      if (!this._restoringLayout) this.persistLayout();
+      this.bringToFront();
+      return app;
+    } catch (error) {
+      app.removeEventListener("render", onRender);
+      app.removeEventListener("position", onPosition);
+      app.removeEventListener("close", onClose);
+      if (this._childListeners.get(appId)?.app === app) this._childListeners.delete(appId);
+
+      // The old object is already closing and cannot safely be resurrected.
+      // Remove the stale tab rather than leave a map entry pointing to either
+      // a detached replacement or a defunct application.
+      if (this._tabbedApps.get(appId) === app) {
+        this.release(appId, { restorePosition: false });
+      }
       throw error;
     }
   }
@@ -1356,7 +1425,14 @@ class TabbedFoundryHost extends HandlebarsApplication {
     const tree = this._cloneLayoutNode(this._layoutTree);
     if (!tree) return null;
     const records = new Map();
+    const hasMEJOwner =
+      [...this._tabbedApps.values()].some(isMonksEnhancedJournalApplication) ||
+      (this._pendingRestore?.apps ?? []).some(isMonksEnhancedJournalRecord);
     for (const app of this._tabbedApps.values()) {
+      if (isInternalJournalPageApplication(app, hasMEJOwner)) {
+        this._removeLayoutAppId(String(app.id), tree);
+        continue;
+      }
       records.set(String(app.id), {
         id: String(app.id),
         className: app.constructor?.name ?? "",
@@ -1366,10 +1442,15 @@ class TabbedFoundryHost extends HandlebarsApplication {
         identity: getApplicationIdentity(app),
         options: getSerializableApplicationOptions(app),
         tabName: typeof app.tabName === "string" ? app.tabName : null,
-        tabGroups: cloneSerializableValue(app.tabGroups) ?? null
+        tabGroups: cloneSerializableValue(app.tabGroups) ?? null,
+        embeddedJournalPage: isMEJEmbeddedJournalPage(app)
       });
     }
     for (const record of this._pendingRestore?.apps ?? []) {
+      if (isInternalJournalPageRecord(record, hasMEJOwner)) {
+        this._removeLayoutAppId(String(record.id), tree);
+        continue;
+      }
       if (!records.has(record.id)) records.set(record.id, record);
     }
     return {
@@ -1472,7 +1553,7 @@ class TabbedFoundryHost extends HandlebarsApplication {
     return matches.length === 1 ? matches[0] : null;
   }
 
-  async restorePersistedLayout(snapshot = undefined, { cloneApplications = false } = {}) {
+  async restorePersistedLayout(snapshot = undefined) {
     if (this._restoreStarted) return;
     this._restoreStarted = true;
     if (snapshot === undefined) {
@@ -1492,34 +1573,41 @@ class TabbedFoundryHost extends HandlebarsApplication {
     this._activePaneId = snapshot.activePaneId || this._firstPane()?.id || tree.id;
     this._paneSequence = Math.max(this._paneSequence, ...this._collectLayoutIds(tree, "tabbed-pane-"));
     this._splitSequence = Math.max(this._splitSequence, ...this._collectLayoutIds(tree, "tabbed-split-"));
+    const savedRecords = snapshot.apps.filter(record => record && record.id).map(record => ({
+      id: String(record.id),
+      className: String(record.className ?? ""),
+      configId: record.configId == null ? null : String(record.configId),
+      title: String(record.title ?? ""),
+      documentUuid: record.documentUuid == null ? null : String(record.documentUuid),
+      identity: getRecordIdentity(record),
+      options: cloneSerializableValue(record.options ?? {}) ?? {},
+      tabName: record.tabName == null ? null : String(record.tabName),
+      tabGroups: cloneSerializableValue(record.tabGroups) ?? null,
+      embeddedJournalPage: record.embeddedJournalPage === true
+    }));
+    const hasMEJSession = savedRecords.some(isMonksEnhancedJournalRecord);
+    const inlinePageRecords = savedRecords.filter(record =>
+      isInternalJournalPageRecord(record, hasMEJSession)
+    );
+    for (const record of inlinePageRecords) this._removeLayoutAppId(record.id, tree);
     this._pendingRestore = {
-      apps: snapshot.apps.filter(record => record && record.id).map(record => ({
-        id: String(record.id),
-        className: String(record.className ?? ""),
-        configId: record.configId == null ? null : String(record.configId),
-        title: String(record.title ?? ""),
-        documentUuid: record.documentUuid == null ? null : String(record.documentUuid),
-        identity: getRecordIdentity(record),
-        options: cloneSerializableValue(record.options ?? {}) ?? {},
-        tabName: record.tabName == null ? null : String(record.tabName),
-        tabGroups: cloneSerializableValue(record.tabGroups) ?? null
-      }))
+      apps: savedRecords.filter(record =>
+        !isInternalJournalPageRecord(record, hasMEJSession)
+      )
     };
     this._renderWorkspace();
     for (const record of [...(this._pendingRestore?.apps ?? [])]) {
       // A corrupted older layout may contain the native Foundry UI itself.
       // Discard that stale record instead of restoring the workspace into Tabbed.
-      if (isNativeFoundryUIRecord(record)) {
+      if (isNativeFoundryUIRecord(record) || isKeepNativeApplicationRecord(record)) {
         this._removeLayoutAppId(record.id);
         this._pendingRestore.apps = this._pendingRestore.apps.filter(item => item !== record);
         continue;
       }
 
-      let app = cloneApplications
-        ? await reopenSessionApplication(record, this._sessionId)
-        : this._findRestorableApplication(record);
-      if (!cloneApplications && !app) app = await reopenKnownApplication(record);
-      if (!cloneApplications && !app) app = await reopenDocumentSheet(record);
+      let app = this._findRestorableApplication(record);
+      if (!app) app = await reopenKnownApplication(record);
+      if (!app) app = await reopenDocumentSheet(record);
 
       if (!app) {
         console.warn(
@@ -1542,7 +1630,7 @@ class TabbedFoundryHost extends HandlebarsApplication {
       }
 
       if (!this._tabbedApps.has(app.id)) {
-        const restored = await this.restorePendingApplication(app, cloneApplications ? record : null);
+        const restored = await this.restorePendingApplication(app);
         if (!restored) {
           console.warn(
             "[" + MODULE_ID + "] A aplicação " + record.title +
@@ -1561,15 +1649,296 @@ class TabbedFoundryHost extends HandlebarsApplication {
       }
     }
     this._restoringLayout = false;
-    if (cloneApplications && this._pendingRestore?.apps.length) {
-      const missing = this._pendingRestore.apps.map(record => record.title || record.className);
-      throw new Error("Não foi possível recriar todas as guias desta sessão: " + missing.join(", "));
-    }
     if (!this._pendingRestore || this._pendingRestore.apps.length === 0) {
       this._pendingRestore = null;
       await this.persistLayout();
     }
     this._renderWorkspace();
+  }
+
+  async applySessionSnapshot(snapshot) {
+    if (
+      !snapshot ||
+      snapshot.version !== 1 ||
+      !snapshot.tree ||
+      !Array.isArray(snapshot.apps) ||
+      snapshot.apps.length === 0
+    ) {
+      throw new TypeError("O macro não contém uma organização válida do Tabbed Foundry.");
+    }
+
+    const requestedTree = this._cloneLayoutNode(snapshot.tree);
+    if (!requestedTree) throw new TypeError("A organização salva contém uma estrutura de painéis inválida.");
+
+    let records = snapshot.apps.filter(record => record && record.id).map(record => ({
+      id: String(record.id),
+      className: String(record.className ?? ""),
+      configId: record.configId == null ? null : String(record.configId),
+      title: String(record.title ?? ""),
+      documentUuid: record.documentUuid == null ? null : String(record.documentUuid),
+      identity: getRecordIdentity(record),
+      options: cloneSerializableValue(record.options ?? {}) ?? {},
+      tabName: record.tabName == null ? null : String(record.tabName),
+      tabGroups: cloneSerializableValue(record.tabGroups) ?? null,
+      embeddedJournalPage: record.embeddedJournalPage === true
+    }));
+    const hasMEJSession = records.some(isMonksEnhancedJournalRecord);
+    const excludedRecords = records.filter(record =>
+      isKeepNativeApplicationRecord(record) ||
+      isInternalJournalPageRecord(record, hasMEJSession)
+    );
+    for (const record of excludedRecords) this._removeLayoutAppId(record.id, requestedTree);
+    if (excludedRecords.length) {
+      const excludedIds = new Set(excludedRecords.map(record => record.id));
+      records = records.filter(record => !excludedIds.has(record.id));
+    }
+    const recordIds = new Set(records.map(record => record.id));
+    const layoutIds = this._collectLayoutAppIds(requestedTree);
+    const uniqueLayoutIds = new Set(layoutIds);
+    if (
+      recordIds.size !== records.length ||
+      uniqueLayoutIds.size !== layoutIds.length ||
+      layoutIds.length !== records.length ||
+      [...recordIds].some(id => !uniqueLayoutIds.has(id))
+    ) {
+      throw new TypeError("As guias e os painéis do macro não correspondem entre si.");
+    }
+
+    await this.ensureDetachedWindow();
+    return this._enqueueTransition(async () => {
+      // Resolve every page before changing the current workspace. A saved
+      // preset stores identities and layout, never serialized application objects.
+      const resolved = [];
+      const seenApplications = new Set();
+      for (const record of records) {
+        let app = findSessionApplicationSource(record);
+        if (!app) app = await reopenKnownApplication(record);
+        if (!app) app = await reopenDocumentSheet(record);
+        if (!(app instanceof ApplicationV2) || app === ui?.sidebar) {
+          throw new Error("Não foi possível localizar ou reabrir a aplicação salva: " + (record.title || record.className));
+        }
+        if (seenApplications.has(app)) {
+          throw new Error("O macro aponta duas guias para a mesma instância de aplicação: " + (record.title || record.className));
+        }
+        seenApplications.add(app);
+        resolved.push({ record, app });
+      }
+
+      const mejOwner =
+        resolved.find(({ app }) => isMonksEnhancedJournalApplication(app))?.app ??
+        [...this._tabbedApps.values()].find(isMonksEnhancedJournalApplication) ??
+        null;
+
+      const previousTree = this._cloneLayoutNode(this._layoutTree);
+      const previousActivePaneId = this._activePaneId;
+      const previousApps = [...this._tabbedApps.values()];
+      const previousPositions = new Map(this._originalPositions);
+      const previousParents = new Map([
+        ...previousApps.map(app => [app, app.parent]),
+        ...resolved.map(({ app }) => [app, app.parent])
+      ]);
+      const previousHostLayouts = new Map();
+      for (const parent of previousParents.values()) {
+        if (parent instanceof TabbedFoundryHost && parent !== this && !previousHostLayouts.has(parent)) {
+          previousHostLayouts.set(parent, {
+            tree: parent._cloneLayoutNode(parent._layoutTree),
+            activePaneId: parent._activePaneId,
+            positions: new Map(parent._originalPositions)
+          });
+        }
+      }
+
+      const desiredApplications = new Set(resolved.map(entry => entry.app));
+      const transferredFromHosts = new Set();
+      const oldRestoringState = this._restoringLayout;
+      this._restoringLayout = true;
+
+      try {
+        // Pages that are not part of the selected preset return to Foundry's
+        // normal workspace; they are not closed or left orphaned in the host.
+        for (const app of previousApps) {
+          if (desiredApplications.has(app)) continue;
+
+          const pageDocument = app.document ?? app.object;
+          const documentUuid = getApplicationDocumentUuid(app);
+          const isMEJOwnedPage =
+            hasMEJSession &&
+            (
+              isJournalEntryPageApplication(app) ||
+              documentUuid?.includes(".JournalEntryPage.")
+            );
+          const isInternalJournalView =
+            isInternalJournalPageApplication(app, hasMEJSession) || isMEJOwnedPage;
+
+          if (isInternalJournalView) {
+            // A page that was previously captured as its own Tabbed tab must
+            // return to the MEJ owner, not to Foundry's main workspace.
+            // Re-open it through MEJ before releasing the stale application
+            // wrapper, and do not restore a separate window position.
+            if (isMEJOwnedPage && pageDocument && mejOwner?.open) {
+              const navigationResult = await mejOwner.open(pageDocument);
+              if (navigationResult === false) {
+                throw new Error("O Monk's Enhanced Journal recusou a página que deveria ser restaurada internamente.");
+              }
+            }
+            this.release(app.id, { restorePosition: false, closeWhenEmpty: false });
+            // release() removes the Tabbed tab/ownership styling but leaves
+            // child lifecycle cleanup to ApplicationV2.close(). Close this
+            // obsolete standalone page wrapper after MEJ has taken ownership
+            // so it cannot remain as an orphaned child of the Tabbed host.
+            if (app.rendered && typeof app.close === "function") {
+              await app.close({ force: true });
+            }
+            continue;
+          }
+
+          if (app.parent === this) await attachApplicationToMainWorkspace(app);
+          this.release(app.id, { restorePosition: true, closeWhenEmpty: false });
+        }
+
+        const mappedTree = requestedTree;
+        for (const { record, app } of resolved) {
+          if (record.id !== String(app.id)) {
+            this._replaceLayoutAppId(record.id, String(app.id), mappedTree);
+          }
+        }
+        this._layoutTree = mappedTree;
+        this._activePaneId = snapshot.activePaneId || this._firstPane()?.id || mappedTree.id;
+        this._paneSequence = Math.max(this._paneSequence, ...this._collectLayoutIds(mappedTree, "tabbed-pane-"));
+        this._splitSequence = Math.max(this._splitSequence, ...this._collectLayoutIds(mappedTree, "tabbed-split-"));
+
+        for (const { record, app } of resolved) {
+          if (app.parent instanceof TabbedFoundryHost && app.parent !== this) {
+            const sourceHost = app.parent;
+            await sourceHost._enqueueTransition(() => {
+              if (sourceHost._tabbedApps?.get(app.id) === app) {
+                sourceHost.release(app.id, { restorePosition: false, closeWhenEmpty: false });
+              }
+            });
+            transferredFromHosts.add(sourceHost);
+          }
+
+          if (this._tabbedApps.get(app.id) !== app || app.parent !== this) {
+            await this._adoptApplication(app, {}, { preserveLayout: true });
+          }
+
+          for (const [group, tab] of Object.entries(record.tabGroups ?? {})) {
+            if (typeof tab !== "string" || !tab || typeof app.changeTab !== "function") continue;
+            try {
+              app.changeTab(tab, group, { force: true });
+            } catch (error) {
+              console.warn(
+                "[" + MODULE_ID + "] Não foi possível restaurar a guia interna '" + tab +
+                "' do grupo '" + group + "' em " + record.title + ".",
+                error
+              );
+            }
+          }
+        }
+
+        // _adoptApplication may activate each reused tab as it is attached.
+        // Reapply the saved tree afterward so every pane's selected tab matches
+        // the preset exactly.
+        this._layoutTree = mappedTree;
+        this._activePaneId = snapshot.activePaneId || this._firstPane()?.id || mappedTree.id;
+        this._pendingRestore = null;
+        this._renderWorkspace();
+        this._scheduleLayout();
+        this.bringToFront();
+
+        for (const sourceHost of transferredFromHosts) {
+          if (
+            sourceHost.rendered &&
+            sourceHost._tabbedApps?.size === 0 &&
+            sourceHost.children?.size === 0
+          ) {
+            try {
+              await sourceHost.close();
+            } catch (error) {
+              console.warn("[" + MODULE_ID + "] Não foi possível fechar um host antigo que ficou vazio após a transferência.", error);
+            }
+          }
+        }
+
+        return this;
+      } catch (error) {
+        // Best-effort rollback keeps the previous workspace usable if a
+        // third-party renderChild lifecycle rejects a transfer.
+        this._layoutTree = previousTree ?? this._createPane();
+        this._activePaneId = previousActivePaneId || this._firstPane()?.id;
+        this._originalPositions = new Map(previousPositions);
+
+        for (const app of previousApps) {
+          if (this._tabbedApps.get(app.id) === app) continue;
+          try {
+            const parent = previousParents.get(app) ?? ui?.sidebar ?? workspaceAnchor;
+            if (parent instanceof TabbedFoundryHost) {
+              const saved = previousHostLayouts.get(parent);
+              if (saved) {
+                parent._layoutTree = saved.tree ?? parent._createPane();
+                parent._activePaneId = saved.activePaneId;
+                parent._originalPositions = new Map(saved.positions);
+              }
+              await parent._adoptApplication(app, {}, { preserveLayout: true });
+              if (saved) {
+                parent._layoutTree = saved.tree ?? parent._layoutTree;
+                parent._activePaneId = saved.activePaneId;
+              }
+            } else if (parent && typeof parent.renderChild === "function") {
+              await parent.renderChild(app);
+            } else {
+              await attachApplicationToMainWorkspace(app);
+            }
+          } catch (rollbackError) {
+            console.error("[" + MODULE_ID + "] Falha ao devolver uma aplicação à sua origem durante a reversão do macro.", rollbackError);
+          }
+        }
+
+        for (const { app } of resolved) {
+          const parent = previousParents.get(app);
+          if (parent !== this && app.parent !== parent) {
+            try {
+              const currentParent = app.parent;
+              if (
+                currentParent instanceof TabbedFoundryHost &&
+                currentParent !== this &&
+                currentParent._tabbedApps?.get(app.id) === app
+              ) {
+                currentParent.release(app.id, { restorePosition: false, closeWhenEmpty: false });
+              }
+              if (this._tabbedApps.get(app.id) === app) {
+                this.release(app.id, { restorePosition: false, closeWhenEmpty: false });
+              }
+              if (parent instanceof TabbedFoundryHost && parent.rendered) {
+                const saved = previousHostLayouts.get(parent);
+                if (saved) {
+                  parent._layoutTree = saved.tree ?? parent._createPane();
+                  parent._activePaneId = saved.activePaneId;
+                  parent._originalPositions = new Map(saved.positions);
+                }
+                await parent._adoptApplication(app, {}, { preserveLayout: true });
+                if (saved) {
+                  parent._layoutTree = saved.tree ?? parent._layoutTree;
+                  parent._activePaneId = saved.activePaneId;
+                }
+              } else if (parent && typeof parent.renderChild === "function") {
+                await parent.renderChild(app);
+              } else {
+                await attachApplicationToMainWorkspace(app);
+              }
+            } catch (rollbackError) {
+              console.error("[" + MODULE_ID + "] Falha ao reverter a transferência de uma guia do macro.", rollbackError);
+            }
+          }
+        }
+
+        this._renderWorkspace();
+        throw error;
+      } finally {
+        this._restoringLayout = oldRestoringState;
+        if (!oldRestoringState) await this.persistLayout({ flush: true });
+      }
+    });
   }
 
   _collectLayoutIds(node, prefix, ids = []) {
@@ -1585,11 +1954,11 @@ class TabbedFoundryHost extends HandlebarsApplication {
     return ids;
   }
 
-  async restorePendingApplication(app, recordHint = null) {
+  async restorePendingApplication(app) {
     const existingRestore = this._pendingApplicationRestores.get(app);
     if (existingRestore) return existingRestore;
 
-    const task = this._restorePendingApplication(app, recordHint);
+    const task = this._restorePendingApplication(app);
     this._pendingApplicationRestores.set(app, task);
     try {
       return await task;
@@ -1598,16 +1967,62 @@ class TabbedFoundryHost extends HandlebarsApplication {
     }
   }
 
-  async _restorePendingApplication(app, recordHint = null) {
+  async _restorePendingApplication(app) {
     const pending = this._pendingRestore;
-    if (
-      !pending ||
-      !(app instanceof ApplicationV2) ||
-      app === this ||
-      (isNativeFoundryUIApplication(app) && app.isPopout !== true)
-    ) return false;
-    let record = recordHint && pending.apps.includes(recordHint) ? recordHint : null;
-    if (record && app.constructor?.name !== record.className) return false;
+    if (!pending || !(app instanceof ApplicationV2) || app === this) return false;
+
+    const hasMEJOwner =
+      [...this._tabbedApps.values()].some(isMonksEnhancedJournalApplication) ||
+      (pending.apps ?? []).some(isMonksEnhancedJournalRecord);
+    if (isInternalJournalPageApplication(app, hasMEJOwner)) {
+      const documentUuid = getApplicationDocumentUuid(app);
+      const obsoleteRecords = pending.apps.filter(record =>
+        String(record.id) === String(app.id) ||
+        (documentUuid && record.documentUuid === documentUuid)
+      );
+      for (const record of obsoleteRecords) this._removeLayoutAppId(record.id);
+      if (obsoleteRecords.length) {
+        const obsoleteSet = new Set(obsoleteRecords);
+        pending.apps = pending.apps.filter(record => !obsoleteSet.has(record));
+        this._renderWorkspace();
+        if (pending.apps.length === 0) {
+          this._pendingRestore = null;
+          this._restoringLayout = false;
+          await this.persistLayout();
+        }
+      }
+      return false;
+    }
+
+    // Registered native HUDs/windows never become Tabbed children. If an
+    // earlier layout snapshot contained one, discard that stale record so its
+    // empty tab does not survive after the application renders natively.
+    if (isKeepNativeApplication(app)) {
+      const obsoleteRecords = pending.apps.filter(item =>
+        item.className === app.constructor?.name &&
+        (
+          String(item.id) === String(app.id) ||
+          (item.configId != null && String(item.configId) === String(app.options?.id ?? ""))
+        )
+      );
+      for (const obsoleteRecord of obsoleteRecords) this._removeLayoutAppId(obsoleteRecord.id);
+      if (obsoleteRecords.length) {
+        const obsoleteSet = new Set(obsoleteRecords);
+        pending.apps = pending.apps.filter(item => !obsoleteSet.has(item));
+        this._renderWorkspace();
+        if (pending.apps.length === 0) {
+          this._pendingRestore = null;
+          this._restoringLayout = false;
+          await this.persistLayout();
+        }
+      }
+      return false;
+    }
+
+    // The root Sidebar and native in-sidebar controllers are structural UI.
+    // Detached native pop-outs remain eligible for identity-based restoration.
+    let record = null;
+    if (isNativeFoundryUIApplication(app) && app.isPopout !== true) return false;
     const identityMatches = record ? [] : pending.apps.filter(item =>
       applicationMatchesIdentity(app, getRecordIdentity(item))
     );
@@ -2619,6 +3034,7 @@ class TabbedFoundryHost extends HandlebarsApplication {
     const originalPosition = this._originalPositions.get(id);
     this._originalPositions.delete(id);
     this._tabbedApps.delete(id);
+    game[Symbol.for("tabbed-foundry.set-application-owner")]?.(app, null);
     this._removeFromLayout(id, keepEmptyRootPane ? paneId : null);
 
     if (restorePosition && originalPosition && app.rendered) app.setPosition(originalPosition);
@@ -2865,6 +3281,7 @@ async function attachApplicationToMainWorkspace(app, options = {}) {
   }
 
   detachedFromTabbedApps.delete(app);
+  game[Symbol.for("tabbed-foundry.set-application-owner")]?.(app, null);
   workspaceAnchor = target;
   target.bringToFront?.();
   app.bringToFront?.();
@@ -2967,43 +3384,19 @@ async function openSessionSnapshot(snapshot, sessionName = "") {
     !Array.isArray(snapshot.apps) ||
     snapshot.apps.length === 0
   ) {
-    throw new TypeError("O macro não contém uma sessão válida do Tabbed Foundry.");
+    throw new TypeError("O macro não contém uma organização válida do Tabbed Foundry.");
   }
 
-  const sessionId = foundry.utils.randomID();
-  const safeName = String(sessionName || "Sessão").trim() || "Sessão";
-  const instance = new TabbedFoundryHost(
-    {
-      id: "tabbed-foundry-session-" + sessionId,
-      window: { title: "Tabbed Foundry — " + safeName }
-    },
-    { persistLayout: false, sessionId }
+  const instance = await getOrCreateHost({ restoreSavedLayout: false });
+  await instance.applySessionSnapshot(snapshot);
+  ui.notifications?.info(
+    "Organização do Tabbed Foundry aplicada: " +
+    (String(sessionName || "Sessão").trim() || "Sessão") + "."
   );
-
-  try {
-    await instance.ensureDetachedWindow();
-    await instance.restorePersistedLayout(snapshot, { cloneApplications: true });
-    if (instance._tabbedApps.size !== snapshot.apps.length) {
-      throw new Error(
-        "A sessão foi aberta com " + instance._tabbedApps.size +
-        " de " + snapshot.apps.length + " guias. A criação foi cancelada para não abrir uma sessão incompleta."
-      );
-    }
-    instance.bringToFront();
-    return instance;
-  } catch (error) {
-    try {
-      await instance.close();
-    } catch (closeError) {
-      console.warn("[" + MODULE_ID + "] Não foi possível limpar a janela incompleta da sessão.", closeError);
-    }
-    tabbedHosts.delete(instance);
-    if (tabbedHosts.size === 0) uninstallCrossRealmElementCompatibility();
-    throw error;
-  }
+  return instance;
 }
 
-async function getOrCreateHost() {
+async function getOrCreateHost({ restoreSavedLayout = true } = {}) {
   // A return-to-workspace operation temporarily attaches the host to the main
   // window. Wait for that transfer before deciding whether it needs detaching.
   if (hostCreation) return hostCreation;
@@ -3022,7 +3415,7 @@ async function getOrCreateHost() {
     host = candidate;
     try {
       await candidate.ensureDetachedWindow();
-      await candidate.restorePersistedLayout();
+      if (restoreSavedLayout) await candidate.restorePersistedLayout();
       return candidate;
     } catch (error) {
       if (host === candidate) host = null;
@@ -3043,9 +3436,10 @@ async function getOrCreateHost() {
 }
 
 async function captureApplication(app, options, nativeDetach) {
-  // Only the root Sidebar is structural workspace UI. Native directories and
-  // other core applications are eligible when the user explicitly detaches them.
+  // The root Sidebar and explicitly registered native HUDs/windows stay in
+  // Foundry's native workspace, regardless of automatic grouping settings.
   if (app === ui?.sidebar) return nativeDetach("native-root-sidebar");
+  if (isKeepNativeApplication(app)) return nativeDetach("application-registered-to-remain-native");
   if (pendingCaptures.has(app)) return pendingCaptures.get(app);
 
   let target = null;
@@ -3148,6 +3542,10 @@ function installDetachInterceptor() {
           });
         }
 
+        // Registered native HUDs/windows must keep their own Foundry window
+        // lifecycle and must not be captured as automatic Tabbed applications.
+        if (isKeepNativeApplication(this)) return nativeDetach("application-registered-to-remain-native");
+
         // detachWindow() is the explicit user request to place this application
         // in a separate window. Do not reject it solely because the application
         // is a native Foundry directory or another CONFIG.ui application.
@@ -3237,13 +3635,27 @@ Hooks.once("setup", () => {
   });
 
   game[Symbol.for("tabbed-foundry.is-native-foundry-ui-application")] = isNativeFoundryUIApplication;
+  game[Symbol.for("tabbed-foundry.is-keep-native-application")] = isKeepNativeApplication;
+  game[Symbol.for("tabbed-foundry.register-keep-native-application")] = ApplicationClass => {
+    if (typeof ApplicationClass !== "function" || !(ApplicationClass.prototype instanceof ApplicationV2)) {
+      return false;
+    }
+    keepNativeApplicationClasses.add(ApplicationClass);
+    return true;
+  };
   game[Symbol.for("tabbed-foundry.get-detach-diagnostics")] = getDetachDiagnostics;
   installDetachInterceptor();
   installAttachInterceptor();
   Hooks.on("renderApplicationV2", (app) => {
     installExternalApplicationDrag(app);
-    host?.restorePendingApplication(app).catch(error => {
-      console.warn("[" + MODULE_ID + "] Falha ao recuperar uma guia após o recarregamento.", error);
+    const activeHost = host;
+    if (!activeHost?.rendered) return;
+
+    activeHost.replaceClosingApplication(app).then(replaced => {
+      if (replaced) return;
+      return activeHost.restorePendingApplication(app);
+    }).catch(error => {
+      console.warn("[" + MODULE_ID + "] Falha ao substituir ou recuperar uma guia após a renderização.", error);
     });
   });
   Hooks.on("openDetachedWindow", () => installExternalDragSources());

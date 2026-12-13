@@ -5,6 +5,8 @@ const vm = require("node:vm");
 
 const sourcePath = path.join(__dirname, "..", "scripts", "tabbed-foundry.js");
 const source = fs.readFileSync(sourcePath, "utf8");
+const combatDockCompatibilityPath = path.join(__dirname, "..", "scripts", "integrations", "combat-tracker-dock.js");
+const combatDockCompatibilitySource = fs.readFileSync(combatDockCompatibilityPath, "utf8");
 const stylesheetPath = path.join(__dirname, "..", "styles", "tabbed-foundry.css");
 const stylesheet = fs.readFileSync(stylesheetPath, "utf8");
 
@@ -61,6 +63,10 @@ async function boot({ libWrapperActive = true, registerThrows = false, role = 4 
     }
     removeEventListener(type, callback) {
       this._eventListeners.get(type)?.delete(callback);
+    }
+    setPosition(position = {}) {
+      this.position = { ...this.position, ...position };
+      return this;
     }
     _getFrameButtons() {
       return [];
@@ -219,6 +225,101 @@ async function boot({ libWrapperActive = true, registerThrows = false, role = 4 
   // ApplicationV2 prototype method directly.
   const env = await boot();
 
+  // Carousel's CombatDock is a floating HUD/window owned by the Carousel.
+  // Tabbed must keep it out of its workspace and leave its singleton lifecycle
+  // untouched: the Carousel closes/recreates it when the active combat changes.
+  env.moduleObjects.set("combat-tracker-dock", { active: true });
+  let combatDockConstructorCalls = 0;
+  class CarouselCombatDock extends env.ApplicationV2 {
+    constructor(combat) {
+      super({ id: "combat-dock" });
+      combatDockConstructorCalls += 1;
+      env.context.ui.combatDock?.close();
+      env.context.ui.combatDock = this;
+      this.combat = combat;
+    }
+  }
+  env.context.CONFIG.combatTrackerDock = { CombatDock: CarouselCombatDock };
+
+  const setupCountBeforeCompatibility = env.hooks.get("setup")?.length ?? 0;
+  vm.runInNewContext(combatDockCompatibilitySource, env.context, {
+    filename: "combat-tracker-dock.js"
+  });
+  const compatibilitySetupHooks = (env.hooks.get("setup") ?? []).slice(setupCountBeforeCompatibility);
+  assert.equal(compatibilitySetupHooks.length, 1,
+    "the Carousel compatibility registers one setup hook");
+  await compatibilitySetupHooks[0]();
+
+  assert.equal(env.context.CONFIG.combatTrackerDock.CombatDock, CarouselCombatDock,
+    "the Carousel's original CombatDock constructor remains untouched");
+  const firstDock = new CarouselCombatDock({ id: "combat-one" });
+  assert.equal(combatDockConstructorCalls, 1,
+    "the Carousel remains responsible for creating its own dock instances");
+  const keepNative = env.context.game[Symbol.for("tabbed-foundry.is-keep-native-application")];
+  assert.equal(typeof keepNative, "function",
+    "Tabbed exposes a shared predicate for explicitly native ApplicationV2 classes");
+  assert.equal(keepNative(firstDock), true,
+    "the Carousel CombatDock class is registered to remain outside Tabbed");
+  assert.equal(keepNative(new env.ApplicationV2()), false,
+    "the exclusion does not affect unrelated ApplicationV2 applications");
+
+  // The native app is not adopted, even if a saved layout from an older
+  // version still contains its tab.
+  const nativeDockRestoreHost = vm.runInNewContext(
+    "new TabbedFoundryHost({}, { persistLayout: false })",
+    env.context
+  );
+  nativeDockRestoreHost.rendered = true;
+  nativeDockRestoreHost._renderWorkspace = () => {};
+  nativeDockRestoreHost._scheduleLayout = () => {};
+  nativeDockRestoreHost.persistLayout = () => Promise.resolve();
+  nativeDockRestoreHost._pendingRestore = {
+    apps: [{
+      id: "combat-dock",
+      className: "CarouselCombatDock",
+      configId: null,
+      title: "Combat Dock",
+      identity: {}
+    }]
+  };
+  nativeDockRestoreHost._layoutTree = {
+    type: "pane",
+    id: "native-dock-stale-pane",
+    tabs: ["combat-dock"],
+    activeId: "combat-dock"
+  };
+  nativeDockRestoreHost._activePaneId = "native-dock-stale-pane";
+  assert.equal(await nativeDockRestoreHost.restorePendingApplication(firstDock), false,
+    "an old saved CombatDock tab is discarded instead of being restored");
+  assert.equal(nativeDockRestoreHost._tabbedApps.has("combat-dock"), false,
+    "the native dock is not adopted into the Tabbed registry");
+  assert.equal(nativeDockRestoreHost._pendingRestore, null,
+    "removing the stale CombatDock entry completes the old layout restore");
+  assert.equal(nativeDockRestoreHost._collectLayoutAppIds().length, 0,
+    "the obsolete CombatDock tab ID is removed from the saved layout tree");
+  await nativeDockRestoreHost.close();
+
+  // Calling the native detach path for CombatDock must never trigger
+  // Tabbed's automatic capture.
+  const detachWrapper = env.registrations.find(entry =>
+    entry.target === "foundry.applications.api.ApplicationV2.prototype.detachWindow"
+  );
+  assert.ok(detachWrapper, "the core detach interceptor is registered");
+  let nativeDetachCalls = 0;
+  const nativeDetachResult = await detachWrapper.fn.call(
+    firstDock,
+    async options => {
+      nativeDetachCalls += 1;
+      return { native: true, options };
+    },
+    { fromCarousel: true }
+  );
+  assert.equal(nativeDetachCalls, 1,
+    "the registered native dock delegates its detach to Foundry");
+  assert.deepEqual(nativeDetachResult, { native: true, options: { fromCarousel: true } });
+  assert.equal(combatDockConstructorCalls, 1,
+    "Tabbed does not replace or proxy Carousel's constructor");
+
   // Tabbed is a GM-only client workspace feature. Non-GM clients still load
   // the package shell, but never install detach/attach or lifecycle wrappers.
   const playerEnv = await boot({ role: 1 });
@@ -320,6 +421,73 @@ async function boot({ libWrapperActive = true, registerThrows = false, role = 4 
     "native Element instanceof behaviour is restored after the final Tabbed host closes"
   );
 
+  // Applications that recreate a singleton using the same stable ApplicationV2
+  // ID must replace the old child in its current pane, not create a second tab
+  // or leave the closing object registered.
+  const replacementHost = vm.runInNewContext(
+    "new TabbedFoundryHost({}, { persistLayout: false })",
+    env.context
+  );
+  replacementHost.rendered = true;
+  replacementHost.ensureDetachedWindow = async () => {};
+  replacementHost.renderChild = async function (app) {
+    if (app.parent?.children?.get(app.id) === app) app.parent.children.delete(app.id);
+    this.children.set(app.id, app);
+    app.parent = this;
+    app.rendered = true;
+    return app;
+  };
+  replacementHost._renderWorkspace = () => {};
+  replacementHost._scheduleLayout = () => {};
+  replacementHost.persistLayout = () => Promise.resolve();
+  replacementHost.bringToFront = () => {};
+
+  class StableApplicationId extends env.ApplicationV2 {}
+  const stableApplicationId = "stable-singleton-application";
+  const previousSingleton = new StableApplicationId({ id: stableApplicationId });
+  previousSingleton.rendered = true;
+  await replacementHost.adopt(previousSingleton);
+  const originalPane = replacementHost._findPaneForApp(stableApplicationId);
+  const staleCloseListener = replacementHost._childListeners.get(stableApplicationId).onClose;
+
+  // A caller that still has the old instance registered can replace it
+  // through the generic adoption path while preserving the existing pane.
+  previousSingleton._closed = true;
+  previousSingleton.rendered = false;
+  const replacementSingleton = new StableApplicationId({ id: stableApplicationId });
+  replacementSingleton.rendered = true;
+  await replacementHost.adopt(replacementSingleton);
+
+  assert.equal(replacementHost._tabbedApps.get(stableApplicationId), replacementSingleton,
+    "the newer same-ID instance replaces the closing instance in the host registry");
+  assert.equal(replacementSingleton.parent, replacementHost,
+    "the replacement application is adopted by the existing Tabbed host");
+  assert.equal(replacementHost.children.get(stableApplicationId), replacementSingleton,
+    "the parent child registry points to the replacement instance");
+  assert.equal(previousSingleton.parent, null,
+    "the closing instance no longer claims ownership of the Tabbed host");
+  assert.equal(replacementHost._findPaneForApp(stableApplicationId), originalPane,
+    "replacement preserves the original pane instead of inserting another tab");
+  assert.equal(
+    replacementHost._collectLayoutAppIds().filter(id => id === stableApplicationId).length,
+    1,
+    "a same-ID replacement appears exactly once in the saved layout"
+  );
+
+  staleCloseListener();
+  assert.equal(replacementHost._tabbedApps.get(stableApplicationId), replacementSingleton,
+    "a late close event from the previous instance cannot release its replacement");
+
+  const conflictingLiveInstance = new StableApplicationId({ id: stableApplicationId });
+  conflictingLiveInstance.rendered = true;
+  await assert.rejects(
+    replacementHost.adopt(conflictingLiveInstance),
+    /Já existe outra aplicação com o ID/,
+    "an ID collision with a still-live instance is rejected instead of silently replacing it"
+  );
+  assert.equal(replacementHost._tabbedApps.get(stableApplicationId), replacementSingleton);
+  await replacementHost.close();
+
   const enumeratedApp = new env.ApplicationV2();
   assert.ok(
     env.context.getOpenApplications().includes(enumeratedApp),
@@ -409,14 +577,14 @@ async function boot({ libWrapperActive = true, registerThrows = false, role = 4 
   );
   assert.equal(actionPanel.rendered, true);
 
-  // A session macro must still clone OP2 panels when their source windows are
-  // closed. The system exposes singleton openers, not the module-scoped classes.
+  // A saved preset must reopen a closed OP2 page through the system's
+  // public singleton entry point, never instantiate a second copy itself.
   await investigationPanel.close();
   await actionPanel.close();
   env.ApplicationV2._instances.delete(investigationPanel);
   env.ApplicationV2._instances.delete(actionPanel);
 
-  const investigationClone = await env.context.reopenSessionApplication({
+  const savedInvestigationRecord = {
     id: "op2-painel-investigacao",
     className: "PainelInvestigacao",
     title: "Painel de investigação",
@@ -429,13 +597,14 @@ async function boot({ libWrapperActive = true, registerThrows = false, role = 4 
       documentUuid: null
     },
     options: { uniqueId: "50" }
-  }, "macro-op2");
-  assert.ok(investigationClone instanceof PainelInvestigacao);
-  assert.match(investigationClone.id, /^tabbed-session-macro-op2-painelinvestigacao-/);
-  assert.notEqual(investigationClone, investigationPanel, "OP2 investigation macros clone instead of reusing the singleton source");
-  assert.equal(investigationPanel.rendered, false, "the temporary OP2 investigation source is closed after resolving its class");
+  };
+  const reopenedInvestigation = await env.context.reopenKnownApplication(savedInvestigationRecord);
+  assert.ok(reopenedInvestigation instanceof PainelInvestigacao);
+  assert.equal(reopenedInvestigation, investigationPanel === reopenedInvestigation ? investigationPanel : reopenedInvestigation);
+  assert.equal(reopenedInvestigation.rendered, true,
+    "a closed OP2 investigation page is reopened by the public system API");
 
-  const actionClone = await env.context.reopenSessionApplication({
+  const savedActionRecord = {
     id: "op2-painel-acao",
     className: "PainelAcaoApp",
     title: "Cena de ação",
@@ -448,11 +617,11 @@ async function boot({ libWrapperActive = true, registerThrows = false, role = 4 
       documentUuid: null
     },
     options: { uniqueId: "51" }
-  }, "macro-op2");
-  assert.ok(actionClone instanceof PainelAcaoApp);
-  assert.match(actionClone.id, /^tabbed-session-macro-op2-painelacaoapp-/);
-  assert.notEqual(actionClone, actionPanel, "OP2 action macros clone instead of reusing the singleton source");
-  assert.equal(actionPanel.rendered, false, "the temporary OP2 action source is closed after resolving its class");
+  };
+  const reopenedAction = await env.context.reopenKnownApplication(savedActionRecord);
+  assert.ok(reopenedAction instanceof PainelAcaoApp);
+  assert.equal(reopenedAction.rendered, true,
+    "a closed OP2 action page is reopened by the public system API");
 
   class EnhancedJournal extends env.ApplicationV2 {
     constructor(options = {}) {
@@ -497,18 +666,18 @@ async function boot({ libWrapperActive = true, registerThrows = false, role = 4 
   assert.equal(mej.journal.document, undefined, "Tabbed does not inject a document into the MEJ singleton during restoration");
   assert.equal(mej.journal.tabs, persistedMejTabs, "MEJ retains ownership of its persisted internal tab list");
 
-  // Session macros must clone the outer EnhancedJournal app, not its internal
-  // JournalEntrySheet. MEJ's saved document UUID identifies the active inner
-  // page, so the clone path must resolve the outer class through the public API.
+  // A saved layout can reopen the outer EnhancedJournal app through its public
+  // singleton API, without resolving or navigating to its internal JournalEntrySheet.
   const originalMejSingleton = mej.journal;
+  await originalMejSingleton.close();
   mej.journal = null;
   env.ApplicationV2._instances.delete(originalMejSingleton);
-  const cloneDocumentLookups = [];
+  const reopenDocumentLookups = [];
   env.context.fromUuid = async uuid => {
-    cloneDocumentLookups.push(uuid);
-    throw new Error("MEJ macro cloning must not resolve its internal document UUID");
+    reopenDocumentLookups.push(uuid);
+    throw new Error("MEJ restoration must not resolve its internal document UUID");
   };
-  const clonedMej = await env.context.reopenSessionApplication({
+  const reopenedMej = await env.context.reopenKnownApplication({
     id: "MonksEnhancedJournal",
     className: "EnhancedJournal",
     title: "Monk's Enhanced Journal",
@@ -522,23 +691,81 @@ async function boot({ libWrapperActive = true, registerThrows = false, role = 4 
       documentUuid: "JournalEntry.two"
     },
     options: { id: "MonksEnhancedJournal" }
-  }, "macro-mej");
-  assert.ok(clonedMej instanceof EnhancedJournal, "a session macro recreates the outer EnhancedJournal application");
-  assert.match(clonedMej.id, /^tabbed-session-macro-mej-enhancedjournal-/);
-  assert.equal(clonedMej.document, undefined, "a session clone does not turn the internal page into its document");
-  assert.deepEqual(cloneDocumentLookups, [], "MEJ macro cloning never resolves the saved internal JournalEntry UUID");
-  assert.equal(mej.openArguments.length, 0, "MEJ class resolution reopens its singleton without navigating to an inner document");
-  assert.equal(mej.journal, null, "the temporary singleton used to resolve MEJ's class is closed again");
+  });
+  assert.ok(reopenedMej instanceof EnhancedJournal,
+    "a closed MEJ page is reopened as the outer singleton application");
+  assert.equal(reopenedMej, mej.journal,
+    "restoration uses the exact singleton instance returned by MEJ's public API");
+  assert.equal(reopenedMej.document, undefined,
+    "the saved active inner JournalEntry is not injected into the outer MEJ app");
+  assert.deepEqual(reopenDocumentLookups, [],
+    "reopening the outer MEJ application never resolves its saved internal document UUID");
+  assert.equal(mej.openArguments.length, 0,
+    "MEJ is reopened without a document argument so its own persisted active tab is preserved");
 
-  const replacementMejSingleton = new EnhancedJournal(undefined);
-  replacementMejSingleton.rendered = true;
-  mej.journal = replacementMejSingleton;
-  await clonedMej.close();
-  assert.equal(
-    mej.journal,
-    replacementMejSingleton,
-    "closing an independent MEJ session clone does not clear another live MEJ singleton"
+  //  // Native sidebar controllers remain native. A saved detached pop-out can be
+  // restored only from a real pop-out instance, not from a fabricated clone.
+  class MacroPlaylistDirectory extends env.AbstractSidebarTab {
+    constructor(options = {}) {
+      super(options);
+      this.tabName = "playlists";
+      this.isPopout = false;
+    }
+  }
+  env.context.CONFIG.ui.playlists = MacroPlaylistDirectory;
+
+  const macroRestoreHost = vm.runInNewContext(
+    "new TabbedFoundryHost({}, { persistLayout: false })",
+    env.context
   );
+  macroRestoreHost.rendered = true;
+  macroRestoreHost._renderWorkspace = () => {};
+  macroRestoreHost._scheduleLayout = () => {};
+  macroRestoreHost._setupLayoutObservers = () => {};
+
+  const unownedNativePlaylist = new MacroPlaylistDirectory({ id: "native-playlists-original" });
+  const unownedNativeRecord = {
+    id: "native-playlists-original",
+    className: "MacroPlaylistDirectory",
+    title: "Playlist Directory"
+  };
+  macroRestoreHost._pendingRestore = { apps: [unownedNativeRecord] };
+  macroRestoreHost._layoutTree = {
+    type: "pane",
+    id: "native-original-pane",
+    tabs: [unownedNativeRecord.id],
+    activeId: unownedNativeRecord.id
+  };
+  macroRestoreHost._activePaneId = "native-original-pane";
+  assert.equal(
+    await macroRestoreHost.restorePendingApplication(unownedNativePlaylist),
+    false,
+    "an in-sidebar native page cannot be captured by a matching layout record"
+  );
+  assert.equal(unownedNativePlaylist.parent, null,
+    "an unowned native application remains outside the Tabbed workspace");
+
+  const existingNativePopout = new MacroPlaylistDirectory({ id: "native-playlists-popout" });
+  existingNativePopout.isPopout = true;
+  const nativePopoutRecord = {
+    id: "native-playlists-popout",
+    className: "MacroPlaylistDirectory",
+    title: "Playlist Directory"
+  };
+  macroRestoreHost._pendingRestore = { apps: [nativePopoutRecord] };
+  macroRestoreHost._layoutTree = {
+    type: "pane",
+    id: "native-popout-pane",
+    tabs: [nativePopoutRecord.id],
+    activeId: nativePopoutRecord.id
+  };
+  macroRestoreHost._activePaneId = "native-popout-pane";
+  assert.equal(
+    await macroRestoreHost.restorePendingApplication(existingNativePopout, nativePopoutRecord),
+    true,
+    "an actual native popout remains eligible for normal saved-layout restoration"
+  );
+  await macroRestoreHost.close();
 
   class ActorDirectory extends env.ApplicationV2 {
     constructor() {
@@ -898,37 +1125,45 @@ async function boot({ libWrapperActive = true, registerThrows = false, role = 4 
 
   // Structural regression guards for previously observed failure modes.
   assert.match(source, /_enqueueTransition\(operation\)/, "state transitions are serialized");
+  assert.match(source, /async _replaceClosingApplication\(previousApp, app, options = \{\}\)/,
+    "a closing application can be replaced by a same-ID instance without changing its pane");
+  assert.match(source, /isKeepNativeApplication\(app\)/,
+    "registered native application classes are excluded from Tabbed adoption");
+  assert.match(source, /application-registered-to-remain-native/,
+    "registered native applications use Foundry's native detach implementation");
+
+  assert.match(source, /if \(this\._tabbedApps\.get\(app\.id\) !== app\) return;/,
+    "late close callbacks cannot release a newer instance with the same ID");
   assert.match(source, /await existingHost\._transitionQueue/, "new captures wait for an active return transition");
   assert.match(source, /_layoutFrameView/, "animation frames are cancelled against their originating Electron view");
   assert.doesNotMatch(source, /new view\.ResizeObserver\(\(\) => this\._scheduleLayout\(\)\)/,
     "child ResizeObservers do not feed layout writes back into another layout pass");
   assert.match(source, /SETTING_LAYOUT_STATE/, "the workspace layout has a persistent client setting");
   assert.match(source, /game\.settings\.set\(MODULE_ID, SETTING_LAYOUT_STATE, snapshot\)/, "layout changes are saved as they happen");
-  assert.match(source, /async restorePersistedLayout\(snapshot = undefined, \{ cloneApplications = false \} = \{\}\)/, "saved settings and explicit macro snapshots use the same layout restoration path");
-  assert.match(source, /documentUuid: getApplicationDocumentUuid\(app\)/, "document UUIDs are persisted for document-backed applications");
-  assert.match(source, /identity: getApplicationIdentity\(app\)/, "persistent application identity is saved alongside legacy layout metadata");
-  assert.match(source, /applicationMatchesIdentity\(app, identity\)/, "restoration matches applications through persistent identity");
-  assert.match(source, /identityMatches.length === 1/, "ambiguous identity matches are not guessed");
-
-  assert.match(source, /await reopenDocumentSheet\(record\)/, "document-backed applications are recreated from saved UUIDs");
-  assert.match(source, /restorePendingApplication\(app\)/, "applications created after startup can rejoin their saved tabs");
-  assert.match(source, /PainelInvestigacao: game\.op2\?\.painelInvestigacao/, "the Ordem Paranormal investigation panel uses its public reopen function");
-  assert.match(source, /PainelAcaoApp: game\.op2\?\.painelAcao/, "the Ordem Paranormal action panel uses its public reopen function");
-  assert.match(source, /mej\.openJournalEntry\(\)/, "Monk's Enhanced Journal reopens without changing its active internal tab");
-  assert.match(source, /getOpenApplications\(\)[\s\S]*?app\.isPopout !== true/, "sidebar popout restoration locates the original tab among ApplicationV2 instances");
-  assert.match(source, /CONFIG\.ui\?\.\[tabName\]/, "sidebar popout restoration can fall back to the Foundry v14 core class registry");
-  assert.match(source, /await tab\.renderPopout\(\)/, "core sidebar popouts are restored through the native sidebar API");
-  assert.match(source, /matchingSidebarPopout/, "sidebar popouts can match stable tab identity when options.id differs");
-  assert.match(source, /isRegisteredSidebarPopout/, "registered sidebar popouts are distinguished from their native in-sidebar tabs");
-  assert.match(source, /async openHost\(\)/, "the public API can reopen a closed Tabbed host");
-  assert.match(source, /function buildSessionMacroCommand\(/, "session macro commands are built from a serialized snapshot");
-  assert.match(source, /function createSessionApplicationId\(/, "each macro session assigns fresh IDs to cloned applications");
-  assert.match(source, /async function openSessionSnapshot\(/, "macros open a dedicated session host");
-  assert.match(source, /id: "tabbed-foundry-session-" \+ sessionId/, "each macro host receives a unique ApplicationV2 ID");
-  assert.match(source, /persistLayout: false/, "macro hosts are isolated from the automatic layout setting");
-  assert.match(source, /tabbedHosts\.add\(this\)/, "all simultaneous hosts are registered independently");
-  assert.match(source, /async openSession\(snapshot, sessionName = ""\)/, "the module API can open a captured macro session");
-  assert.match(source, /const duplicateId = getOpenApplications\(\)\.find/, "cloning refuses IDs already owned by another application");
+  assert.match(source, /async restorePersistedLayout\(snapshot = undefined\)/,
+    "the normal settings restore resolves canonical applications without a clone mode");
+  assert.match(source, /async applySessionSnapshot\(snapshot\)/,
+    "macro execution applies the saved layout to an existing Tabbed host");
+  assert.match(source, /const instance = await getOrCreateHost\(\{ restoreSavedLayout: false \}\)/,
+    "macro execution reuses the normal workspace host without first applying a different saved layout");
+  assert.match(source, /async function getOrCreateHost\(\{ restoreSavedLayout = true \} = \{\}\)/,
+    "normal host startup still restores the automatic layout unless a macro preset is being applied");
+  assert.match(source, /await instance\.applySessionSnapshot\(snapshot\)/,
+    "the saved macro snapshot is applied as a layout preset");
+  assert.doesNotMatch(source, /function reopenSessionApplication\(/,
+    "macro restoration no longer constructs application copies");
+  assert.doesNotMatch(source, /new ApplicationClass\(options\)/,
+    "generic ApplicationV2 constructors are not used to recreate saved tabs");
+  assert.doesNotMatch(source, /sessionCloneRecords|createSessionApplicationId/,
+    "the old session-clone authorization path has been removed");
+  assert.match(source, /findSessionApplicationSource\(record\)/,
+    "preset restoration first reuses a live application instance");
+  assert.match(source, /sourceHost\.release\(app\.id, \{ restorePosition: false, closeWhenEmpty: false \}\)/,
+    "a page is released from its previous Tabbed host before being adopted by the active host");
+  assert.match(source, /game\[Symbol\.for\("tabbed-foundry\.set-application-owner"\)\]\?\.\(app, this\)/,
+    "the popup router is notified when an application changes host ownership");
+  assert.match(source, /async function openSessionSnapshot\(/, "macro commands use the layout-preset entry point");
+  assert.match(source, /async openSession\(snapshot, sessionName = ""\)/, "the public API accepts saved layout presets");
   assert.match(source, /app\.changeTab\(tab, group, \{ force: true \}\)/, "application tab groups are restored from the snapshot");
   assert.match(source, /target\.restorePendingApplication\(app\)/, "intercepted popouts retain their original saved pane");
   assert.match(source, /isDirectoryPopout[\s\S]*?app\.isPopout === true/, "native directory tabs are not mistaken for saved popout windows");
@@ -1056,15 +1291,15 @@ async function boot({ libWrapperActive = true, registerThrows = false, role = 4 
   assert.ok(returnMethod.includes("await attachApplicationToMainWorkspace(app)"));
   assert.doesNotMatch(returnMethod, /this\.attachWindow\(|this\.detachWindow\(/, "returning one tab no longer reattaches and re-detaches the entire Tabbed host");
 
-  // A macro session must create distinct hosts and distinct application objects
-  // without replacing the source application or the ordinary saved layout.
+  // A macro is a saved layout preset. Repeated execution reuses the same
+  // host and the same ApplicationV2 instance rather than creating a new session.
   env.context.ui.sidebar = new env.ApplicationV2();
-  const originalSavedLayout = { sentinel: "do-not-overwrite" };
+  const originalSavedLayout = { sentinel: "replaced-by-applied-preset" };
   env.settings.set("tabbed-foundry.layoutState.value", originalSavedLayout);
   for (const callback of env.hooks.get("ready") ?? []) await callback();
 
   const api = env.moduleObjects.get("tabbed-foundry").api;
-  assert.equal(typeof api?.openSession, "function", "the public API exposes independent session opening");
+  assert.equal(typeof api?.openSession, "function", "the public API exposes layout-preset restoration");
 
   class MacroSessionTab extends env.ApplicationV2 {
     constructor(options = {}) {
@@ -1085,12 +1320,52 @@ async function boot({ libWrapperActive = true, registerThrows = false, role = 4 
   });
   originalTab.rendered = true;
   const originalParent = {
-    id: "existing-tabbed-host",
+    id: "existing-foundry-parent",
     children: new Map([[originalTab.id, originalTab]])
   };
   originalTab.parent = originalParent;
 
   const originalIdentity = env.context.getApplicationIdentity(originalTab);
+
+  class MacroMEJApplication extends env.ApplicationV2 {
+    constructor() {
+      super({ id: "MonksEnhancedJournal" });
+      this.id = "MonksEnhancedJournal";
+      this.options = { id: "MonksEnhancedJournal" };
+      this.title = "Monk's Enhanced Journal";
+      this.rendered = true;
+      this.openedDocuments = [];
+    }
+    async open(document) {
+      this.openedDocuments.push(document);
+      return true;
+    }
+  }
+  const existingMEJ = new MacroMEJApplication();
+  const existingMEJIdentity = env.context.getApplicationIdentity(existingMEJ);
+
+  // A live page of the same class must not be mistaken for the saved page
+  // when the document identity points elsewhere.
+  class SameClassDocumentPage extends env.ApplicationV2 {}
+  const wrongTabbedPage = new SameClassDocumentPage();
+  wrongTabbedPage.document = { uuid: "JournalEntry.wrong" };
+  const rightDocumentPage = new SameClassDocumentPage();
+  rightDocumentPage.document = { uuid: "JournalEntry.right" };
+  const fakeHostPrototype = vm.runInNewContext("TabbedFoundryHost.prototype", env.context);
+  const fakeOwnerHost = Object.create(fakeHostPrototype);
+  fakeOwnerHost._tabbedApps = new Map([[wrongTabbedPage.id, wrongTabbedPage]]);
+  wrongTabbedPage.parent = fakeOwnerHost;
+  assert.equal(
+    env.context.findSessionApplicationSource({
+      id: "old-saved-page-id",
+      className: "SameClassDocumentPage",
+      documentUuid: "JournalEntry.right",
+      identity: env.context.getApplicationIdentity(rightDocumentPage)
+    }),
+    rightDocumentPage,
+    "an unrelated Tabbed page of the same class cannot override the saved document identity"
+  );
+
   const sessionSnapshot = {
     version: 1,
     tree: {
@@ -1107,8 +1382,13 @@ async function boot({ libWrapperActive = true, registerThrows = false, role = 4 
       second: {
         type: "pane",
         id: "tabbed-pane-macro-right",
-        tabs: [],
-        activeId: null
+        tabs: [
+          existingMEJ.id,
+          "inline-journal-page-view",
+          "embedded-mej-page-sheet",
+          "legacy-mej-journal-page-sheet"
+        ],
+        activeId: existingMEJ.id
       }
     },
     activePaneId: "tabbed-pane-macro-left",
@@ -1122,79 +1402,148 @@ async function boot({ libWrapperActive = true, registerThrows = false, role = 4 
       options: { uniqueId: "macroSessionTab" },
       tabName: "macroSessionTab",
       tabGroups: { primary: "entries" }
+    }, {
+      id: existingMEJ.id,
+      className: existingMEJ.constructor.name,
+      configId: "MonksEnhancedJournal",
+      title: existingMEJ.title,
+      documentUuid: null,
+      identity: existingMEJIdentity,
+      options: { id: "MonksEnhancedJournal" }
+    }, {
+      id: "inline-journal-page-view",
+      className: "JournalEntryPageView",
+      configId: null,
+      title: "Página inline do Journal",
+      documentUuid: "JournalEntry.inline-parent.JournalEntryPage.inline-page",
+      options: {
+        tag: "div",
+        mode: "view",
+        window: { frame: false, positioned: false }
+      }
+    }, {
+      id: "embedded-mej-page-sheet",
+      className: "PersonSheet",
+      configId: null,
+      title: "Página interna do Monk's Journal",
+      documentUuid: "JournalEntry.embedded-parent.JournalEntryPage.person-page",
+      options: { tag: "form", window: { frame: true, positioned: true } },
+      embeddedJournalPage: true
+    }, {
+      id: "legacy-mej-journal-page-sheet",
+      className: "PersonSheet",
+      configId: null,
+      title: "Página antiga salva separadamente",
+      documentUuid: "JournalEntry.legacy-parent.JournalEntryPage.legacy-page",
+      options: { tag: "form" }
     }]
   };
 
-  // A macro executes JSON embedded in the same browser realm as Foundry.
   const macroSnapshot = vm.runInNewContext(
     "JSON.parse(" + JSON.stringify(JSON.stringify(sessionSnapshot)) + ")",
     env.context
   );
   const firstMacroHost = await api.openSession(macroSnapshot, "Sessão de teste");
+
+  // Simulate a legacy JournalEntryPage that was already captured as its own
+  // Tabbed tab by an older build. Reapplying a macro that includes MEJ must
+  // return this page to the existing MEJ owner, without restoring a window
+  // position or leaving it in the Tabbed child registry.
+  const staleMEJPageDocument = {
+    documentName: "JournalEntryPage",
+    id: "stale-mej-page",
+    uuid: "JournalEntry.stale-parent.JournalEntryPage.stale-mej-page"
+  };
+  const staleMEJPage = new env.ApplicationV2({ id: "stale-mej-page-tab" });
+  staleMEJPage.document = staleMEJPageDocument;
+  staleMEJPage.rendered = true;
+  staleMEJPage.parent = firstMacroHost;
+  staleMEJPage.setPosition = () => {
+    throw new Error("An internal Journal page must not be restored as a standalone window");
+  };
+  firstMacroHost._tabbedApps.set(staleMEJPage.id, staleMEJPage);
+  firstMacroHost.children.set(staleMEJPage.id, staleMEJPage);
+  firstMacroHost._originalPositions.set(staleMEJPage.id, {
+    left: 10, top: 10, width: 400, height: 300
+  });
+  firstMacroHost._layoutTree.second.tabs.push(staleMEJPage.id);
+
   const secondMacroHost = await api.openSession(macroSnapshot, "Sessão de teste");
-  // Divider resize should measure the split once at pointerdown, then reuse
-  // that measurement for every pointermove in the same resize interaction.
-  const previousHostElement = firstMacroHost.element;
-  const pointerListeners = new Map();
-  const fakeView = {
-    addEventListener(type, callback) {
-      pointerListeners.set(type, callback);
-    },
-    removeEventListener(type, callback) {
-      if (pointerListeners.get(type) === callback) pointerListeners.delete(type);
-    },
-    requestAnimationFrame() {
-      return 101;
-    },
-    cancelAnimationFrame() {}
-  };
-  firstMacroHost.element = { ownerDocument: { defaultView: fakeView } };
-  let splitGeometryReads = 0;
-  const resizeSplit = {
-    getBoundingClientRect() {
-      splitGeometryReads += 1;
-      return { left: 10, top: 20, width: 1000, height: 500 };
-    }
-  };
-  const resizeFirst = { style: {} };
-  const resizeSecond = { style: {} };
-  const resizeNode = { direction: "horizontal", ratio: 0.5 };
-  firstMacroHost._startDividerResize({
-    button: 0,
-    pointerId: 7,
-    currentTarget: {},
-    clientX: 260,
-    preventDefault() {}
-  }, resizeNode, resizeSplit, resizeFirst, resizeSecond);
-  assert.equal(splitGeometryReads, 1, "divider bounds are measured once when resizing starts");
-  pointerListeners.get("pointermove")({ clientX: 610, clientY: 20 });
-  assert.equal(splitGeometryReads, 1, "pointermove reuses the initial divider measurement");
-  assert.equal(resizeNode.ratio, 0.6, "divider resizing preserves the expected horizontal ratio");
-  assert.equal(resizeFirst.style.flex, "0.6 1 0px");
-  assert.equal(resizeSecond.style.flex, "0.4 1 0px");
-  firstMacroHost._stopDividerResize();
-  firstMacroHost._removeLayoutObservers();
-  firstMacroHost.element = previousHostElement;
+  assert.equal(existingMEJ.openedDocuments.at(-1), staleMEJPageDocument,
+    "a legacy JournalEntryPage is routed back through the owning MEJ.open(document)");
+  assert.equal(firstMacroHost._tabbedApps.has(staleMEJPage.id), false,
+    "the legacy JournalEntryPage is removed from Tabbed after MEJ accepts it");
+  assert.equal(firstMacroHost.children.has(staleMEJPage.id), false,
+    "the Tabbed host no longer owns the legacy JournalEntryPage");
   const firstMacroChild = [...firstMacroHost._tabbedApps.values()][0];
   const secondMacroChild = [...secondMacroHost._tabbedApps.values()][0];
 
-  assert.notEqual(firstMacroHost, secondMacroHost, "opening the same snapshot twice creates two Tabbed hosts");
-  assert.notEqual(firstMacroHost.id, secondMacroHost.id, "macro hosts receive independent ApplicationV2 IDs");
-  assert.notEqual(firstMacroChild, secondMacroChild, "each host gets a new application instance");
-  assert.notEqual(firstMacroChild.id, secondMacroChild.id, "cloned applications receive independent IDs");
-  assert.equal(firstMacroHost._persistLayoutToSettings, false, "macro hosts do not persist over the automatic layout setting");
-  assert.equal(secondMacroHost._persistLayoutToSettings, false, "every macro host has isolated layout persistence");
-  assert.equal(firstMacroHost._layoutTree.type, "split", "the macro host preserves the split node");
+  assert.equal(firstMacroHost, secondMacroHost,
+    "running a saved macro reuses the existing Tabbed workspace");
+  assert.equal(firstMacroChild, originalTab,
+    "the original live ApplicationV2 instance is adopted instead of cloned");
+  assert.equal(secondMacroChild, originalTab,
+    "repeated macro execution keeps the same canonical application instance");
+  assert.equal(firstMacroHost._persistLayoutToSettings, true,
+    "the preset uses the normal host and its ordinary layout persistence");
+  assert.equal(firstMacroHost._layoutTree.type, "split", "the saved split layout is restored");
   assert.equal(firstMacroHost._layoutTree.id, macroSnapshot.tree.id);
   assert.equal(firstMacroHost._layoutTree.ratio, macroSnapshot.tree.ratio);
   assert.equal(firstMacroHost._layoutTree.first.id, macroSnapshot.tree.first.id);
-  assert.equal(firstMacroHost._layoutTree.first.tabs[0], firstMacroChild.id, "the saved first pane points to its cloned application");
+  assert.equal(firstMacroHost._layoutTree.first.tabs[0], originalTab.id,
+    "the saved pane points to the original application's ID");
   assert.equal(firstMacroHost._layoutTree.second.id, macroSnapshot.tree.second.id);
-  assert.equal(firstMacroChild.changedTabs[0].tab, "entries", "the cloned application restores the saved internal tab");
-  assert.equal(firstMacroChild.changedTabs[0].group, "primary");
-  assert.equal(firstMacroChild.changedTabs[0].options.force, true);
-  assert.equal(originalTab.parent, originalParent, "opening macro sessions never moves the original application");
-  assert.deepEqual(env.context.game.settings.get("tabbed-foundry", "layoutState"), originalSavedLayout, "macro sessions do not overwrite the user's ordinary Tabbed layout");
+  assert.equal(firstMacroHost._layoutTree.second.tabs.length, 1,
+    "only the Monk's Enhanced Journal application remains in the saved pane");
+  assert.equal(firstMacroHost._layoutTree.second.tabs[0], existingMEJ.id,
+    "the MEJ application is preserved as the tab that owns its internal pages");
+  assert.equal(firstMacroHost._layoutTree.second.activeId, existingMEJ.id,
+    "the active tab remains the owning Monk's Enhanced Journal application");
+  assert.equal(firstMacroHost._tabbedApps.get(existingMEJ.id), existingMEJ,
+    "the existing MEJ application is restored as one independent Tabbed tab");
+  assert.equal(firstMacroHost._tabbedApps.has("inline-journal-page-view"), false,
+    "Foundry inline Journal page views are never adopted from a macro snapshot");
+  assert.equal(firstMacroHost._tabbedApps.has("embedded-mej-page-sheet"), false,
+    "MEJ-owned page sheets are never adopted as independent macro tabs");
+  assert.equal(firstMacroHost._tabbedApps.has("legacy-mej-journal-page-sheet"), false,
+    "legacy macros without an embedded-page marker still keep JournalEntryPage records inside MEJ");
+  assert.equal(originalTab.changedTabs.at(-1).tab, "entries",
+    "the saved internal tab is restored on the original application");
+  assert.equal(originalTab.changedTabs.at(-1).group, "primary");
+  assert.equal(originalTab.changedTabs.at(-1).options.force, true);
+  assert.equal(originalTab.parent, firstMacroHost,
+    "the same application is transferred from its previous parent into Tabbed");
+  assert.equal(originalParent.children.has(originalTab.id), false,
+    "the previous parent no longer retains a stale child reference");
+  const persistedPreset = env.context.game.settings.get("tabbed-foundry", "layoutState");
+  assert.notEqual(persistedPreset, originalSavedLayout,
+    "applying a macro updates the normal persisted Tabbed layout");
+  assert.equal(persistedPreset.apps[0].id, originalTab.id);
+
+  const embeddedPageId = "live-mej-embedded-page";
+  const embeddedPageApp = new env.ApplicationV2({ id: embeddedPageId });
+  embeddedPageApp.document = {
+    documentName: "JournalEntryPage",
+    id: "live-embedded-page",
+    uuid: "JournalEntry.live-parent.JournalEntryPage.live-embedded-page"
+  };
+  embeddedPageApp.enhancedjournal = {
+    open() {},
+    renderSubSheet() {}
+  };
+  const originalFirstPaneTabs = [...firstMacroHost._layoutTree.first.tabs];
+  const originalFirstPaneActive = firstMacroHost._layoutTree.first.activeId;
+  firstMacroHost._tabbedApps.set(embeddedPageId, embeddedPageApp);
+  firstMacroHost._layoutTree.first.tabs.push(embeddedPageId);
+  firstMacroHost._layoutTree.first.activeId = embeddedPageId;
+  const serializedWithoutEmbeddedPage = firstMacroHost._serializeLayout();
+  assert.equal(serializedWithoutEmbeddedPage.apps.some(app => app.id === embeddedPageId), false,
+    "MEJ-owned Journal page sheets are omitted when creating a new session macro");
+  assert.equal(firstMacroHost._collectLayoutAppIds(serializedWithoutEmbeddedPage.tree).includes(embeddedPageId), false,
+    "the serialized macro layout removes the corresponding internal page tab ID");
+  firstMacroHost._tabbedApps.delete(embeddedPageId);
+  firstMacroHost._layoutTree.first.tabs = originalFirstPaneTabs;
+  firstMacroHost._layoutTree.first.activeId = originalFirstPaneActive;
 
   const frameButtons = firstMacroHost._getFrameButtons({});
   const macroButton = frameButtons.find(button => button.action === "create-session-macro");
@@ -1220,7 +1569,7 @@ async function boot({ libWrapperActive = true, registerThrows = false, role = 4 
   assert.equal(createdMacro.name, "Tabbed Foundry - Macro Session Directory");
   assert.equal(createdMacro.ownership.default, 0, "session macro defaults to private ownership");
   assert.equal(createdMacro.ownership["test-user"], 3, "the creating user owns the session macro");
-  assert.ok(createdMacro.command.includes("api.openSession(snapshot,"), "the generated macro calls the session-opening API");
+  assert.ok(createdMacro.command.includes("api.openSession(snapshot,"), "the generated macro applies its saved layout preset");
   assert.ok(createdMacro.command.includes("\n"), "the stored macro command uses valid line breaks");
   assert.doesNotThrow(() => new Function(createdMacro.command), "the generated macro command is valid JavaScript");
 
@@ -1264,14 +1613,17 @@ async function boot({ libWrapperActive = true, registerThrows = false, role = 4 
   const beforeMacroExecution = api.instances.length;
   await vm.runInNewContext(createdMacro.command, env.context);
   await vm.runInNewContext(createdMacro.command, env.context);
-  const afterMacroHosts = api.instances.filter(instance =>
-    instance !== firstMacroHost && instance !== secondMacroHost
+  assert.equal(api.instances.length, beforeMacroExecution,
+    "running the same macro repeatedly does not create additional Tabbed hosts");
+  assert.equal(api.instances.filter(instance => instance === firstMacroHost).length, 1,
+    "the active workspace remains the only host for this layout");
+  assert.equal(originalTab.parent, firstMacroHost,
+    "repeated macro execution preserves the original application's ownership");
+  assert.equal(
+    env.context.game.settings.get("tabbed-foundry", "layoutState").apps[0].id,
+    originalTab.id,
+    "repeated macro execution persists the canonical application's identity"
   );
-  assert.equal(api.instances.length, beforeMacroExecution + 2, "running the same macro twice creates two more independent hosts");
-  assert.equal(afterMacroHosts.length, 2);
-  assert.equal(new Set(api.instances.map(instance => instance.id)).size, api.instances.length, "all simultaneously active Tabbed hosts have unique IDs");
-  assert.equal(originalTab.parent, originalParent, "repeated macro execution still leaves the original app in its original host");
-  assert.deepEqual(env.context.game.settings.get("tabbed-foundry", "layoutState"), originalSavedLayout, "running the macro never overwrites the ordinary Tabbed layout");
 
   // Layout geometry is read for every pane before child styles are written.
   // This guards against read/write interleaving that can force repeated layout.

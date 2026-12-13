@@ -870,14 +870,25 @@ function isOverlayApplication(app) {
 function isInlineApplicationView(app) {
   const options = app?.options;
   const windowOptions = options?.window;
+  const document = app?.document ?? app?.object;
+  const embeddedOwner = app?.enhancedjournal;
+  const isMEJEmbeddedPage =
+    document?.documentName === "JournalEntryPage" &&
+    embeddedOwner &&
+    typeof embeddedOwner.open === "function" &&
+    typeof embeddedOwner.renderSubSheet === "function";
+
   // Foundry's JournalEntrySheet creates page-view applications with this
-  // explicit configuration. They are render targets inside a parent sheet,
-  // not independent windows or user navigation requests. Their native render
-  // must run so sheet.element exists for JournalEntrySheet._renderPageView().
-  return options?.tag === "div" &&
+  // explicit configuration. MEJ can also supply a JournalEntryPage sheet
+  // whose options are not the core inline-view defaults, but whose
+  // enhancedjournal reference identifies the owning Journal application.
+  // Both are render targets inside a parent sheet, not independent tabs.
+  return isMEJEmbeddedPage || (
+    options?.tag === "div" &&
     options?.mode === "view" &&
     windowOptions?.frame === false &&
-    windowOptions?.positioned === false;
+    windowOptions?.positioned === false
+  );
 }
 
 function disableGlobalModalForTabbedDialog(app) {

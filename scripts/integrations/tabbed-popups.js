@@ -206,9 +206,8 @@ function getFrontApplicationOwnerContext({ preferRecentInteraction = false } = {
 }
 
 function getOwnerContext(app) {
-  // Native Sidebar tabs and PlaceableTabs remain part of Foundry's workspace.
-  if (isNativeFoundryUIApplication(app)) return null;
-
+  // Actual instance ownership takes precedence over class-based native UI
+  // classification. A native sidebar subclass can be a live Tabbed child.
   const parentHost = findHostInParentChain(app);
   if (parentHost) {
     return {
@@ -226,6 +225,9 @@ function getOwnerContext(app) {
       sourceApps: []
     };
   }
+
+  // Only unowned native applications stay in Foundry's own workspace.
+  if (isNativeFoundryUIApplication(app)) return null;
 
   const applicationDocument = getApplicationDocument(app);
   const documentContext = applicationDocument
@@ -995,14 +997,17 @@ async function routeApplication(app, targetHost, options, originContext, nativeR
   if (
     !(app instanceof ApplicationV2) ||
     !targetHost?.rendered ||
-    app === targetHost ||
-    isNativeFoundryUIApplication(app)
+    app === targetHost
   ) {
     return nativeRender();
   }
 
   const embedded = isEmbeddedApplicationOfContext(app, originContext);
-  if (isManagedByHost(app, targetHost) && !embedded) return nativeRender();
+  const alreadyManaged = isManagedByHost(app, targetHost);
+  if (isNativeFoundryUIApplication(app) && !alreadyManaged && !embedded) {
+    return nativeRender();
+  }
+  if (alreadyManaged && !embedded) return nativeRender();
 
   if (app.rendered && !embedded && !app.parent) return nativeRender();
 
@@ -1108,16 +1113,6 @@ function installApplicationCapture() {
       "foundry.applications.api.ApplicationV2.prototype.render",
       function (wrapped, options = {}, legacyOptions = {}) {
         if (isTabbedHost(this)) return wrapped(options, legacyOptions);
-        if (isNativeFoundryUIApplication(this)) {
-          lastRoutingDecision = {
-            build: ROUTER_BUILD,
-            type: "native",
-            application: this?.constructor?.name ?? "Unknown",
-            reason: "native-foundry-ui-application"
-          };
-          return wrapped(options, legacyOptions);
-        }
-
         // Monk's Enhanced Journal 14.02 calls removeDuplicateTabs before it
         // initializes tabs.active. Apply the compatibility shim inside this
         // existing central wrapper instead of registering another wrapper
@@ -1448,6 +1443,18 @@ Hooks.once("setup", () => {
   if (game.user?.role !== CONST.USER_ROLES.GAMEMASTER) return;
 
   game[Symbol.for("tabbed-foundry.close-host-session")] = cleanupHostSession;
+  game[Symbol.for("tabbed-foundry.set-application-owner")] = (app, targetHost) => {
+    if (!app) return false;
+    if (targetHost?.rendered) {
+      applicationOwners.set(app, targetHost);
+      const origin = applicationOriginContexts.get(app);
+      if (origin) applicationOriginContexts.set(app, { ...origin, host: targetHost });
+    } else {
+      applicationOwners.delete(app);
+      applicationOriginContexts.delete(app);
+    }
+    return true;
+  };
   game[Symbol.for("tabbed-foundry.bind-host-document")] = (targetHost, doc) => {
     if (!targetHost?.rendered || !doc) return false;
     bindHostDocument(targetHost, doc);

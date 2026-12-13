@@ -1474,8 +1474,10 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
   assert.equal(nativeLegacyResult, nativeLegacy);
   assert.equal(nativeLegacy.element[0].parentElement, null, "ApplicationV1 windows created from the native workspace stay native");
 
-  // Existing applications are never adopted a second time, and their render
-  // calls do not consume an interaction needed by a subsequent new window.
+  // A previously-rendered FilePicker is a reusable utility overlay, not an
+  // ordinary document application. Opening it from a Tabbed child moves that
+  // existing singleton into the originating host instead of leaving it in
+  // Foundry's main workspace.
   detachedMacroDocument.dispatch("click", detachedTarget, [detachedTarget, secondChild.element]);
   const existingApp = new FilePicker();
   existingApp.id = "existing-file-picker";
@@ -1486,8 +1488,9 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
     existingNativeCalls += 1;
     return this;
   }, { force: true });
-  assert.equal(existingNativeCalls, 1);
-  assert.equal(existingApp.parent, null);
+  assert.equal(existingNativeCalls, 0);
+  assert.equal(existingApp.parent, secondHost);
+  assert.equal(existingApp.element.classList.contains("tabbed-foundry-popup"), true);
 
   const afterExisting = new DialogV2();
   afterExisting.id = "after-existing-render";

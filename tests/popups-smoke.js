@@ -1158,7 +1158,7 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
       this.element = makeElement(doc);
       this.rendered = true;
       return this;
-    },
+    }.bind(inlinePageView),
     { force: true }
   );
   assert.equal(inlinePageNativeRenderCalls, 1,

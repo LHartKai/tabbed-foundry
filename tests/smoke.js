@@ -98,6 +98,7 @@ async function boot({ libWrapperActive = true, registerThrows = false, role = 4 
       return app;
     }
     bringToFront() {
+      this.bringToFrontCalls = (this.bringToFrontCalls ?? 0) + 1;
       this.broughtToFront = true;
     }
   }
@@ -1383,8 +1384,21 @@ async function boot({ libWrapperActive = true, registerThrows = false, role = 4 
     "JSON.parse(" + JSON.stringify(JSON.stringify(sessionSnapshot)) + ")",
     env.context
   );
+  const hostBeforeMacro = api.host;
+  const focusCallsBeforeMacro = hostBeforeMacro?.bringToFrontCalls ?? 0;
   const firstMacroHost = await api.openSession(macroSnapshot, "Sessão de teste");
+  assert.equal(
+    (firstMacroHost.bringToFrontCalls ?? 0) - focusCallsBeforeMacro,
+    1,
+    "macro restoration focuses the host once after all saved applications have been adopted"
+  );
+  const focusCallsBeforeSecondMacro = firstMacroHost.bringToFrontCalls ?? 0;
   const secondMacroHost = await api.openSession(macroSnapshot, "Sessão de teste");
+  assert.equal(
+    (secondMacroHost.bringToFrontCalls ?? 0) - focusCallsBeforeSecondMacro,
+    1,
+    "reopening an already-applied macro focuses the existing host once"
+  );
   const firstMacroChild = [...firstMacroHost._tabbedApps.values()][0];
   const secondMacroChild = [...secondMacroHost._tabbedApps.values()][0];
 

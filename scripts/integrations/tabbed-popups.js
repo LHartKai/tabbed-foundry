@@ -8,6 +8,10 @@
  */
 const MODULE_ID = "tabbed-foundry";
 const POPUP_CLASS = "tabbed-foundry-popup";
+
+function isRegisteredNativeApplication(app) {
+  return game[Symbol.for("tabbed-foundry.is-keep-native-application")]?.(app) === true;
+}
 const ROUTER_BUILD = "2026-12-05-core-ui-sidebar-mej-inflight-navigation-primary-focus-guard-v3";
 const MEJ_PENDING_NAVIGATION = Symbol.for("tabbed-foundry.mej-pending-navigation");
 let lastRoutingDecision = null;
@@ -997,7 +1001,8 @@ async function routeApplication(app, targetHost, options, originContext, nativeR
   if (
     !(app instanceof ApplicationV2) ||
     !targetHost?.rendered ||
-    app === targetHost
+    app === targetHost ||
+    isRegisteredNativeApplication(app)
   ) {
     return nativeRender();
   }
@@ -1113,6 +1118,16 @@ function installApplicationCapture() {
       "foundry.applications.api.ApplicationV2.prototype.render",
       function (wrapped, options = {}, legacyOptions = {}) {
         if (isTabbedHost(this)) return wrapped(options, legacyOptions);
+        if (isRegisteredNativeApplication(this)) {
+          lastRoutingDecision = {
+            build: ROUTER_BUILD,
+            type: "native",
+            application: this?.constructor?.name ?? "Unknown",
+            activeHost: activeTabbedContext?.host?.id ?? null,
+            reason: "application-registered-to-remain-native"
+          };
+          return wrapped(options, legacyOptions);
+        }
         // Monk's Enhanced Journal 14.02 calls removeDuplicateTabs before it
         // initializes tabs.active. Apply the compatibility shim inside this
         // existing central wrapper instead of registering another wrapper
@@ -1390,6 +1405,7 @@ function bindHostDocumentIfReady(targetHost, doc) {
 
 function installLifecycleHooks() {
   Hooks.on("renderApplicationV2", (app, element) => {
+    if (isRegisteredNativeApplication(app)) return;
     const doc = element?.ownerDocument ?? getApplicationDocument(app);
     if (isTabbedHost(app)) {
       bindHostDocumentIfReady(app, doc);

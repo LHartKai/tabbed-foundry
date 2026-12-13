@@ -4,6 +4,7 @@ const STANDALONE_COMPAT_ID = "mej-14-02-compat";
 const TARGET_MEJ_VERSION = "14.02";
 const PATCH_MARKER = Symbol.for("tabbed-foundry.mej-14-02-compat.v1");
 const MEJ_PENDING_NAVIGATION = Symbol.for("tabbed-foundry.mej-pending-navigation");
+const MEJ_SUBSHEET_RENDER_LIFECYCLE = Symbol.for("tabbed-foundry.mej-subsheet-render-lifecycle");
 const INTEGRATION_STATE = Symbol.for("tabbed-foundry.integrations");
 
 const integrationStatus = {
@@ -17,6 +18,7 @@ const integrationStatus = {
     pageRenderPromise: false,
     duplicateTabsOrder: false,
     navigationPromise: false,
+    subsheetRenderLifecycle: false,
     pageStyles: false
   }
 };
@@ -204,6 +206,73 @@ function patchEnhancedJournalOpen(instance) {
   return instance.open === patchedOpen;
 }
 
+function patchEnhancedJournalSubsheetRenderLifecycle(instance) {
+  const originalRenderSubSheet = instance?.renderSubSheet;
+  const originalOnRender = instance?._onRender;
+  if (typeof originalRenderSubSheet !== "function" || typeof originalOnRender !== "function") {
+    return false;
+  }
+
+  const existing = instance[MEJ_SUBSHEET_RENDER_LIFECYCLE];
+  if (existing) return true;
+
+  // MEJ 14.02 starts renderSubSheet() from _onRender() but does not await it.
+  // Serialize these operations and make _onRender wait for the active page
+  // render, so ApplicationV2.render() cannot resolve while the Journal body
+  // is still being replaced. Without this, switching between internal Journal
+  // tabs can race two subsheet renders against the same .content > section.
+  const lifecycle = {
+    queue: Promise.resolve(),
+    pending: null,
+    originalRenderSubSheet,
+    originalOnRender
+  };
+
+  const patchedRenderSubSheet = function (...args) {
+    const run = () => Reflect.apply(lifecycle.originalRenderSubSheet, this, args);
+    const task = lifecycle.queue.then(run, run);
+    lifecycle.queue = task.catch(() => undefined);
+    lifecycle.pending = task;
+    return task;
+  };
+  Object.defineProperty(patchedRenderSubSheet, PATCH_MARKER, { value: true });
+  Object.defineProperty(patchedRenderSubSheet, "original", { value: originalRenderSubSheet });
+
+  const patchedOnRender = async function (...args) {
+    const result = await Reflect.apply(lifecycle.originalOnRender, this, args);
+    const pending = lifecycle.pending;
+    if (pending) await pending;
+    return result;
+  };
+  Object.defineProperty(patchedOnRender, PATCH_MARKER, { value: true });
+  Object.defineProperty(patchedOnRender, "original", { value: originalOnRender });
+
+  try {
+    instance.renderSubSheet = patchedRenderSubSheet;
+    instance._onRender = patchedOnRender;
+    Object.defineProperty(instance, MEJ_SUBSHEET_RENDER_LIFECYCLE, {
+      configurable: false,
+      enumerable: false,
+      value: lifecycle
+    });
+  } catch (error) {
+    try {
+      instance.renderSubSheet = originalRenderSubSheet;
+      instance._onRender = originalOnRender;
+    } catch (_restoreError) {
+      // Preserve the original rendering methods if the instance is immutable.
+    }
+    console.warn(
+      "[" + MODULE_ID + "] Não foi possível sincronizar a renderização interna das páginas do Monk's Enhanced Journal.",
+      error
+    );
+    return false;
+  }
+
+  return instance.renderSubSheet === patchedRenderSubSheet &&
+    instance._onRender === patchedOnRender;
+}
+
 function installDuplicateTabsOrderPatch() {
   // ApplicationV2.prototype.render is already wrapped by Tabbed's central
   // popup/ownership router. Registering a second libWrapper with the same
@@ -297,8 +366,14 @@ Hooks.once("setup", () => {
   integrationStatus.applied.pageRenderPromise = patchEnhancedJournalSheetRender(mej);
   integrationStatus.applyDuplicateTabsOrder = instance => patchRemoveDuplicateTabsForInstance(instance);
   integrationStatus.applyNavigationPromise = instance => patchEnhancedJournalOpen(instance);
+  integrationStatus.applySubsheetRenderLifecycle = instance =>
+    patchEnhancedJournalSubsheetRenderLifecycle(instance);
   integrationStatus.applied.duplicateTabsOrder = installDuplicateTabsOrderPatch();
   integrationStatus.applied.navigationPromise = installNavigationPromisePatch();
+  // The per-instance adapter is installed above and applied by Tabbed's
+  // central ApplicationV2 render hook before each EnhancedJournal render.
+  integrationStatus.applied.subsheetRenderLifecycle =
+    typeof integrationStatus.applySubsheetRenderLifecycle === "function";
   integrationStatus.applied.pageStyles = installPageStyleHook();
   integrationStatus.active = Object.values(integrationStatus.applied).every(Boolean);
 

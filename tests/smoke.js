@@ -498,18 +498,18 @@ async function boot({ libWrapperActive = true, registerThrows = false, role = 4 
   assert.equal(mej.journal.document, undefined, "Tabbed does not inject a document into the MEJ singleton during restoration");
   assert.equal(mej.journal.tabs, persistedMejTabs, "MEJ retains ownership of its persisted internal tab list");
 
-  // Session macros must clone the outer EnhancedJournal app, not its internal
-  // JournalEntrySheet. MEJ's saved document UUID identifies the active inner
-  // page, so the clone path must resolve the outer class through the public API.
+  // A saved layout can reopen the outer EnhancedJournal app through its public
+  // singleton API, without resolving or navigating to its internal JournalEntrySheet.
   const originalMejSingleton = mej.journal;
+  await originalMejSingleton.close();
   mej.journal = null;
   env.ApplicationV2._instances.delete(originalMejSingleton);
-  const cloneDocumentLookups = [];
+  const reopenDocumentLookups = [];
   env.context.fromUuid = async uuid => {
-    cloneDocumentLookups.push(uuid);
-    throw new Error("MEJ macro cloning must not resolve its internal document UUID");
+    reopenDocumentLookups.push(uuid);
+    throw new Error("MEJ restoration must not resolve its internal document UUID");
   };
-  const clonedMej = await env.context.reopenSessionApplication({
+  const reopenedMej = await env.context.reopenKnownApplication({
     id: "MonksEnhancedJournal",
     className: "EnhancedJournal",
     title: "Monk's Enhanced Journal",
@@ -523,27 +523,20 @@ async function boot({ libWrapperActive = true, registerThrows = false, role = 4 
       documentUuid: "JournalEntry.two"
     },
     options: { id: "MonksEnhancedJournal" }
-  }, "macro-mej");
-  assert.ok(clonedMej instanceof EnhancedJournal, "a session macro recreates the outer EnhancedJournal application");
-  assert.match(clonedMej.id, /^tabbed-session-macro-mej-enhancedjournal-/);
-  assert.equal(clonedMej.document, undefined, "a session clone does not turn the internal page into its document");
-  assert.deepEqual(cloneDocumentLookups, [], "MEJ macro cloning never resolves the saved internal JournalEntry UUID");
-  assert.equal(mej.openArguments.length, 0, "MEJ class resolution reopens its singleton without navigating to an inner document");
-  assert.equal(mej.journal, null, "the temporary singleton used to resolve MEJ's class is closed again");
+  });
+  assert.ok(reopenedMej instanceof EnhancedJournal,
+    "a closed MEJ page is reopened as the outer singleton application");
+  assert.equal(reopenedMej, mej.journal,
+    "restoration uses the exact singleton instance returned by MEJ's public API");
+  assert.equal(reopenedMej.document, undefined,
+    "the saved active inner JournalEntry is not injected into the outer MEJ app");
+  assert.deepEqual(reopenDocumentLookups, [],
+    "reopening the outer MEJ application never resolves its saved internal document UUID");
+  assert.equal(mej.openArguments.length, 0,
+    "MEJ is reopened without a document argument so its own persisted active tab is preserved");
 
-  const replacementMejSingleton = new EnhancedJournal(undefined);
-  replacementMejSingleton.rendered = true;
-  mej.journal = replacementMejSingleton;
-  await clonedMej.close();
-  assert.equal(
-    mej.journal,
-    replacementMejSingleton,
-    "closing an independent MEJ session clone does not clear another live MEJ singleton"
-  );
-
-  // Native sidebar classes can also be instantiated as independent macro-session
-  // copies. The clone may use a core CONFIG.ui class without being a live
-  // Sidebar-owned popout, so restoration must trust only that exact clone.
+  //  // Native sidebar controllers remain native. A saved detached pop-out can be
+  // restored only from a real pop-out instance, not from a fabricated clone.
   class MacroPlaylistDirectory extends env.AbstractSidebarTab {
     constructor(options = {}) {
       super(options);
@@ -552,62 +545,15 @@ async function boot({ libWrapperActive = true, registerThrows = false, role = 4 
     }
   }
   env.context.CONFIG.ui.playlists = MacroPlaylistDirectory;
-  const macroPlaylistRecord = {
-    id: "playlists-popout",
-    className: "MacroPlaylistDirectory",
-    configId: "playlists-popout",
-    title: "Playlist Directory",
-    documentUuid: null,
-    tabName: "playlists",
-    options: { id: "playlists-popout", uniqueId: "playlists" },
-    identity: {
-      key: "application:MacroPlaylistDirectory:playlists-popout:playlists",
-      moduleId: null,
-      className: "MacroPlaylistDirectory",
-      configuredId: "playlists-popout",
-      uniqueId: "playlists",
-      documentUuid: null
-    }
-  };
-  const macroPlaylistClone = await env.context.reopenSessionApplication(
-    macroPlaylistRecord,
-    "macro-native-sidebar"
-  );
-  assert.ok(macroPlaylistClone instanceof MacroPlaylistDirectory);
-  assert.equal(macroPlaylistClone.isPopout, false,
-    "a session clone of a native sidebar class is not required to impersonate a native popout");
-  assert.equal(env.context.isNativeFoundryUIApplication(macroPlaylistClone), true,
-    "the fixture is recognized as a native UI class through CONFIG.ui");
 
   const macroRestoreHost = vm.runInNewContext(
-    "new TabbedFoundryHost({}, { persistLayout: false, sessionId: 'macro-native-sidebar' })",
+    "new TabbedFoundryHost({}, { persistLayout: false })",
     env.context
   );
   macroRestoreHost.rendered = true;
   macroRestoreHost._renderWorkspace = () => {};
   macroRestoreHost._scheduleLayout = () => {};
   macroRestoreHost._setupLayoutObservers = () => {};
-  macroRestoreHost._pendingRestore = { apps: [macroPlaylistRecord] };
-  macroRestoreHost._layoutTree = {
-    type: "pane",
-    id: "macro-native-pane",
-    tabs: [macroPlaylistRecord.id],
-    activeId: macroPlaylistRecord.id
-  };
-  macroRestoreHost._activePaneId = "macro-native-pane";
-  macroRestoreHost._restoringLayout = true;
-
-  assert.equal(
-    await macroRestoreHost.restorePendingApplication(macroPlaylistClone, macroPlaylistRecord),
-    true,
-    "a verified session clone can bypass the native-sidebar guard for its own pending record"
-  );
-  assert.equal(macroRestoreHost._tabbedApps.get(macroPlaylistClone.id), macroPlaylistClone,
-    "the native-class session clone is adopted by the Tabbed host");
-  assert.equal(macroPlaylistClone.parent, macroRestoreHost,
-    "the session clone becomes a child of the new session host");
-  assert.equal(macroRestoreHost._pendingRestore.apps.length, 0,
-    "the clone's own pending record is consumed after successful adoption");
 
   const unownedNativePlaylist = new MacroPlaylistDirectory({ id: "native-playlists-original" });
   const unownedNativeRecord = {
@@ -624,31 +570,12 @@ async function boot({ libWrapperActive = true, registerThrows = false, role = 4 
   };
   macroRestoreHost._activePaneId = "native-original-pane";
   assert.equal(
-    await macroRestoreHost.restorePendingApplication(unownedNativePlaylist, unownedNativeRecord),
+    await macroRestoreHost.restorePendingApplication(unownedNativePlaylist),
     false,
-    "a native application cannot bypass the guard merely by receiving a matching record hint"
+    "an in-sidebar native page cannot be captured by a matching layout record"
   );
   assert.equal(unownedNativePlaylist.parent, null,
     "an unowned native application remains outside the Tabbed workspace");
-
-  const mismatchedSessionRecord = {
-    id: "another-playlists-tab",
-    className: "MacroPlaylistDirectory",
-    title: "Another Playlist Directory"
-  };
-  macroRestoreHost._pendingRestore = { apps: [mismatchedSessionRecord] };
-  macroRestoreHost._layoutTree = {
-    type: "pane",
-    id: "mismatched-session-pane",
-    tabs: [mismatchedSessionRecord.id],
-    activeId: mismatchedSessionRecord.id
-  };
-  macroRestoreHost._activePaneId = "mismatched-session-pane";
-  assert.equal(
-    await macroRestoreHost.restorePendingApplication(macroPlaylistClone, mismatchedSessionRecord),
-    false,
-    "a verified session clone cannot be reassigned to a different pending record of the same class"
-  );
 
   const existingNativePopout = new MacroPlaylistDirectory({ id: "native-playlists-popout" });
   existingNativePopout.isPopout = true;

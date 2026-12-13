@@ -671,10 +671,9 @@ class TabbedFoundryHost extends HandlebarsApplication {
     main: { template: "modules/tabbed-foundry/templates/host.hbs" }
   };
 
-  constructor(options = {}, { persistLayout = true, sessionId = null } = {}) {
+  constructor(options = {}, { persistLayout = true } = {}) {
     super(options);
     this._persistLayoutToSettings = persistLayout;
-    this._sessionId = sessionId;
     tabbedHosts.add(this);
     installCrossRealmElementCompatibility();
     this._tabbedApps = new Map();

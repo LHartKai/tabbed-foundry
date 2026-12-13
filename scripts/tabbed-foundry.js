@@ -558,7 +558,7 @@ function findSessionApplicationSource(record) {
   return apps.find(app => String(app.id) === String(record.id)) ?? null;
 }
 
-function reserveUniqueSessionMacroName(baseName) {function reserveUniqueSessionMacroName(baseName) {
+function reserveUniqueSessionMacroName(baseName) {
   const existingMacros = game.macros?.contents ??
     (typeof game.macros?.values === "function" ? [...game.macros.values()] : []);
   const existingNames = new Set(
@@ -597,7 +597,7 @@ function buildSessionMacroCommand(snapshot, sessionName = "Sessão") {
   ].join("\n");
 }
 
-function findApplicationById(appId) {function findApplicationById(appId) {
+function findApplicationById(appId) {
   const windows = ui?.windows;
   const direct = windows?.get?.(appId) ?? windows?.[appId];
   if (direct) return direct;

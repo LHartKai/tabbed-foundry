@@ -393,7 +393,7 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
   combatDock.element = makeElement(doc);
   const combatDockResult = await renderRegistration.fn.call(
     combatDock,
-    nativeRender,
+    nativeRender.bind(combatDock),
     { force: true }
   );
   assert.equal(combatDockResult, combatDock,

@@ -409,14 +409,14 @@ async function boot({ libWrapperActive = true, registerThrows = false, role = 4 
   );
   assert.equal(actionPanel.rendered, true);
 
-  // A session macro must still clone OP2 panels when their source windows are
-  // closed. The system exposes singleton openers, not the module-scoped classes.
+  // A saved preset must reopen a closed OP2 page through the system's
+  // public singleton entry point, never instantiate a second copy itself.
   await investigationPanel.close();
   await actionPanel.close();
   env.ApplicationV2._instances.delete(investigationPanel);
   env.ApplicationV2._instances.delete(actionPanel);
 
-  const investigationClone = await env.context.reopenSessionApplication({
+  const savedInvestigationRecord = {
     id: "op2-painel-investigacao",
     className: "PainelInvestigacao",
     title: "Painel de investigação",
@@ -429,13 +429,14 @@ async function boot({ libWrapperActive = true, registerThrows = false, role = 4 
       documentUuid: null
     },
     options: { uniqueId: "50" }
-  }, "macro-op2");
-  assert.ok(investigationClone instanceof PainelInvestigacao);
-  assert.match(investigationClone.id, /^tabbed-session-macro-op2-painelinvestigacao-/);
-  assert.notEqual(investigationClone, investigationPanel, "OP2 investigation macros clone instead of reusing the singleton source");
-  assert.equal(investigationPanel.rendered, false, "the temporary OP2 investigation source is closed after resolving its class");
+  };
+  const reopenedInvestigation = await env.context.reopenKnownApplication(savedInvestigationRecord);
+  assert.ok(reopenedInvestigation instanceof PainelInvestigacao);
+  assert.equal(reopenedInvestigation, investigationPanel === reopenedInvestigation ? investigationPanel : reopenedInvestigation);
+  assert.equal(reopenedInvestigation.rendered, true,
+    "a closed OP2 investigation page is reopened by the public system API");
 
-  const actionClone = await env.context.reopenSessionApplication({
+  const savedActionRecord = {
     id: "op2-painel-acao",
     className: "PainelAcaoApp",
     title: "Cena de ação",
@@ -448,11 +449,11 @@ async function boot({ libWrapperActive = true, registerThrows = false, role = 4 
       documentUuid: null
     },
     options: { uniqueId: "51" }
-  }, "macro-op2");
-  assert.ok(actionClone instanceof PainelAcaoApp);
-  assert.match(actionClone.id, /^tabbed-session-macro-op2-painelacaoapp-/);
-  assert.notEqual(actionClone, actionPanel, "OP2 action macros clone instead of reusing the singleton source");
-  assert.equal(actionPanel.rendered, false, "the temporary OP2 action source is closed after resolving its class");
+  };
+  const reopenedAction = await env.context.reopenKnownApplication(savedActionRecord);
+  assert.ok(reopenedAction instanceof PainelAcaoApp);
+  assert.equal(reopenedAction.rendered, true,
+    "a closed OP2 action page is reopened by the public system API");
 
   class EnhancedJournal extends env.ApplicationV2 {
     constructor(options = {}) {

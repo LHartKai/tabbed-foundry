@@ -12,7 +12,7 @@ const POPUP_CLASS = "tabbed-foundry-popup";
 function isRegisteredNativeApplication(app) {
   return game[Symbol.for("tabbed-foundry.is-keep-native-application")]?.(app) === true;
 }
-const ROUTER_BUILD = "2026-12-05-core-ui-sidebar-mej-inflight-navigation-primary-focus-guard-v3";
+const ROUTER_BUILD = "2026-12-13-inline-application-view-native-render-v4";
 const MEJ_PENDING_NAVIGATION = Symbol.for("tabbed-foundry.mej-pending-navigation");
 let lastRoutingDecision = null;
 
@@ -867,6 +867,19 @@ function isOverlayApplication(app) {
     OVERLAY_APPLICATIONS.has(app?.constructor?.name);
 }
 
+function isInlineApplicationView(app) {
+  const options = app?.options;
+  const windowOptions = options?.window;
+  // Foundry's JournalEntrySheet creates page-view applications with this
+  // explicit configuration. They are render targets inside a parent sheet,
+  // not independent windows or user navigation requests. Their native render
+  // must run so sheet.element exists for JournalEntrySheet._renderPageView().
+  return options?.tag === "div" &&
+    options?.mode === "view" &&
+    windowOptions?.frame === false &&
+    windowOptions?.positioned === false;
+}
+
 function disableGlobalModalForTabbedDialog(app) {
   if (!(app instanceof DialogV2) || app?.options?.modal !== true) return true;
   const originalDescriptor = Object.getOwnPropertyDescriptor(app, "options");
@@ -1004,6 +1017,22 @@ async function routeApplication(app, targetHost, options, originContext, nativeR
     app === targetHost ||
     isRegisteredNativeApplication(app)
   ) {
+    return nativeRender();
+  }
+
+  // Inline page views must keep Foundry's native render lifecycle. In
+  // particular, MEJ's JournalEntrySheet.getPageSheet() creates these with
+  // tag="div", mode="view", and a frameless/unpositioned window. Routing one
+  // through Tabbed treats it as a standalone document navigation; the native
+  // JournalEntrySheet._renderPageView() then finds sheet.element undefined.
+  if (isInlineApplicationView(app)) {
+    lastRoutingDecision = {
+      build: ROUTER_BUILD,
+      type: "native",
+      application: app?.constructor?.name ?? "Unknown",
+      activeHost: targetHost.id,
+      reason: "inline-application-view"
+    };
     return nativeRender();
   }
 

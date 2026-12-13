@@ -1323,7 +1323,7 @@ async function boot({ libWrapperActive = true, registerThrows = false, role = 4 
 
   const originalIdentity = env.context.getApplicationIdentity(originalTab);
 
-  class EnhancedJournal extends env.ApplicationV2 {
+  class MacroMEJApplication extends env.ApplicationV2 {
     constructor() {
       super({ id: "MonksEnhancedJournal" });
       this.id = "MonksEnhancedJournal";
@@ -1332,7 +1332,7 @@ async function boot({ libWrapperActive = true, registerThrows = false, role = 4 
       this.rendered = true;
     }
   }
-  const existingMEJ = new EnhancedJournal();
+  const existingMEJ = new MacroMEJApplication();
   const existingMEJIdentity = env.context.getApplicationIdentity(existingMEJ);
 
   // A live page of the same class must not be mistaken for the saved page

@@ -64,6 +64,10 @@ async function boot({ libWrapperActive = true, registerThrows = false, role = 4 
     removeEventListener(type, callback) {
       this._eventListeners.get(type)?.delete(callback);
     }
+    setPosition(position = {}) {
+      this.position = { ...this.position, ...position };
+      return this;
+    }
     _getFrameButtons() {
       return [];
     }
@@ -1330,6 +1334,11 @@ async function boot({ libWrapperActive = true, registerThrows = false, role = 4 
       this.options = { id: "MonksEnhancedJournal" };
       this.title = "Monk's Enhanced Journal";
       this.rendered = true;
+      this.openedDocuments = [];
+    }
+    async open(document) {
+      this.openedDocuments.push(document);
+      return true;
     }
   }
   const existingMEJ = new MacroMEJApplication();
@@ -1395,7 +1404,7 @@ async function boot({ libWrapperActive = true, registerThrows = false, role = 4 
       tabGroups: { primary: "entries" }
     }, {
       id: existingMEJ.id,
-      className: "EnhancedJournal",
+      className: existingMEJ.constructor.name,
       configId: "MonksEnhancedJournal",
       title: existingMEJ.title,
       documentUuid: null,

@@ -38,9 +38,9 @@ async function boot({
       return Promise.resolve({ renderer: "parent", options });
     }
     async _onRender(_context, options) {
-      env.pageLifecycle.push("parent-start");
+      pageLifecycle.push("parent-start");
       if (options?.parentGate) await options.parentGate;
-      env.pageLifecycle.push("parent-end");
+      pageLifecycle.push("parent-end");
     }
   }
   class EnhancedJournalSheet extends SheetBase {

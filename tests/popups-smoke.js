@@ -325,6 +325,10 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
     Promise
   };
 
+  const registeredNativeClasses = new WeakSet();
+  context.game[Symbol.for("tabbed-foundry.is-keep-native-application")] = app =>
+    Boolean(app && registeredNativeClasses.has(app.constructor));
+
   vm.runInNewContext(source, context, { filename: "tabbed-popups.js" });
   for (const callback of hooks.get("init") ?? []) callback();
   for (const callback of hooks.get("setup") ?? []) callback();
@@ -378,6 +382,30 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
   resolveDelayedAction();
   const confirmationResult = await delayedOpen;
   assert.equal(confirmationResult, confirmation);
+
+  // A native floating HUD can be launched by an action originating inside a
+  // Tabbed page. It must still render in Foundry's primary workspace instead
+  // of being mistaken for a popup that belongs to the source tab.
+  class CarouselCombatDock extends ApplicationV2 {}
+  registeredNativeClasses.add(CarouselCombatDock);
+  const combatDock = new CarouselCombatDock();
+  combatDock.id = "combat-dock";
+  combatDock.element = makeElement(doc);
+  const combatDockResult = await renderRegistration.fn.call(
+    combatDock,
+    nativeRender,
+    { force: true }
+  );
+  assert.equal(combatDockResult, combatDock,
+    "a registered native HUD renders through Foundry's native render path");
+  assert.equal(combatDock.nativeRenderCalls, undefined,
+    "the test uses the native render callback without constructing a Tabbed copy");
+  assert.equal(combatDock.parent, null,
+    "the native HUD is not parented to the Tabbed host");
+  assert.equal(host._tabbedApps.has(combatDock.id), false,
+    "the native HUD is not added to the source host's tab registry");
+  assert.equal(host.adoptedApps?.includes(combatDock) ?? false, false,
+    "the render router does not adopt the native HUD even when the action originated inside Tabbed");
   assert.equal(confirmation.parent, host, "a generic async action opens its DialogV2 inside the originating host");
   assert.equal(host.children.get(confirmation.id), confirmation);
   assert.equal(confirmation.element.classList.contains("tabbed-foundry-popup"), true);

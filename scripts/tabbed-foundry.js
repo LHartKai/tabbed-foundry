@@ -1066,7 +1066,20 @@ class TabbedFoundryHost extends HandlebarsApplication {
       return app;
     }
     if (registeredApplication && registeredApplication !== app) {
-      throw new Error("Já existe outra aplicação com o ID " + app.id + " neste workspace.");
+      const previousInstanceIsClosing =
+        registeredApplication._closed === true ||
+        registeredApplication.rendered === false;
+      if (
+        registeredApplication.constructor !== app.constructor ||
+        !previousInstanceIsClosing
+      ) {
+        throw new Error("Já existe outra aplicação com o ID " + app.id + " neste workspace.");
+      }
+      // Some applications recreate their singleton with the same stable ID
+      // when its backing document changes (for example, a tracker following
+      // the newly-created Combat). Replace the instance in its existing pane
+      // instead of treating it as a second tab or retaining the closing object.
+      return this._replaceClosingApplication(registeredApplication, app, options);
     }
     if (registeredApplication === app && app.parent !== this) {
       // The previous parent may have been changed by Foundry or another host
@@ -1107,6 +1120,10 @@ class TabbedFoundryHost extends HandlebarsApplication {
     };
     const onPosition = () => this._scheduleLayout();
     const onClose = () => {
+      // A previous instance can finish closing after a replacement with the
+      // same stable ID has already taken its tab. Never let that late event
+      // release the replacement.
+      if (this._tabbedApps.get(app.id) !== app) return;
       // Foundry may emit the close lifecycle while a child is being moved to
       // its own native window. Let the detach wrapper finish the transition;
       // releasing here would close an empty host before the new window settles.
@@ -1140,6 +1157,103 @@ class TabbedFoundryHost extends HandlebarsApplication {
       return app;
     } catch (error) {
       this.release(app.id);
+      throw error;
+    }
+  }
+
+  async _replaceClosingApplication(previousApp, app, options = {}) {
+    const appId = String(app.id);
+    if (
+      this._tabbedApps.get(appId) !== previousApp ||
+      previousApp.constructor !== app.constructor ||
+      (previousApp._closed !== true && previousApp.rendered !== false)
+    ) {
+      throw new Error("A aplicação anterior ainda está ativa ou não corresponde à instância substituta.");
+    }
+
+    await this.ensureDetachedWindow();
+
+    const previousPosition = this._originalPositions.get(appId) ?? previousApp.position;
+    if (!this._originalPositions.has(appId) && previousPosition) {
+      this._originalPositions.set(appId, { ...previousPosition });
+    }
+
+    const previousListeners = this._childListeners.get(appId);
+    if (previousListeners?.app === previousApp) {
+      previousApp.removeEventListener("render", previousListeners.onRender);
+      previousApp.removeEventListener("position", previousListeners.onPosition);
+      previousApp.removeEventListener("close", previousListeners.onClose);
+      this._childListeners.delete(appId);
+    }
+
+    this._clearChildPresentation(previousApp);
+    const previousAppParent = previousApp.parent;
+    const replacementPreviousParent = app.parent;
+
+    // Keep the existing ID in _layoutTree and in its pane. Only the live
+    // ApplicationV2 reference changes.
+    this._tabbedApps.set(appId, app);
+    this._detachingApps.delete(appId);
+
+    const onRender = () => {
+      if (this._tabbedApps.get(appId) !== app) return;
+      this._decorateChild(app);
+      this._applyOptionalIntegrations(app);
+      this._scheduleLayout();
+    };
+    const onPosition = () => {
+      if (this._tabbedApps.get(appId) === app) this._scheduleLayout();
+    };
+    const onClose = () => {
+      if (this._tabbedApps.get(appId) !== app) return;
+      if (this._detachingApps.has(appId)) return;
+      this.release(appId);
+    };
+
+    app.addEventListener("render", onRender);
+    app.addEventListener("position", onPosition);
+    app.addEventListener("close", onClose);
+    this._childListeners.set(appId, { app, onRender, onPosition, onClose });
+
+    try {
+      await this.renderChild(app, options);
+      if (app.parent !== this) {
+        throw new Error("O Foundry não confirmou a substituição da aplicação no workspace Tabbed.");
+      }
+
+      if (
+        previousAppParent &&
+        previousAppParent.children?.get(appId) === previousApp
+      ) previousAppParent.children.delete(appId);
+      if (previousApp.parent === previousAppParent) previousApp.parent = null;
+
+      if (
+        replacementPreviousParent &&
+        replacementPreviousParent !== this &&
+        replacementPreviousParent.children?.get(appId) === app
+      ) replacementPreviousParent.children.delete(appId);
+
+      game[Symbol.for("tabbed-foundry.set-application-owner")]?.(app, this);
+      if (!this._findPaneForApp(appId)) this._insertIntoActivePane(appId);
+      this._decorateChild(app);
+      this._applyOptionalIntegrations(app);
+      this._renderWorkspace();
+      this._scheduleLayout();
+      if (!this._restoringLayout) this.persistLayout();
+      this.bringToFront();
+      return app;
+    } catch (error) {
+      app.removeEventListener("render", onRender);
+      app.removeEventListener("position", onPosition);
+      app.removeEventListener("close", onClose);
+      if (this._childListeners.get(appId)?.app === app) this._childListeners.delete(appId);
+
+      // The old object is already closing and cannot safely be resurrected.
+      // Remove the stale tab rather than leave a map entry pointing to either
+      // a detached replacement or a defunct application.
+      if (this._tabbedApps.get(appId) === app) {
+        this.release(appId, { restorePosition: false });
+      }
       throw error;
     }
   }

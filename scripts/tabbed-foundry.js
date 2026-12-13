@@ -1091,7 +1091,7 @@ class TabbedFoundryHost extends HandlebarsApplication {
     });
   }
 
-  async _adoptApplication(app, options = {}, { preserveLayout = false } = {}) {
+  async _adoptApplication(app, options = {}, { preserveLayout = false, focusHost = true } = {}) {
     if (!(app instanceof ApplicationV2) || app === this) {
       throw new TypeError("Tabbed Foundry só pode agrupar instâncias ApplicationV2.");
     }
@@ -1200,7 +1200,7 @@ class TabbedFoundryHost extends HandlebarsApplication {
       this._renderWorkspace();
       this._scheduleLayout();
       if (!this._restoringLayout) this.persistLayout();
-      this.bringToFront();
+      if (focusHost) this.bringToFront();
       return app;
     } catch (error) {
       this.release(app.id);
@@ -1696,7 +1696,9 @@ class TabbedFoundryHost extends HandlebarsApplication {
           }
 
           if (this._tabbedApps.get(app.id) !== app || app.parent !== this) {
-            await this._adoptApplication(app, {}, { preserveLayout: true });
+            // The preset is restored as one batch. Defer host focus until every
+            // saved application has been adopted and the final layout is rendered.
+            await this._adoptApplication(app, {}, { preserveLayout: true, focusHost: false });
           }
 
           for (const [group, tab] of Object.entries(record.tabGroups ?? {})) {

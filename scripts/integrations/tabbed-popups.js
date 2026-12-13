@@ -1014,14 +1014,30 @@ async function routeApplication(app, targetHost, options, originContext, nativeR
   }
   if (alreadyManaged && !embedded) return nativeRender();
 
-  if (app.rendered && !embedded && !app.parent) return nativeRender();
+  // Resolve the internal navigation owner before the "already rendered"
+  // native-window shortcut. A Journal sheet can already be rendered without
+  // being embedded in MEJ's DOM; MEJ must still get the opportunity to switch
+  // its own active entry instead of letting that sheet escape to Foundry.
+  const internalNavigation = findInternalNavigationOwner(app, originContext);
+
+  // Existing overlay singletons (especially Foundry's FilePicker) are often
+  // already rendered in the primary workspace when an action inside Tabbed
+  // opens them again. Reparent those utility windows into the originating
+  // host rather than treating their previous native render as an ownership
+  // decision. Ordinary already-open document sheets remain native unless an
+  // explicit composite owner such as MEJ claims the navigation.
+  if (
+    app.rendered &&
+    !embedded &&
+    !app.parent &&
+    !isOverlayApplication(app) &&
+    !internalNavigation?.verifyMEJNavigation
+  ) return nativeRender();
 
   // MEJ can render a newly-created Journal sheet inside its own DOM. That
   // makes the sheet look "embedded" to the generic ownership test, but the
   // journal is still meant to be navigated through EnhancedJournal.open().
-  // Resolve and perform this explicit owner contract before the generic
-  // embedded-sheet shortcut can adopt the sheet as a second Tabbed tab.
-  const internalNavigation = findInternalNavigationOwner(app, originContext);
+  // Its navigation contract takes priority over ordinary sheet adoption.
   if (internalNavigation?.verifyMEJNavigation) {
     try {
       const navigationResult = await routeInternalNavigation(app, internalNavigation);

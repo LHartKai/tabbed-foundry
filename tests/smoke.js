@@ -320,6 +320,70 @@ async function boot({ libWrapperActive = true, registerThrows = false, role = 4 
     "native Element instanceof behaviour is restored after the final Tabbed host closes"
   );
 
+  // Applications that recreate a singleton using the same stable ApplicationV2
+  // ID must replace the old child in its current pane, not create a second tab
+  // or leave the closing object registered.
+  const replacementHost = vm.runInNewContext(
+    "new TabbedFoundryHost({}, { persistLayout: false })",
+    env.context
+  );
+  replacementHost.rendered = true;
+  replacementHost.ensureDetachedWindow = async () => {};
+  replacementHost.renderChild = async function (app) {
+    if (app.parent?.children?.get(app.id) === app) app.parent.children.delete(app.id);
+    this.children.set(app.id, app);
+    app.parent = this;
+    app.rendered = true;
+    return app;
+  };
+  replacementHost._renderWorkspace = () => {};
+  replacementHost._scheduleLayout = () => {};
+  replacementHost.persistLayout = () => Promise.resolve();
+  replacementHost.bringToFront = () => {};
+
+  class StableApplicationId extends env.ApplicationV2 {}
+  const stableApplicationId = "stable-singleton-application";
+  const previousSingleton = new StableApplicationId({ id: stableApplicationId });
+  previousSingleton.rendered = true;
+  await replacementHost.adopt(previousSingleton);
+  const originalPane = replacementHost._findPaneForApp(stableApplicationId);
+  const staleCloseListener = replacementHost._childListeners.get(stableApplicationId).onClose;
+
+  previousSingleton._closed = true;
+  previousSingleton.rendered = false;
+  const replacementSingleton = new StableApplicationId({ id: stableApplicationId });
+  await replacementHost.adopt(replacementSingleton);
+
+  assert.equal(replacementHost._tabbedApps.get(stableApplicationId), replacementSingleton,
+    "the newer same-ID instance replaces the closing instance in the host registry");
+  assert.equal(replacementSingleton.parent, replacementHost,
+    "the replacement application is adopted by the existing Tabbed host");
+  assert.equal(replacementHost.children.get(stableApplicationId), replacementSingleton,
+    "the parent child registry points to the replacement instance");
+  assert.equal(previousSingleton.parent, null,
+    "the closing instance no longer claims ownership of the Tabbed host");
+  assert.equal(replacementHost._findPaneForApp(stableApplicationId), originalPane,
+    "replacement preserves the original pane instead of inserting another tab");
+  assert.equal(
+    replacementHost._collectLayoutAppIds().filter(id => id === stableApplicationId).length,
+    1,
+    "a same-ID replacement appears exactly once in the saved layout"
+  );
+
+  staleCloseListener();
+  assert.equal(replacementHost._tabbedApps.get(stableApplicationId), replacementSingleton,
+    "a late close event from the previous instance cannot release its replacement");
+
+  const conflictingLiveInstance = new StableApplicationId({ id: stableApplicationId });
+  conflictingLiveInstance.rendered = true;
+  await assert.rejects(
+    replacementHost.adopt(conflictingLiveInstance),
+    /Já existe outra aplicação com o ID/,
+    "an ID collision with a still-live instance is rejected instead of silently replacing it"
+  );
+  assert.equal(replacementHost._tabbedApps.get(stableApplicationId), replacementSingleton);
+  await replacementHost.close();
+
   const enumeratedApp = new env.ApplicationV2();
   assert.ok(
     env.context.getOpenApplications().includes(enumeratedApp),
@@ -957,6 +1021,12 @@ async function boot({ libWrapperActive = true, registerThrows = false, role = 4 
 
   // Structural regression guards for previously observed failure modes.
   assert.match(source, /_enqueueTransition\(operation\)/, "state transitions are serialized");
+  assert.match(source, /async _replaceClosingApplication\(previousApp, app, options = \{\}\)/,
+    "a closing application can be replaced by a same-ID instance without changing its pane");
+  assert.match(source, /previousInstanceIsClosing/,
+    "same-ID replacement is allowed only when the currently-owned instance is already closing");
+  assert.match(source, /if \(this\._tabbedApps\.get\(app\.id\) !== app\) return;/,
+    "late close callbacks cannot release a newer instance with the same ID");
   assert.match(source, /await existingHost\._transitionQueue/, "new captures wait for an active return transition");
   assert.match(source, /_layoutFrameView/, "animation frames are cancelled against their originating Electron view");
   assert.doesNotMatch(source, /new view\.ResizeObserver\(\(\) => this\._scheduleLayout\(\)\)/,

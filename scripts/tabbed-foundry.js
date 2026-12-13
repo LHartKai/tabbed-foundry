@@ -1782,6 +1782,13 @@ class TabbedFoundryHost extends HandlebarsApplication {
               }
             }
             this.release(app.id, { restorePosition: false, closeWhenEmpty: false });
+            // release() removes the Tabbed tab/ownership styling but leaves
+            // child lifecycle cleanup to ApplicationV2.close(). Close this
+            // obsolete standalone page wrapper after MEJ has taken ownership
+            // so it cannot remain as an orphaned child of the Tabbed host.
+            if (app.rendered && typeof app.close === "function") {
+              await app.close({ force: true });
+            }
             continue;
           }
 

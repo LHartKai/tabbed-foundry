@@ -28,7 +28,8 @@
   "esmodules": [
     "scripts/tabbed-foundry.js",
     "scripts/integrations/tabbed-popups.js",
-    "scripts/integrations/monks-enhanced-journal.js"
+    "scripts/integrations/monks-enhanced-journal.js",
+    "scripts/integrations/combat-tracker-dock.js"
   ],
   "styles": [
     "styles/tabbed-foundry.css",

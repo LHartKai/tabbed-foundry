@@ -1323,6 +1323,18 @@ async function boot({ libWrapperActive = true, registerThrows = false, role = 4 
 
   const originalIdentity = env.context.getApplicationIdentity(originalTab);
 
+  class EnhancedJournal extends env.ApplicationV2 {
+    constructor() {
+      super({ id: "MonksEnhancedJournal" });
+      this.id = "MonksEnhancedJournal";
+      this.options = { id: "MonksEnhancedJournal" };
+      this.title = "Monk's Enhanced Journal";
+      this.rendered = true;
+    }
+  }
+  const existingMEJ = new EnhancedJournal();
+  const existingMEJIdentity = env.context.getApplicationIdentity(existingMEJ);
+
   // A live page of the same class must not be mistaken for the saved page
   // when the document identity points elsewhere.
   class SameClassDocumentPage extends env.ApplicationV2 {}
@@ -1361,8 +1373,13 @@ async function boot({ libWrapperActive = true, registerThrows = false, role = 4 
       second: {
         type: "pane",
         id: "tabbed-pane-macro-right",
-        tabs: ["inline-journal-page-view", "embedded-mej-page-sheet"],
-        activeId: "embedded-mej-page-sheet"
+        tabs: [
+          existingMEJ.id,
+          "inline-journal-page-view",
+          "embedded-mej-page-sheet",
+          "legacy-mej-journal-page-sheet"
+        ],
+        activeId: existingMEJ.id
       }
     },
     activePaneId: "tabbed-pane-macro-left",
@@ -1376,6 +1393,14 @@ async function boot({ libWrapperActive = true, registerThrows = false, role = 4 
       options: { uniqueId: "macroSessionTab" },
       tabName: "macroSessionTab",
       tabGroups: { primary: "entries" }
+    }, {
+      id: existingMEJ.id,
+      className: "EnhancedJournal",
+      configId: "MonksEnhancedJournal",
+      title: existingMEJ.title,
+      documentUuid: null,
+      identity: existingMEJIdentity,
+      options: { id: "MonksEnhancedJournal" }
     }, {
       id: "inline-journal-page-view",
       className: "JournalEntryPageView",
@@ -1395,6 +1420,13 @@ async function boot({ libWrapperActive = true, registerThrows = false, role = 4 
       documentUuid: "JournalEntry.embedded-parent.JournalEntryPage.person-page",
       options: { tag: "form", window: { frame: true, positioned: true } },
       embeddedJournalPage: true
+    }, {
+      id: "legacy-mej-journal-page-sheet",
+      className: "PersonSheet",
+      configId: null,
+      title: "Página antiga salva separadamente",
+      documentUuid: "JournalEntry.legacy-parent.JournalEntryPage.legacy-page",
+      options: { tag: "form" }
     }]
   };
 
@@ -1422,14 +1454,20 @@ async function boot({ libWrapperActive = true, registerThrows = false, role = 4 
   assert.equal(firstMacroHost._layoutTree.first.tabs[0], originalTab.id,
     "the saved pane points to the original application's ID");
   assert.equal(firstMacroHost._layoutTree.second.id, macroSnapshot.tree.second.id);
-  assert.equal(firstMacroHost._layoutTree.second.tabs.length, 0,
-    "internal Journal page views are removed from the macro layout instead of becoming separate Tabbed tabs");
-  assert.equal(firstMacroHost._layoutTree.second.activeId, null,
-    "a pane emptied by filtering internal Journal pages has no stale active tab");
+  assert.equal(firstMacroHost._layoutTree.second.tabs.length, 1,
+    "only the Monk's Enhanced Journal application remains in the saved pane");
+  assert.equal(firstMacroHost._layoutTree.second.tabs[0], existingMEJ.id,
+    "the MEJ application is preserved as the tab that owns its internal pages");
+  assert.equal(firstMacroHost._layoutTree.second.activeId, existingMEJ.id,
+    "the active tab remains the owning Monk's Enhanced Journal application");
+  assert.equal(firstMacroHost._tabbedApps.get(existingMEJ.id), existingMEJ,
+    "the existing MEJ application is restored as one independent Tabbed tab");
   assert.equal(firstMacroHost._tabbedApps.has("inline-journal-page-view"), false,
     "Foundry inline Journal page views are never adopted from a macro snapshot");
   assert.equal(firstMacroHost._tabbedApps.has("embedded-mej-page-sheet"), false,
     "MEJ-owned page sheets are never adopted as independent macro tabs");
+  assert.equal(firstMacroHost._tabbedApps.has("legacy-mej-journal-page-sheet"), false,
+    "legacy macros without an embedded-page marker still keep JournalEntryPage records inside MEJ");
   assert.equal(originalTab.changedTabs.at(-1).tab, "entries",
     "the saved internal tab is restored on the original application");
   assert.equal(originalTab.changedTabs.at(-1).group, "primary");

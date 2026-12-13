@@ -1443,10 +1443,12 @@ class TabbedFoundryHost extends HandlebarsApplication {
     }));
     const recordIds = new Set(records.map(record => record.id));
     const layoutIds = this._collectLayoutAppIds(requestedTree);
+    const uniqueLayoutIds = new Set(layoutIds);
     if (
       recordIds.size !== records.length ||
+      uniqueLayoutIds.size !== layoutIds.length ||
       layoutIds.length !== records.length ||
-      layoutIds.some(id => !recordIds.has(id))
+      [...recordIds].some(id => !uniqueLayoutIds.has(id))
     ) {
       throw new TypeError("As guias e os painéis do macro não correspondem entre si.");
     }
@@ -1518,9 +1520,11 @@ class TabbedFoundryHost extends HandlebarsApplication {
         for (const { record, app } of resolved) {
           if (app.parent instanceof TabbedFoundryHost && app.parent !== this) {
             const sourceHost = app.parent;
-            if (sourceHost._tabbedApps?.get(app.id) === app) {
-              sourceHost.release(app.id, { restorePosition: false, closeWhenEmpty: false });
-            }
+            await sourceHost._enqueueTransition(() => {
+              if (sourceHost._tabbedApps?.get(app.id) === app) {
+                sourceHost.release(app.id, { restorePosition: false, closeWhenEmpty: false });
+              }
+            });
             transferredFromHosts.add(sourceHost);
           }
 
@@ -1602,9 +1606,19 @@ class TabbedFoundryHost extends HandlebarsApplication {
 
         for (const { app } of resolved) {
           const parent = previousParents.get(app);
-          if (app.parent === this && parent !== this) {
+          if (parent !== this && app.parent !== parent) {
             try {
-              this.release(app.id, { restorePosition: false, closeWhenEmpty: false });
+              const currentParent = app.parent;
+              if (
+                currentParent instanceof TabbedFoundryHost &&
+                currentParent !== this &&
+                currentParent._tabbedApps?.get(app.id) === app
+              ) {
+                currentParent.release(app.id, { restorePosition: false, closeWhenEmpty: false });
+              }
+              if (this._tabbedApps.get(app.id) === app) {
+                this.release(app.id, { restorePosition: false, closeWhenEmpty: false });
+              }
               if (parent instanceof TabbedFoundryHost && parent.rendered) {
                 const saved = previousHostLayouts.get(parent);
                 if (saved) {

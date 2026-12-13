@@ -349,11 +349,23 @@ async function boot({ libWrapperActive = true, registerThrows = false, role = 4 
   const originalPane = replacementHost._findPaneForApp(stableApplicationId);
   const staleCloseListener = replacementHost._childListeners.get(stableApplicationId).onClose;
 
-  previousSingleton._closed = true;
-  previousSingleton.rendered = false;
-  const replacementSingleton = new StableApplicationId({ id: stableApplicationId });
-  await replacementHost.adopt(replacementSingleton);
+  // Simulate a module that closes its current singleton in the constructor
+  // and renders a fresh instance with the exact same stable ID immediately after.
+  await previousSingleton.close();
+  assert.equal(replacementHost._tabbedApps.get(stableApplicationId), previousSingleton,
+    "the closing tab is retained briefly while a same-ID replacement may still be rendering");
 
+  const replacementSingleton = new StableApplicationId({ id: stableApplicationId });
+  replacementSingleton.rendered = true;
+  env.context.__replacementHostForRenderTest = replacementHost;
+  vm.runInNewContext("host = __replacementHostForRenderTest", env.context);
+  for (const callback of env.hooks.get("renderApplicationV2") ?? []) {
+    callback(replacementSingleton);
+  }
+  await replacementHost._transitionQueue;
+
+  assert.equal(replacementHost._pendingApplicationReplacements.has(stableApplicationId), false,
+    "rendering the new instance cancels the pending release of the old tab");
   assert.equal(replacementHost._tabbedApps.get(stableApplicationId), replacementSingleton,
     "the newer same-ID instance replaces the closing instance in the host registry");
   assert.equal(replacementSingleton.parent, replacementHost,
@@ -1023,6 +1035,10 @@ async function boot({ libWrapperActive = true, registerThrows = false, role = 4 
   assert.match(source, /_enqueueTransition\(operation\)/, "state transitions are serialized");
   assert.match(source, /async _replaceClosingApplication\(previousApp, app, options = \{\}\)/,
     "a closing application can be replaced by a same-ID instance without changing its pane");
+  assert.match(source, /activeHost\.replaceClosingApplication\(app\)/,
+    "the replacement is detected from Foundry's generic ApplicationV2 render lifecycle");
+  assert.match(source, /APPLICATION_REPLACEMENT_GRACE_MS/,
+    "a just-closed app retains its tab briefly so asynchronously-rendered replacements can claim it");
   assert.match(source, /previousInstanceIsClosing/,
     "same-ID replacement is allowed only when the currently-owned instance is already closing");
   assert.match(source, /if \(this\._tabbedApps\.get\(app\.id\) !== app\) return;/,

@@ -383,7 +383,49 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
   assert.equal(confirmation.element.classList.contains("tabbed-foundry-popup"), true);
   assert.equal(confirmation.renderOptions.force, true);
 
-  // Foundry's own Sidebar tabs and placeable panels must remain native,
+  // A PlaceableTab that has been explicitly adopted by Tabbed remains
+  // owned by that host despite its native Foundry class. Its own pop-ups must
+  // inherit the same host context.
+  const managedNativePlaceables = new PlaceableTab();
+  managedNativePlaceables.id = "managed-native-placeables-tab";
+  managedNativePlaceables.element = makeElement(doc);
+  managedNativePlaceables.parent = host;
+  host.children.set(managedNativePlaceables.id, managedNativePlaceables);
+  host._tabbedApps.set(managedNativePlaceables.id, managedNativePlaceables);
+  let managedNativeRenderCalls = 0;
+  const managedNativeResult = await renderRegistration.fn.call(
+    managedNativePlaceables,
+    async function () {
+      managedNativeRenderCalls += 1;
+      managedNativePlaceables.rendered = true;
+      return managedNativePlaceables;
+    },
+    {}
+  );
+  assert.equal(managedNativeResult, managedNativePlaceables);
+  assert.equal(managedNativeRenderCalls, 1);
+  assert.equal(managedNativePlaceables.parent, host,
+    "a native-class application already owned by Tabbed is not detached from its host");
+
+  const managedNativeTarget = {};
+  managedNativePlaceables.element = makeElement(doc, [managedNativeTarget]);
+  firstDocument.dispatch("click", managedNativeTarget, [
+    managedNativeTarget,
+    managedNativePlaceables.element
+  ]);
+  const managedNativePopup = new DialogV2();
+  managedNativePopup.id = "managed-native-placeables-popup";
+  managedNativePopup.element = makeElement(doc);
+  const managedNativePopupResult = await renderRegistration.fn.call(
+    managedNativePopup,
+    nativeRender,
+    { force: true }
+  );
+  assert.equal(managedNativePopupResult, managedNativePopup);
+  assert.equal(managedNativePopup.parent, host,
+    "pop-ups launched by a native-class page inside Tabbed remain in the same host");
+
+  // Unowned Foundry Sidebar tabs and placeable panels must remain native,
   // even when the last interaction belonged to a Tabbed-managed application.
   const nativePlaceables = new PlaceableTab();
   nativePlaceables.id = "native-placeables-tab";

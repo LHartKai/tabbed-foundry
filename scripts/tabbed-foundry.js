@@ -1,8 +1,32 @@
 const MODULE_ID = "tabbed-foundry";
 const SETTING_AUTO_GROUP = "autoGrouping";
 const SETTING_LAYOUT_STATE = "layoutState";
+const KEEP_NATIVE_APPLICATION = Symbol.for("tabbed-foundry.keep-native-application");
+const keepNativeApplicationClasses = new Set();
 
 const { ApplicationV2, HandlebarsApplicationMixin } = foundry.applications.api;
+
+function isKeepNativeApplication(app) {
+  const ApplicationClass = app?.constructor;
+  return Boolean(
+    app?.[KEEP_NATIVE_APPLICATION] === true ||
+    ApplicationClass?.[KEEP_NATIVE_APPLICATION] === true ||
+    ApplicationClass?.prototype?.[KEEP_NATIVE_APPLICATION] === true ||
+    (ApplicationClass && keepNativeApplicationClasses.has(ApplicationClass))
+  );
+}
+
+function isKeepNativeApplicationRecord(record) {
+  if (!record?.className) return false;
+  return [...keepNativeApplicationClasses].some(ApplicationClass =>
+    ApplicationClass.name === record.className &&
+    (
+      record.configId == null ||
+      ApplicationClass.DEFAULT_OPTIONS?.id == null ||
+      String(ApplicationClass.DEFAULT_OPTIONS.id) === String(record.configId)
+    )
+  );
+}
 const HandlebarsApplication = HandlebarsApplicationMixin(ApplicationV2);
 
 let host = null;
@@ -611,6 +635,7 @@ function installExternalDragSources() {
 
 function installExternalApplicationDrag(app) {
   if (!(app instanceof ApplicationV2) || app instanceof TabbedFoundryHost ||
+      isKeepNativeApplication(app) ||
       ![...tabbedHosts].some(instance => instance.rendered)) return false;
   if (!app.window?.windowId || app.parent instanceof TabbedFoundryHost) return false;
   if (app.parent && app.parent !== workspaceAnchor) return false;
@@ -1076,6 +1101,9 @@ class TabbedFoundryHost extends HandlebarsApplication {
     if (app === ui?.sidebar) {
       throw new Error("A Sidebar principal do Foundry não pode ser agrupada pelo Tabbed Foundry.");
     }
+    if (isKeepNativeApplication(app)) {
+      throw new Error("Esta aplicação está configurada para permanecer no workspace nativo do Foundry.");
+    }
 
     const registeredApplication = this._tabbedApps.get(app.id);
     if (registeredApplication === app && app.parent === this) {
@@ -1492,7 +1520,7 @@ class TabbedFoundryHost extends HandlebarsApplication {
     for (const record of [...(this._pendingRestore?.apps ?? [])]) {
       // A corrupted older layout may contain the native Foundry UI itself.
       // Discard that stale record instead of restoring the workspace into Tabbed.
-      if (isNativeFoundryUIRecord(record)) {
+      if (isNativeFoundryUIRecord(record) || isKeepNativeApplicationRecord(record)) {
         this._removeLayoutAppId(record.id);
         this._pendingRestore.apps = this._pendingRestore.apps.filter(item => item !== record);
         continue;
@@ -1563,7 +1591,7 @@ class TabbedFoundryHost extends HandlebarsApplication {
     const requestedTree = this._cloneLayoutNode(snapshot.tree);
     if (!requestedTree) throw new TypeError("A organização salva contém uma estrutura de painéis inválida.");
 
-    const records = snapshot.apps.filter(record => record && record.id).map(record => ({
+    let records = snapshot.apps.filter(record => record && record.id).map(record => ({
       id: String(record.id),
       className: String(record.className ?? ""),
       configId: record.configId == null ? null : String(record.configId),
@@ -1574,6 +1602,12 @@ class TabbedFoundryHost extends HandlebarsApplication {
       tabName: record.tabName == null ? null : String(record.tabName),
       tabGroups: cloneSerializableValue(record.tabGroups) ?? null
     }));
+    const excludedRecords = records.filter(isKeepNativeApplicationRecord);
+    for (const record of excludedRecords) this._removeLayoutAppId(record.id, requestedTree);
+    if (excludedRecords.length) {
+      const excludedIds = new Set(excludedRecords.map(record => record.id));
+      records = records.filter(record => !excludedIds.has(record.id));
+    }
     const recordIds = new Set(records.map(record => record.id));
     const layoutIds = this._collectLayoutAppIds(requestedTree);
     const uniqueLayoutIds = new Set(layoutIds);
@@ -1813,6 +1847,31 @@ class TabbedFoundryHost extends HandlebarsApplication {
   async _restorePendingApplication(app) {
     const pending = this._pendingRestore;
     if (!pending || !(app instanceof ApplicationV2) || app === this) return false;
+
+    // Registered native HUDs/windows never become Tabbed children. If an
+    // earlier layout snapshot contained one, discard that stale record so its
+    // empty tab does not survive after the application renders natively.
+    if (isKeepNativeApplication(app)) {
+      const obsoleteRecords = pending.apps.filter(item =>
+        item.className === app.constructor?.name &&
+        (
+          String(item.id) === String(app.id) ||
+          (item.configId != null && String(item.configId) === String(app.options?.id ?? ""))
+        )
+      );
+      for (const obsoleteRecord of obsoleteRecords) this._removeLayoutAppId(obsoleteRecord.id);
+      if (obsoleteRecords.length) {
+        const obsoleteSet = new Set(obsoleteRecords);
+        pending.apps = pending.apps.filter(item => !obsoleteSet.has(item));
+        this._renderWorkspace();
+        if (pending.apps.length === 0) {
+          this._pendingRestore = null;
+          this._restoringLayout = false;
+          await this.persistLayout();
+        }
+      }
+      return false;
+    }
 
     // The root Sidebar and native in-sidebar controllers are structural UI.
     // Detached native pop-outs remain eligible for identity-based restoration.
@@ -3231,9 +3290,10 @@ async function getOrCreateHost({ restoreSavedLayout = true } = {}) {
 }
 
 async function captureApplication(app, options, nativeDetach) {
-  // Only the root Sidebar is structural workspace UI. Native directories and
-  // other core applications are eligible when the user explicitly detaches them.
+  // The root Sidebar and explicitly registered native HUDs/windows stay in
+  // Foundry's native workspace, regardless of automatic grouping settings.
   if (app === ui?.sidebar) return nativeDetach("native-root-sidebar");
+  if (isKeepNativeApplication(app)) return nativeDetach("application-registered-to-remain-native");
   if (pendingCaptures.has(app)) return pendingCaptures.get(app);
 
   let target = null;
@@ -3336,6 +3396,10 @@ function installDetachInterceptor() {
           });
         }
 
+        // Registered native HUDs/windows must keep their own Foundry window
+        // lifecycle and must not be captured as automatic Tabbed applications.
+        if (isKeepNativeApplication(this)) return nativeDetach("application-registered-to-remain-native");
+
         // detachWindow() is the explicit user request to place this application
         // in a separate window. Do not reject it solely because the application
         // is a native Foundry directory or another CONFIG.ui application.
@@ -3425,6 +3489,14 @@ Hooks.once("setup", () => {
   });
 
   game[Symbol.for("tabbed-foundry.is-native-foundry-ui-application")] = isNativeFoundryUIApplication;
+  game[Symbol.for("tabbed-foundry.is-keep-native-application")] = isKeepNativeApplication;
+  game[Symbol.for("tabbed-foundry.register-keep-native-application")] = ApplicationClass => {
+    if (typeof ApplicationClass !== "function" || !(ApplicationClass.prototype instanceof ApplicationV2)) {
+      return false;
+    }
+    keepNativeApplicationClasses.add(ApplicationClass);
+    return true;
+  };
   game[Symbol.for("tabbed-foundry.get-detach-diagnostics")] = getDetachDiagnostics;
   installDetachInterceptor();
   installAttachInterceptor();

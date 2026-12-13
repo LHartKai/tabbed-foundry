@@ -1174,6 +1174,38 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
   assert.equal(enhancedJournal.openedDocuments.length, previousMEJNavigationCount,
     "rendering an inline page view does not trigger MEJ.open() navigation");
 
+  // MEJ-owned JournalEntryPage sheets can use options other than Foundry's
+  // core inline-view defaults. The explicit enhancedjournal owner reference
+  // must still keep them inside the owning Journal application.
+  enhancedJournal.renderSubSheet = async () => {};
+  const embeddedMEJPageSheet = new InlineJournalPageView();
+  embeddedMEJPageSheet.id = "embedded-mej-page-sheet";
+  embeddedMEJPageSheet.document = inlineViewDocument;
+  embeddedMEJPageSheet.options = {
+    id: "embedded-mej-page-sheet",
+    tag: "form",
+    mode: "edit",
+    window: { frame: true, positioned: true }
+  };
+  embeddedMEJPageSheet.enhancedjournal = enhancedJournal;
+  let embeddedMEJPageNativeCalls = 0;
+  const embeddedMEJPageResult = await renderRegistration.fn.call(
+    embeddedMEJPageSheet,
+    async function () {
+      embeddedMEJPageNativeCalls += 1;
+      this.rendered = true;
+      return this;
+    }.bind(embeddedMEJPageSheet),
+    { force: true }
+  );
+  assert.equal(embeddedMEJPageNativeCalls, 1,
+    "MEJ-owned JournalEntryPage sheets bypass independent Tabbed adoption even without core inline-view options");
+  assert.equal(embeddedMEJPageResult, embeddedMEJPageSheet);
+  assert.equal(embeddedMEJPageSheet.parent, null);
+  assert.equal(host._tabbedApps.has(embeddedMEJPageSheet.id), false);
+  assert.equal(enhancedJournal.openedDocuments.length, previousMEJNavigationCount,
+    "rendering an MEJ-owned internal page does not create another MEJ navigation");
+
   // A create flow can cross an intermediate DialogV2 and then construct its
   // JournalEntry sheet in a separate, not-yet-registered Document. Preserve
   // the front dialog's full origin chain and return the entry to MEJ.

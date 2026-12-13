@@ -967,8 +967,10 @@ async function boot({ libWrapperActive = true, registerThrows = false, role = 4 
     "the normal settings restore resolves canonical applications without a clone mode");
   assert.match(source, /async applySessionSnapshot\(snapshot\)/,
     "macro execution applies the saved layout to an existing Tabbed host");
-  assert.match(source, /const instance = await getOrCreateHost\(\)/,
-    "macro execution reuses the normal workspace host");
+  assert.match(source, /const instance = await getOrCreateHost\(\{ restoreSavedLayout: false \}\)/,
+    "macro execution reuses the normal workspace host without first applying a different saved layout");
+  assert.match(source, /async function getOrCreateHost\(\{ restoreSavedLayout = true \} = \{\}\)/,
+    "normal host startup still restores the automatic layout unless a macro preset is being applied");
   assert.match(source, /await instance\.applySessionSnapshot\(snapshot\)/,
     "the saved macro snapshot is applied as a layout preset");
   assert.doesNotMatch(source, /function reopenSessionApplication\(/,

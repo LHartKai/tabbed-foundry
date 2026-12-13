@@ -1152,6 +1152,7 @@ function installApplicationCapture() {
           const compatibility = game[Symbol.for("tabbed-foundry.integrations")]?.mejCompatibility;
           compatibility?.applyDuplicateTabsOrder?.(this);
           compatibility?.applyNavigationPromise?.(this);
+          compatibility?.applySubsheetRenderLifecycle?.(this);
         }
 
         const context = getOwnerContext(this);

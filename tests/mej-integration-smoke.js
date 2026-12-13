@@ -38,9 +38,9 @@ async function boot({
       return Promise.resolve({ renderer: "parent", options });
     }
     async _onRender(_context, options) {
-      pageLifecycle.push("parent-start");
+      env.pageLifecycle.push("parent-start");
       if (options?.parentGate) await options.parentGate;
-      pageLifecycle.push("parent-end");
+      env.pageLifecycle.push("parent-end");
     }
   }
   class EnhancedJournalSheet extends SheetBase {
@@ -183,8 +183,8 @@ async function boot({
   const personSheet = new env.PersonSheet();
   personSheet.enhancedjournal = { render: options => Promise.resolve({ renderer: "enhanced-journal", options }) };
   personSheet.trueElement = {};
-  personSheet.activateListeners = async () => pageLifecycle.push("listeners");
-  personSheet.subRender = async () => pageLifecycle.push("subrender");
+  personSheet.activateListeners = async () => env.pageLifecycle.push("listeners");
+  personSheet.subRender = async () => env.pageLifecycle.push("subrender");
 
   let finishPageParentRender;
   const pageParentGate = new Promise(resolve => {
@@ -192,11 +192,11 @@ async function boot({
   });
   const pageOnRender = personSheet._onRender({}, { parentGate: pageParentGate });
   await Promise.resolve();
-  assert.deepEqual(pageLifecycle, ["parent-start"],
+  assert.deepEqual(env.pageLifecycle, ["parent-start"],
     "the page sheet does not activate its body before Foundry's parent lifecycle finishes");
   finishPageParentRender();
   await pageOnRender;
-  assert.deepEqual(pageLifecycle, ["parent-start", "parent-end", "listeners", "subrender"],
+  assert.deepEqual(env.pageLifecycle, ["parent-start", "parent-end", "listeners", "subrender"],
     "MEJ page listeners and subRender run after the inherited Foundry page render completes");
 
   const renderResult = personSheet.render({ force: false });

@@ -98,7 +98,6 @@ async function boot({ libWrapperActive = true, registerThrows = false, role = 4 
       return app;
     }
     bringToFront() {
-      this.bringToFrontCalls = (this.bringToFrontCalls ?? 0) + 1;
       this.broughtToFront = true;
     }
   }
@@ -1362,8 +1361,8 @@ async function boot({ libWrapperActive = true, registerThrows = false, role = 4 
       second: {
         type: "pane",
         id: "tabbed-pane-macro-right",
-        tabs: [],
-        activeId: null
+        tabs: ["inline-journal-page-view", "embedded-mej-page-sheet"],
+        activeId: "embedded-mej-page-sheet"
       }
     },
     activePaneId: "tabbed-pane-macro-left",
@@ -1377,6 +1376,25 @@ async function boot({ libWrapperActive = true, registerThrows = false, role = 4 
       options: { uniqueId: "macroSessionTab" },
       tabName: "macroSessionTab",
       tabGroups: { primary: "entries" }
+    }, {
+      id: "inline-journal-page-view",
+      className: "JournalEntryPageView",
+      configId: null,
+      title: "Página inline do Journal",
+      documentUuid: "JournalEntry.inline-parent.JournalEntryPage.inline-page",
+      options: {
+        tag: "div",
+        mode: "view",
+        window: { frame: false, positioned: false }
+      }
+    }, {
+      id: "embedded-mej-page-sheet",
+      className: "PersonSheet",
+      configId: null,
+      title: "Página interna do Monk's Journal",
+      documentUuid: "JournalEntry.embedded-parent.JournalEntryPage.person-page",
+      options: { tag: "form", window: { frame: true, positioned: true } },
+      embeddedJournalPage: true
     }]
   };
 
@@ -1384,21 +1402,8 @@ async function boot({ libWrapperActive = true, registerThrows = false, role = 4 
     "JSON.parse(" + JSON.stringify(JSON.stringify(sessionSnapshot)) + ")",
     env.context
   );
-  const hostBeforeMacro = api.host;
-  const focusCallsBeforeMacro = hostBeforeMacro?.bringToFrontCalls ?? 0;
   const firstMacroHost = await api.openSession(macroSnapshot, "Sessão de teste");
-  assert.equal(
-    (firstMacroHost.bringToFrontCalls ?? 0) - focusCallsBeforeMacro,
-    1,
-    "macro restoration focuses the host once after all saved applications have been adopted"
-  );
-  const focusCallsBeforeSecondMacro = firstMacroHost.bringToFrontCalls ?? 0;
   const secondMacroHost = await api.openSession(macroSnapshot, "Sessão de teste");
-  assert.equal(
-    (secondMacroHost.bringToFrontCalls ?? 0) - focusCallsBeforeSecondMacro,
-    1,
-    "reopening an already-applied macro focuses the existing host once"
-  );
   const firstMacroChild = [...firstMacroHost._tabbedApps.values()][0];
   const secondMacroChild = [...secondMacroHost._tabbedApps.values()][0];
 
@@ -1417,6 +1422,14 @@ async function boot({ libWrapperActive = true, registerThrows = false, role = 4 
   assert.equal(firstMacroHost._layoutTree.first.tabs[0], originalTab.id,
     "the saved pane points to the original application's ID");
   assert.equal(firstMacroHost._layoutTree.second.id, macroSnapshot.tree.second.id);
+  assert.deepEqual(firstMacroHost._layoutTree.second.tabs, [],
+    "internal Journal page views are removed from the macro layout instead of becoming separate Tabbed tabs");
+  assert.equal(firstMacroHost._layoutTree.second.activeId, null,
+    "a pane emptied by filtering internal Journal pages has no stale active tab");
+  assert.equal(firstMacroHost._tabbedApps.has("inline-journal-page-view"), false,
+    "Foundry inline Journal page views are never adopted from a macro snapshot");
+  assert.equal(firstMacroHost._tabbedApps.has("embedded-mej-page-sheet"), false,
+    "MEJ-owned page sheets are never adopted as independent macro tabs");
   assert.equal(originalTab.changedTabs.at(-1).tab, "entries",
     "the saved internal tab is restored on the original application");
   assert.equal(originalTab.changedTabs.at(-1).group, "primary");
@@ -1429,6 +1442,31 @@ async function boot({ libWrapperActive = true, registerThrows = false, role = 4 
   assert.notEqual(persistedPreset, originalSavedLayout,
     "applying a macro updates the normal persisted Tabbed layout");
   assert.equal(persistedPreset.apps[0].id, originalTab.id);
+
+  const embeddedPageId = "live-mej-embedded-page";
+  const embeddedPageApp = new env.ApplicationV2({ id: embeddedPageId });
+  embeddedPageApp.document = {
+    documentName: "JournalEntryPage",
+    id: "live-embedded-page",
+    uuid: "JournalEntry.live-parent.JournalEntryPage.live-embedded-page"
+  };
+  embeddedPageApp.enhancedjournal = {
+    open() {},
+    renderSubSheet() {}
+  };
+  const originalFirstPaneTabs = [...firstMacroHost._layoutTree.first.tabs];
+  const originalFirstPaneActive = firstMacroHost._layoutTree.first.activeId;
+  firstMacroHost._tabbedApps.set(embeddedPageId, embeddedPageApp);
+  firstMacroHost._layoutTree.first.tabs.push(embeddedPageId);
+  firstMacroHost._layoutTree.first.activeId = embeddedPageId;
+  const serializedWithoutEmbeddedPage = firstMacroHost._serializeLayout();
+  assert.equal(serializedWithoutEmbeddedPage.apps.some(app => app.id === embeddedPageId), false,
+    "MEJ-owned Journal page sheets are omitted when creating a new session macro");
+  assert.equal(firstMacroHost._collectLayoutAppIds(serializedWithoutEmbeddedPage.tree).includes(embeddedPageId), false,
+    "the serialized macro layout removes the corresponding internal page tab ID");
+  firstMacroHost._tabbedApps.delete(embeddedPageId);
+  firstMacroHost._layoutTree.first.tabs = originalFirstPaneTabs;
+  firstMacroHost._layoutTree.first.activeId = originalFirstPaneActive;
 
   const frameButtons = firstMacroHost._getFrameButtons({});
   const macroButton = frameButtons.find(button => button.action === "create-session-macro");

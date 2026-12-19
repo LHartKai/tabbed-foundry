@@ -3532,15 +3532,9 @@ async function captureApplication(app, options, nativeDetach) {
   if (app === ui?.sidebar) return nativeDetach("native-root-sidebar");
   if (isKeepNativeApplication(app)) return nativeDetach("application-registered-to-remain-native");
 
-  // JournalEntryPage views owned by Monk's Enhanced Journal are internal
-  // children, not standalone applications. Keep them inside their owner.
-  const knownApplications = [
-    ...getOpenApplications(),
-    ...[...tabbedHosts].flatMap(tabbedHost => [...(tabbedHost._tabbedApps?.values?.() ?? [])])
-  ];
-  const hasMEJOwner = isMonksEnhancedJournalApplication(app.parent) ||
-    knownApplications.some(isMonksEnhancedJournalApplication);
-  if (isInternalJournalPageApplication(app, hasMEJOwner)) {
+  // Inline views and Journal pages already parented by MEJ are internal
+  // render targets, not standalone applications.
+  if (isInternalJournalPageApplication(app, isMonksEnhancedJournalApplication(app.parent))) {
     recordDetachDecision(app, "native", "internal-journal-page-kept-with-owner");
     return app;
   }
@@ -3551,6 +3545,16 @@ async function captureApplication(app, options, nativeDetach) {
   const promise = (async () => {
     try {
       target = await getOrCreateHost();
+      // Legacy JournalEntryPage sheets may have neither inline-view options
+      // nor an enhancedjournal property. Match the destination host's actual
+      // managed MEJ owner instead of treating another Tabbed session's Journal
+      // as the owner of this page.
+      const hasMEJOwner = [...(target._tabbedApps?.values?.() ?? [])]
+        .some(isMonksEnhancedJournalApplication);
+      if (isInternalJournalPageApplication(app, hasMEJOwner)) {
+        recordDetachDecision(app, "native", "internal-journal-page-kept-with-owner");
+        return app;
+      }
       const restored = await target.restorePendingApplication(app);
       if (!restored && !target._tabbedApps.has(app.id)) await target.adopt(app, options);
       recordDetachDecision(app, "tabbed", restored ? "restored-existing-session-tab" : "captured-by-tabbed");

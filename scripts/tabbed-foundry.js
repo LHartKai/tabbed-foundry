@@ -800,6 +800,25 @@ class TabbedFoundryHost extends HandlebarsApplication {
     this.addEventListener("position", this._boundLayout);
   }
 
+  bringToFront() {
+    if (this._sessionClosing || !this.rendered || !this.window?.windowId) return this;
+
+    try {
+      return super.bringToFront();
+    } catch (error) {
+      const isStaleWindowFocusError =
+        error?.name === "TypeError" &&
+        /reading ['"]focus['"]/i.test(String(error.message ?? ""));
+      if (!isStaleWindowFocusError) throw error;
+
+      console.debug(
+        "[" + MODULE_ID + "] A janela destacada não está mais disponível para receber foco; a sessão continuará aberta.",
+        error
+      );
+      return this;
+    }
+  }
+
   close(options = {}) {
     if (this._hostClosePromise) return this._hostClosePromise;
 
@@ -1364,16 +1383,36 @@ class TabbedFoundryHost extends HandlebarsApplication {
   }
 
   _cloneLayoutNode(node) {
-    if (!node) return null;
+    if (!node || typeof node !== "object") return null;
+    const isValidId = value =>
+      (typeof value === "string" && value.trim().length > 0) ||
+      (typeof value === "number" && Number.isFinite(value));
+
     if (node.type === "pane") {
+      if (
+        !isValidId(node.id) ||
+        !Array.isArray(node.tabs) ||
+        node.tabs.some(id => !isValidId(id))
+      ) return null;
+
+      const tabs = node.tabs.map(String);
+      const requestedActiveId = isValidId(node.activeId) ? String(node.activeId) : null;
       return {
         type: "pane",
         id: String(node.id),
-        tabs: Array.isArray(node.tabs) ? node.tabs.map(String) : [],
-        activeId: node.activeId == null ? null : String(node.activeId)
+        tabs,
+        activeId: requestedActiveId && tabs.includes(requestedActiveId)
+          ? requestedActiveId
+          : (tabs[0] ?? null)
       };
     }
-    if (node.type !== "split" || !["horizontal", "vertical"].includes(node.direction)) return null;
+
+    if (
+      node.type !== "split" ||
+      !isValidId(node.id) ||
+      !["horizontal", "vertical"].includes(node.direction)
+    ) return null;
+
     const first = this._cloneLayoutNode(node.first);
     const second = this._cloneLayoutNode(node.second);
     if (!first || !second) return null;
@@ -1388,9 +1427,10 @@ class TabbedFoundryHost extends HandlebarsApplication {
   }
 
   _collectLayoutAppIds(node = this._layoutTree, ids = []) {
-    if (!node) return ids;
-    if (node.type === "pane") ids.push(...node.tabs);
-    else {
+    if (!node || typeof node !== "object") return ids;
+    if (node.type === "pane") {
+      if (Array.isArray(node.tabs)) ids.push(...node.tabs.filter(id => id != null).map(String));
+    } else if (node.type === "split") {
       this._collectLayoutAppIds(node.first, ids);
       this._collectLayoutAppIds(node.second, ids);
     }
@@ -1564,10 +1604,16 @@ class TabbedFoundryHost extends HandlebarsApplication {
         return;
       }
     }
-    if (!snapshot || snapshot.version !== 1 || !snapshot.tree || !Array.isArray(snapshot.apps)) return;
+    if (!snapshot || snapshot.version !== 1 || !Array.isArray(snapshot.apps)) return;
 
-    const tree = this._cloneLayoutNode(snapshot.tree);
-    if (!tree) return;
+    let tree = this._cloneLayoutNode(snapshot.tree);
+    if (!tree) {
+      console.warn(
+        "[" + MODULE_ID + "] A organização salva contém uma árvore inválida. As aplicações serão recuperadas em um único painel.",
+        snapshot.tree
+      );
+      tree = this._createPane();
+    }
     this._restoringLayout = true;
     this._layoutTree = tree;
     this._activePaneId = snapshot.activePaneId || this._firstPane()?.id || tree.id;
@@ -1660,15 +1706,24 @@ class TabbedFoundryHost extends HandlebarsApplication {
     if (
       !snapshot ||
       snapshot.version !== 1 ||
-      !snapshot.tree ||
       !Array.isArray(snapshot.apps) ||
       snapshot.apps.length === 0
     ) {
       throw new TypeError("O macro não contém uma organização válida do Tabbed Foundry.");
     }
 
-    const requestedTree = this._cloneLayoutNode(snapshot.tree);
-    if (!requestedTree) throw new TypeError("A organização salva contém uma estrutura de painéis inválida.");
+    let requestedTree = this._cloneLayoutNode(snapshot.tree);
+    if (!requestedTree) {
+      console.warn(
+        "[" + MODULE_ID + "] A sessão do macro contém uma árvore de painéis inválida. As aplicações serão abertas em um único painel.",
+        snapshot.tree
+      );
+      requestedTree = this._createPane();
+      requestedTree.tabs = snapshot.apps
+        .filter(record => record && record.id != null)
+        .map(record => String(record.id));
+      requestedTree.activeId = requestedTree.tabs[0] ?? null;
+    }
 
     let records = snapshot.apps.filter(record => record && record.id).map(record => ({
       id: String(record.id),
@@ -2292,15 +2347,52 @@ class TabbedFoundryHost extends HandlebarsApplication {
   _renderWorkspace({ immediateLayout = false } = {}) {
     const workspace = this.element?.querySelector?.("[data-tabbed-workspace]");
     if (!workspace) return;
+
+    let recoveredLayout = false;
+    if (!this._cloneLayoutNode(this._layoutTree)) {
+      const appIds = [...new Set([
+        ...this._tabbedApps.keys(),
+        ...(this._pendingRestore?.apps ?? [])
+          .map(record => record?.id)
+          .filter(id => id != null)
+          .map(String)
+      ])];
+      const fallbackPane = this._createPane();
+      fallbackPane.tabs = appIds;
+      fallbackPane.activeId = appIds.find(id => this._tabbedApps.has(id)) ?? appIds[0] ?? null;
+      this._layoutTree = fallbackPane;
+      this._activePaneId = fallbackPane.id;
+      recoveredLayout = true;
+      console.warn(
+        "[" + MODULE_ID + "] A árvore de painéis em memória estava inválida. O workspace foi recuperado em um único painel.",
+        { applications: appIds }
+      );
+    } else if (!this._findPane(this._layoutTree, this._activePaneId)) {
+      this._activePaneId = this._firstPane()?.id ?? this._layoutTree.id;
+    }
+
     workspace.replaceChildren();
     this._paneContentElements.clear();
     this._renderLayoutNode(this._layoutTree, workspace);
     if (immediateLayout) this._layoutChildren();
     else this._scheduleLayout();
+    if (recoveredLayout && !this._restoringLayout) this.persistLayout();
   }
 
   _renderLayoutNode(node, parentElement) {
     const doc = parentElement.ownerDocument;
+    if (
+      !node ||
+      typeof node !== "object" ||
+      (node.type !== "pane" && (node.type !== "split" || !node.first || !node.second))
+    ) {
+      const fallback = doc.createElement("section");
+      fallback.className = "tabbed-foundry-pane";
+      fallback.textContent = "Painel indisponível. A organização será recuperada.";
+      parentElement.append(fallback);
+      console.warn("[" + MODULE_ID + "] Um nó inválido foi ignorado durante a renderização do workspace.", node);
+      return;
+    }
     if (node.type === "pane") {
       const pane = doc.createElement("section");
       pane.className = "tabbed-foundry-pane";
@@ -3380,7 +3472,6 @@ async function openSessionSnapshot(snapshot, sessionName = "") {
   if (
     !snapshot ||
     snapshot.version !== 1 ||
-    !snapshot.tree ||
     !Array.isArray(snapshot.apps) ||
     snapshot.apps.length === 0
   ) {
@@ -3440,6 +3531,20 @@ async function captureApplication(app, options, nativeDetach) {
   // Foundry's native workspace, regardless of automatic grouping settings.
   if (app === ui?.sidebar) return nativeDetach("native-root-sidebar");
   if (isKeepNativeApplication(app)) return nativeDetach("application-registered-to-remain-native");
+
+  // JournalEntryPage views owned by Monk's Enhanced Journal are internal
+  // children, not standalone applications. Keep them inside their owner.
+  const knownApplications = [
+    ...getOpenApplications(),
+    ...[...tabbedHosts].flatMap(tabbedHost => [...(tabbedHost._tabbedApps?.values?.() ?? [])])
+  ];
+  const hasMEJOwner = isMonksEnhancedJournalApplication(app.parent) ||
+    knownApplications.some(isMonksEnhancedJournalApplication);
+  if (isInternalJournalPageApplication(app, hasMEJOwner)) {
+    recordDetachDecision(app, "native", "internal-journal-page-kept-with-owner");
+    return app;
+  }
+
   if (pendingCaptures.has(app)) return pendingCaptures.get(app);
 
   let target = null;

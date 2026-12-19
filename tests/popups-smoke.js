@@ -1459,6 +1459,15 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
     callback(thirdHost, { ownerDocument: thirdDocument.document });
   }
 
+  // Legacy MEJ owners do not always attach an enhancedjournal reference
+  // or inline-view options to the JournalEntryPage application they render.
+  const thirdMEJOwner = new ApplicationV2();
+  thirdMEJOwner.id = "third-session-mej-owner";
+  thirdMEJOwner.options = { id: "MonksEnhancedJournal" };
+  thirdMEJOwner.rendered = true;
+  thirdMEJOwner.open = async () => true;
+  thirdHost._tabbedApps.set(thirdMEJOwner.id, thirdMEJOwner);
+
   // Internal MEJ JournalEntryPage views are render targets inside their owner,
   // not standalone applications to recover into the Tabbed workspace.
   const internalMEJPageView = new ApplicationV2();
@@ -1477,7 +1486,21 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
   assert.equal(internalMEJPageView.parent, null,
     "the lifecycle recovery hook does not adopt an MEJ-owned internal page view");
   assert.equal(thirdHost.adoptedApps?.includes(internalMEJPageView) ?? false, false,
-    "an internal MEJ page remains inside the application that owns its Journal view");
+    "an embedded MEJ page remains inside the application that owns its Journal view");
+
+  const legacyInternalJournalPageView = new ApplicationV2();
+  legacyInternalJournalPageView.id = "legacy-internal-mej-page-view";
+  legacyInternalJournalPageView.document = { documentName: "JournalEntryPage" };
+  legacyInternalJournalPageView.rendered = true;
+  legacyInternalJournalPageView.element = makeElement(thirdDocument.document);
+  for (const callback of hooks.get("renderApplicationV2") ?? []) {
+    callback(legacyInternalJournalPageView, { ownerDocument: thirdDocument.document });
+  }
+  await Promise.resolve();
+  assert.equal(legacyInternalJournalPageView.parent, null,
+    "a legacy MEJ-owned JournalEntryPage is not recovered as an independent tab");
+  assert.equal(thirdHost.adoptedApps?.includes(legacyInternalJournalPageView) ?? false, false,
+    "legacy JournalEntryPage views are kept inside the managed MEJ owner");
 
   thirdDocument.dispatch("click", thirdTarget, [thirdTarget, thirdChild.element]);
 

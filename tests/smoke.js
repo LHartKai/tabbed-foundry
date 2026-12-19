@@ -1123,7 +1123,96 @@ async function boot({ libWrapperActive = true, registerThrows = false, role = 4 
   assert.equal(conflict.registrations.length, 0);
   assert.equal(conflict.ApplicationV2.prototype.detachWindow, conflict.nativeDetachMethod);
 
+  // A malformed macro/session tree must recover into one panel and keep
+  // live plus pending applications instead of crashing on a null child node.
+  const recoveryHost = vm.runInNewContext(
+    "new TabbedFoundryHost({}, { persistLayout: false })",
+    env.context
+  );
+  recoveryHost.rendered = true;
+  recoveryHost._tabbedApps = new Map([["recovery-live-app", {}]]);
+  recoveryHost._pendingRestore = { apps: [{ id: "recovery-pending-app" }] };
+  recoveryHost._layoutTree = {
+    type: "split",
+    id: "broken-session-split",
+    direction: "horizontal",
+    ratio: 0.5,
+    first: null,
+    second: { type: "pane", id: "orphan-pane", tabs: [], activeId: null }
+  };
+  recoveryHost.element = {
+    querySelector(selector) {
+      return selector === "[data-tabbed-workspace]" ? { replaceChildren() {} } : null;
+    }
+  };
+  let recoveredLayoutTree = null;
+  recoveryHost._renderLayoutNode = node => { recoveredLayoutTree = node; };
+  recoveryHost._scheduleLayout = () => {};
+  recoveryHost.persistLayout = () => Promise.resolve();
+  recoveryHost._renderWorkspace();
+  assert.equal(recoveredLayoutTree.type, "pane",
+    "a null split child is replaced by a valid fallback pane");
+  assert.deepEqual(Array.from(recoveredLayoutTree.tabs), [
+    "recovery-live-app",
+    "recovery-pending-app"
+  ], "layout recovery preserves currently open and pending tabs");
+  await recoveryHost.close();
+
+  // Internal JournalEntryPage views must never be detached as independent
+  // applications, even when the automatic detach interceptor sees them.
+  const journalOwner = new env.ApplicationV2({ id: "MonksEnhancedJournal" });
+  const internalJournalPage = new env.ApplicationV2({ id: "internal-mej-page-view" });
+  internalJournalPage.document = { documentName: "JournalEntryPage" };
+  internalJournalPage.options = {
+    tag: "div",
+    mode: "view",
+    window: { frame: false, positioned: false }
+  };
+  internalJournalPage.parent = journalOwner;
+  internalJournalPage.window = {};
+  let internalPageNativeDetaches = 0;
+  const internalPageDetachResult = await detachWrapper.fn.call(
+    internalJournalPage,
+    async () => {
+      internalPageNativeDetaches += 1;
+      return "native-detach";
+    },
+    {}
+  );
+  assert.equal(internalPageDetachResult, internalJournalPage);
+  assert.equal(internalPageNativeDetaches, 0,
+    "an internal Journal page remains inside its owning Journal application");
+  assert.equal(internalJournalPage.parent, journalOwner);
+
+  // ApplicationV2 can race a detached-window close while Tabbed is being
+  // focused. A stale focus target must not abort session restoration.
+  const focusRecoveryHost = vm.runInNewContext(
+    "new TabbedFoundryHost({}, { persistLayout: false })",
+    env.context
+  );
+  focusRecoveryHost.rendered = true;
+  focusRecoveryHost.window = { windowId: "stale-window-id" };
+  const originalBringToFront = env.ApplicationV2.prototype.bringToFront;
+  try {
+    env.ApplicationV2.prototype.bringToFront = function () {
+      throw new TypeError("Cannot read properties of null (reading 'focus')");
+    };
+    assert.doesNotThrow(() => focusRecoveryHost.bringToFront(),
+      "a missing detached window focus target does not interrupt session restoration");
+  } finally {
+    env.ApplicationV2.prototype.bringToFront = originalBringToFront;
+  }
+  await focusRecoveryHost.close();
+
   // Structural regression guards for previously observed failure modes.
+  assert.match(source, /A organização salva contém uma árvore inválida/,
+    "a persisted layout loader recovers a malformed saved tree");
+  assert.match(source, /A sessão do macro contém uma árvore de painéis inválida/,
+    "macro sessions recover a malformed split tree");
+  assert.match(source, /internal-journal-page-kept-with-owner/,
+    "the detach interceptor leaves internal Journal pages inside their owner");
+  assert.match(source, /isStaleWindowFocusError/,
+    "bringToFront safely ignores a stale detached-window focus target");
   assert.match(source, /_enqueueTransition\(operation\)/, "state transitions are serialized");
   assert.match(source, /async _replaceClosingApplication\(previousApp, app, options = \{\}\)/,
     "a closing application can be replaced by a same-ID instance without changing its pane");

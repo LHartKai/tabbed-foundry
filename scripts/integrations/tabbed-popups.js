@@ -1472,7 +1472,13 @@ function installLifecycleHooks() {
     // Recovery path for an ApplicationV2 that bypassed render() routing but
     // was still rendered into a Document owned by one Tabbed host.
     const host = getHostForDocument(doc);
-    if (isNativeFoundryUIApplication(app) || !host || app?.parent || isManagedByHost(app, host)) return;
+    if (
+      isNativeFoundryUIApplication(app) ||
+      isInlineApplicationView(app) ||
+      !host ||
+      app?.parent ||
+      isManagedByHost(app, host)
+    ) return;
     if (!(app instanceof ApplicationV2)) return;
 
     Promise.resolve().then(async () => {

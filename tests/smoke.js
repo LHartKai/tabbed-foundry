@@ -1141,6 +1141,7 @@ async function boot({ libWrapperActive = true, registerThrows = false, role = 4 
     second: { type: "pane", id: "orphan-pane", tabs: [], activeId: null }
   };
   recoveryHost.element = {
+    classList: { remove() {} },
     querySelector(selector) {
       return selector === "[data-tabbed-workspace]" ? { replaceChildren() {} } : null;
     }

@@ -1163,11 +1163,9 @@ async function boot({ libWrapperActive = true, registerThrows = false, role = 4 
   const journalOwner = new env.ApplicationV2({ id: "MonksEnhancedJournal" });
   const internalJournalPage = new env.ApplicationV2({ id: "internal-mej-page-view" });
   internalJournalPage.document = { documentName: "JournalEntryPage" };
-  internalJournalPage.options = {
-    tag: "div",
-    mode: "view",
-    window: { frame: false, positioned: false }
-  };
+  // This legacy page sheet has no inline-view marker; its MEJ owner is
+  // identified through the parent application instead.
+  internalJournalPage.options = {};
   internalJournalPage.parent = journalOwner;
   internalJournalPage.window = {};
   let internalPageNativeDetaches = 0;

@@ -1458,6 +1458,27 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
   for (const callback of hooks.get("renderApplicationV2") ?? []) {
     callback(thirdHost, { ownerDocument: thirdDocument.document });
   }
+
+  // Internal MEJ JournalEntryPage views are render targets inside their owner,
+  // not standalone applications to recover into the Tabbed workspace.
+  const internalMEJPageView = new ApplicationV2();
+  internalMEJPageView.id = "lifecycle-internal-mej-page-view";
+  internalMEJPageView.document = { documentName: "JournalEntryPage" };
+  internalMEJPageView.enhancedjournal = {
+    open() {},
+    renderSubSheet() {}
+  };
+  internalMEJPageView.rendered = true;
+  internalMEJPageView.element = makeElement(thirdDocument.document);
+  for (const callback of hooks.get("renderApplicationV2") ?? []) {
+    callback(internalMEJPageView, { ownerDocument: thirdDocument.document });
+  }
+  await Promise.resolve();
+  assert.equal(internalMEJPageView.parent, null,
+    "the lifecycle recovery hook does not adopt an MEJ-owned internal page view");
+  assert.equal(thirdHost.adoptedApps?.includes(internalMEJPageView) ?? false, false,
+    "an internal MEJ page remains inside the application that owns its Journal view");
+
   thirdDocument.dispatch("click", thirdTarget, [thirdTarget, thirdChild.element]);
 
   const crossDocumentDialog = new DialogV2();

@@ -891,6 +891,17 @@ function isInlineApplicationView(app) {
   );
 }
 
+function isInternalJournalPageView(app, targetHost) {
+  if (isInlineApplicationView(app)) return true;
+  const document = getDocumentForApplication(app);
+  if (document?.documentName !== "JournalEntryPage") return false;
+
+  // Match TabbedFoundryHost._adoptApplication: legacy JournalEntryPage sheets
+  // also remain inside MEJ whenever that owner is already managed by this host,
+  // even when the page sheet has no inline-view options or enhancedjournal link.
+  return [...getManagedApplications(targetHost)].some(isMonksEnhancedJournalApplication);
+}
+
 function disableGlobalModalForTabbedDialog(app) {
   if (!(app instanceof DialogV2) || app?.options?.modal !== true) return true;
   const originalDescriptor = Object.getOwnPropertyDescriptor(app, "options");
@@ -1474,8 +1485,8 @@ function installLifecycleHooks() {
     const host = getHostForDocument(doc);
     if (
       isNativeFoundryUIApplication(app) ||
-      isInlineApplicationView(app) ||
       !host ||
+      isInternalJournalPageView(app, host) ||
       app?.parent ||
       isManagedByHost(app, host)
     ) return;

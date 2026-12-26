@@ -896,10 +896,32 @@ function isInternalJournalPageView(app, targetHost) {
   const document = getDocumentForApplication(app);
   if (document?.documentName !== "JournalEntryPage") return false;
 
-  // Match TabbedFoundryHost._adoptApplication: legacy JournalEntryPage sheets
-  // also remain inside MEJ whenever that owner is already managed by this host,
-  // even when the page sheet has no inline-view options or enhancedjournal link.
-  return [...getManagedApplications(targetHost)].some(isMonksEnhancedJournalApplication);
+  const embeddedOwner = app?.enhancedjournal;
+  if (
+    isMonksEnhancedJournalApplication(app?.parent) ||
+    (
+      embeddedOwner &&
+      typeof embeddedOwner.open === "function" &&
+      typeof embeddedOwner.renderSubSheet === "function"
+    )
+  ) return true;
+
+  // Legacy MEJ sheets may lack both owner metadata and a parent link. Their
+  // DOM relationship is still authoritative: only a page physically rendered
+  // inside the managed MEJ element is an internal view. A separate Edit sheet
+  // in the same detached Document must be routed as its own Tabbed application.
+  const element = app?.element;
+  if (!element || !targetHost) return false;
+  return [...getManagedApplications(targetHost)].some(owner =>
+    owner &&
+    owner !== app &&
+    isMonksEnhancedJournalApplication(owner) &&
+    owner.rendered &&
+    owner.element &&
+    owner.element !== element &&
+    owner.element.ownerDocument === element.ownerDocument &&
+    owner.element.contains?.(element)
+  );
 }
 
 function disableGlobalModalForTabbedDialog(app) {

@@ -1488,19 +1488,38 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
   assert.equal(thirdHost.adoptedApps?.includes(internalMEJPageView) ?? false, false,
     "an embedded MEJ page remains inside the application that owns its Journal view");
 
+  const legacyInternalPageElement = makeElement(thirdDocument.document);
+  thirdMEJOwner.element = makeElement(thirdDocument.document, [legacyInternalPageElement]);
   const legacyInternalJournalPageView = new ApplicationV2();
   legacyInternalJournalPageView.id = "legacy-internal-mej-page-view";
   legacyInternalJournalPageView.document = { documentName: "JournalEntryPage" };
   legacyInternalJournalPageView.rendered = true;
-  legacyInternalJournalPageView.element = makeElement(thirdDocument.document);
+  legacyInternalJournalPageView.element = legacyInternalPageElement;
   for (const callback of hooks.get("renderApplicationV2") ?? []) {
     callback(legacyInternalJournalPageView, { ownerDocument: thirdDocument.document });
   }
   await Promise.resolve();
   assert.equal(legacyInternalJournalPageView.parent, null,
-    "a legacy MEJ-owned JournalEntryPage is not recovered as an independent tab");
+    "a legacy Journal page rendered inside the managed MEJ DOM is not recovered as a standalone tab");
   assert.equal(thirdHost.adoptedApps?.includes(legacyInternalJournalPageView) ?? false, false,
-    "legacy JournalEntryPage views are kept inside the managed MEJ owner");
+    "DOM containment preserves legacy MEJ-owned Journal page views");
+
+  // In contrast, a separate editable page sheet in the same detached
+  // Document is not internal merely because MEJ is another managed tab.
+  const editableJournalPageSheet = new ApplicationV2();
+  editableJournalPageSheet.id = "editable-journal-page-sheet";
+  editableJournalPageSheet.document = { documentName: "JournalEntryPage" };
+  editableJournalPageSheet.options = { tag: "form" };
+  editableJournalPageSheet.rendered = true;
+  editableJournalPageSheet.element = makeElement(thirdDocument.document);
+  for (const callback of hooks.get("renderApplicationV2") ?? []) {
+    callback(editableJournalPageSheet, { ownerDocument: thirdDocument.document });
+  }
+  await Promise.resolve();
+  assert.equal(editableJournalPageSheet.parent, thirdHost,
+    "a standalone Journal page editor is recovered into Tabbed even with a MEJ tab in the same window");
+  assert.equal(thirdHost.adoptedApps?.includes(editableJournalPageSheet) ?? false, true,
+    "standalone Journal page editors remain independently usable");
 
   thirdDocument.dispatch("click", thirdTarget, [thirdTarget, thirdChild.element]);
 

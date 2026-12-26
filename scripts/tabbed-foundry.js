@@ -3543,7 +3543,7 @@ async function captureApplication(app, options, nativeDetach) {
 
   // Inline views and Journal pages already parented by MEJ are internal
   // render targets, not standalone applications.
-  if (isInternalJournalPageApplication(app, isMonksEnhancedJournalApplication(app.parent))) {
+  if (isInternalJournalPageApplication(app)) {
     recordDetachDecision(app, "native", "internal-journal-page-kept-with-owner");
     return app;
   }

@@ -1515,7 +1515,7 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
   for (const callback of hooks.get("renderApplicationV2") ?? []) {
     callback(editableJournalPageSheet, { ownerDocument: thirdDocument.document });
   }
-  await Promise.resolve();
+  await new Promise(resolve => setImmediate(resolve));
   assert.equal(editableJournalPageSheet.parent, thirdHost,
     "a standalone Journal page editor is recovered into Tabbed even with a MEJ tab in the same window");
   assert.equal(thirdHost.adoptedApps?.includes(editableJournalPageSheet) ?? false, true,

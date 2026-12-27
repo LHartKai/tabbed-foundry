@@ -291,17 +291,43 @@ function patchMEJJournalEntryPageEditActions(subsheet) {
         return Reflect.apply(original, this, [event, target]);
       }
 
-      const PageSheet = page._getSheetClass?.() ?? page.sheet?.constructor;
+      // MEJ's own edit actions already resolve the correct registered sheet
+      // through page.sheet. Mark that instance before its original action
+      // calls render(true), so Tabbed can adopt it instead of sending the
+      // request back to EnhancedJournal.open().
+      const pageEditor = page.sheet;
+      if (
+        pageEditor &&
+        typeof pageEditor.render === "function" &&
+        !pageEditor.enhancedjournal
+      ) {
+        try {
+          if (pageEditor[MEJ_STANDALONE_PAGE_EDITOR] !== true) {
+            Object.defineProperty(pageEditor, MEJ_STANDALONE_PAGE_EDITOR, {
+              configurable: false,
+              enumerable: false,
+              value: true
+            });
+          }
+          return Reflect.apply(original, this, [event, target]);
+        } catch (error) {
+          console.warn(
+            "[" + MODULE_ID + "] Não foi possível marcar a ficha de edição da página do Journal.",
+            { page: page.uuid ?? page.id, error }
+          );
+        }
+      }
+
+      // If the cached sheet is itself an MEJ-owned subsheet, create a clean
+      // instance without the enhancedjournal reference so it has its own
+      // Foundry window and normal Tabbed ownership.
+      const PageSheet = page._getSheetClass?.() ?? pageEditor?.constructor;
       if (typeof PageSheet !== "function") {
         return Reflect.apply(original, this, [event, target]);
       }
 
-      let editor;
       try {
-        // A page displayed inside MEJ has enhancedjournal set and renders
-        // through its parent. Editing must use a fresh, independent sheet
-        // instance without that owner so Foundry creates a real editor window.
-        editor = PageSheet.isV2 || PageSheet.DEFAULT_OPTIONS
+        const editor = PageSheet.isV2 || PageSheet.DEFAULT_OPTIONS
           ? new PageSheet({ document: page, editable: page.isOwner })
           : new PageSheet(page, { editable: page.isOwner });
         Object.defineProperty(editor, MEJ_STANDALONE_PAGE_EDITOR, {
@@ -309,15 +335,14 @@ function patchMEJJournalEntryPageEditActions(subsheet) {
           enumerable: false,
           value: true
         });
+        return editor.render({ force: true });
       } catch (error) {
         console.warn(
-          "[" + MODULE_ID + "] Não foi possível criar uma ficha independente para editar a página do Journal.",
+          "[" + MODULE_ID + "] Não foi possível abrir uma ficha independente para editar a página do Journal.",
           { page: page.uuid ?? page.id, error }
         );
         return Reflect.apply(original, this, [event, target]);
       }
-
-      return editor.render({ force: true });
     };
 
     Object.defineProperty(patched, PATCH_MARKER, { value: true });

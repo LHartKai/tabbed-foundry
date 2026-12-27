@@ -1272,6 +1272,48 @@ async function boot({ libWrapperActive = true, registerThrows = false, role = 4 
   const nativeSceneControls = new env.SceneControls();
   await assertExplicitCoreDetachCaptured(nativeSceneControls, "native-scene-controls");
 
+  // Floating popups are host children but are not members of _tabbedApps.
+  // Detaching one must still clear the host-specific CSS and router ownership.
+  const floatingPopupHost = vm.runInNewContext(
+    "new TabbedFoundryHost({}, { persistLayout: false })",
+    env.context
+  );
+  floatingPopupHost.rendered = true;
+  const floatingPopup = new env.ApplicationV2({ id: "floating-popup-detach" });
+  floatingPopup.parent = floatingPopupHost;
+  floatingPopupHost.children.set(floatingPopup.id, floatingPopup);
+  const popupClasses = new Set(["tabbed-foundry-popup"]);
+  floatingPopup.element = {
+    classList: {
+      remove(name) { popupClasses.delete(name); },
+      contains(name) { return popupClasses.has(name); }
+    }
+  };
+  let popupOwnershipClearCalls = 0;
+  env.context.game[Symbol.for("tabbed-foundry.set-application-owner")] = (app, owner) => {
+    assert.equal(app, floatingPopup);
+    assert.equal(owner, null);
+    popupOwnershipClearCalls += 1;
+    return true;
+  };
+  const floatingPopupDetach = await detachWrapper.fn.call(
+    floatingPopup,
+    async () => {
+      floatingPopupHost.children.delete(floatingPopup.id);
+      floatingPopup.parent = null;
+      return "native-detach";
+    },
+    {}
+  );
+  assert.equal(floatingPopupDetach, "native-detach");
+  assert.equal(floatingPopup.parent, null);
+  assert.equal(floatingPopupHost.children.has(floatingPopup.id), false);
+  assert.equal(popupClasses.has("tabbed-foundry-popup"), false,
+    "a detached popup no longer carries the Tabbed overlay stacking class");
+  assert.equal(popupOwnershipClearCalls, 1,
+    "a detached popup releases its stale application-owner context");
+  await floatingPopupHost.close();
+
   // A missing/inactive libWrapper must fail closed: no wrapper and no prototype edit.
   const noLibrary = await boot({ libWrapperActive: false });
   assert.equal(noLibrary.registrations.length, 0);

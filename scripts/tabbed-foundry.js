@@ -362,26 +362,24 @@ function isCombatTrackerApplication(app) {
 }
 
 function scheduleCombatTrackerRefresh(app) {
-  const renderStates = app?.constructor?.RENDER_STATES ?? ApplicationV2.RENDER_STATES;
-  const state = app?.state;
+  if (!app || typeof app.render !== "function") return false;
+  const renderStates = app.constructor?.RENDER_STATES ?? ApplicationV2.RENDER_STATES;
+  const terminalStates = [
+    renderStates?.CLOSING,
+    renderStates?.CLOSED,
+    renderStates?.ERROR
+  ].filter(state => state !== undefined);
   if (
-    !app ||
     pendingCombatTrackerRefreshes.has(app) ||
     app._closed === true ||
-    state === renderStates?.CLOSING ||
-    state === renderStates?.CLOSED ||
-    state === renderStates?.ERROR ||
-    typeof app.render !== "function"
+    terminalStates.includes(app.state)
   ) return false;
 
   pendingCombatTrackerRefreshes.add(app);
   const refresh = () => {
-    const currentState = app.state;
     if (
       app._closed === true ||
-      currentState === renderStates?.CLOSING ||
-      currentState === renderStates?.CLOSED ||
-      currentState === renderStates?.ERROR
+      terminalStates.includes(app.state)
     ) {
       pendingCombatTrackerRefreshes.delete(app);
       return;

@@ -12,7 +12,7 @@ const POPUP_CLASS = "tabbed-foundry-popup";
 function isRegisteredNativeApplication(app) {
   return game[Symbol.for("tabbed-foundry.is-keep-native-application")]?.(app) === true;
 }
-const ROUTER_BUILD = "2026-12-13-inline-application-view-native-render-v4";
+const ROUTER_BUILD = "2026-12-27-mej-page-editor-overlay-v5";
 const MEJ_PENDING_NAVIGATION = Symbol.for("tabbed-foundry.mej-pending-navigation");
 const MEJ_STANDALONE_PAGE_EDITOR = Symbol.for("tabbed-foundry.mej-standalone-page-editor");
 let lastRoutingDecision = null;
@@ -862,7 +862,11 @@ const OVERLAY_APPLICATIONS = new Set([
 ]);
 
 function isOverlayApplication(app) {
-  return app instanceof DialogV2 ||
+  // MEJ's explicit page-edit action opens a separate editor window, not a
+  // workspace tab. Keep it in the host's floating overlay layer so its sheet
+  // stays above the Tabbed pane tabs.
+  return app?.[MEJ_STANDALONE_PAGE_EDITOR] === true ||
+    app instanceof DialogV2 ||
     app?.options?.modal === true ||
     app?.options?.window?.modal === true ||
     OVERLAY_APPLICATIONS.has(app?.constructor?.name);

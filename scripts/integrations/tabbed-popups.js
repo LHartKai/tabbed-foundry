@@ -868,9 +868,12 @@ const OVERLAY_APPLICATION_CLASS_TOKENS = new Set([
   "selector", "modal", "configuration", "config"
 ]);
 
-function isStandaloneJournalPageEditor(app) {
+function isStandaloneJournalPageEditor(app, targetHost = null) {
   const document = getDocumentForApplication(app);
-  if (document?.documentName !== "JournalEntryPage" || isInlineApplicationView(app)) {
+  if (
+    document?.documentName !== "JournalEntryPage" ||
+    isInternalJournalPageView(app, targetHost)
+  ) {
     return false;
   }
 
@@ -913,11 +916,11 @@ function isSemanticUtilityOverlay(app) {
   });
 }
 
-function isOverlayApplication(app) {
+function isOverlayApplication(app, targetHost = null) {
   // A separate JournalEntryPage editor must float above the Tabbed tabs.
   // Inline views and MEJ-owned subsheets are intentionally not overlays.
   return app?.[MEJ_STANDALONE_PAGE_EDITOR] === true ||
-    isStandaloneJournalPageEditor(app) ||
+    isStandaloneJournalPageEditor(app, targetHost) ||
     app instanceof DialogV2 ||
     app?.options?.modal === true ||
     app?.options?.window?.modal === true ||
@@ -1138,7 +1141,7 @@ async function routeApplication(app, targetHost, options, originContext, nativeR
     return nativeRender();
   }
 
-  const overlayApplication = isOverlayApplication(app);
+  const overlayApplication = isOverlayApplication(app, targetHost);
   const embedded = isEmbeddedApplicationOfContext(app, originContext);
   const alreadyManaged = isManagedByHost(app, targetHost);
   if (isNativeFoundryUIApplication(app) && !alreadyManaged && !embedded) {
@@ -1155,7 +1158,7 @@ async function routeApplication(app, targetHost, options, originContext, nativeR
   // its own active entry instead of letting that sheet escape to Foundry.
   const isStandaloneMEJPageEditor =
     app?.[MEJ_STANDALONE_PAGE_EDITOR] === true ||
-    isStandaloneJournalPageEditor(app);
+    isStandaloneJournalPageEditor(app, targetHost);
   const internalNavigation = isStandaloneMEJPageEditor
     ? null
     : findInternalNavigationOwner(app, originContext);
@@ -1605,7 +1608,7 @@ function installLifecycleHooks() {
     Promise.resolve().then(async () => {
       if (!app.rendered || app.parent || isManagedByHost(app, host)) return;
       try {
-        if (isOverlayApplication(app)) {
+        if (isOverlayApplication(app, host)) {
           await host.renderChild(app, {});
           app.element?.classList.add(POPUP_CLASS);
         } else {

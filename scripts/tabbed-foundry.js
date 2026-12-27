@@ -323,6 +323,11 @@ function getNativeFoundryUIApplicationClasses() {
   );
 }
 
+function isNativeSidebarTabApplication(app) {
+  const AbstractSidebarTab = foundry.applications.sidebar?.AbstractSidebarTab;
+  return typeof AbstractSidebarTab === "function" && app instanceof AbstractSidebarTab;
+}
+
 function isNativeFoundryUIApplication(app) {
   if (!(app instanceof ApplicationV2)) return false;
   const sidebar = ui?.sidebar;
@@ -783,6 +788,7 @@ class TabbedFoundryHost extends HandlebarsApplication {
     this._persistTimer = null;
     this._persistWaiters = [];
     this._dragApplicationCache = new WeakMap();
+    this._lastNativeSidebarTab = null;
     this._pendingRestore = null;
     this._pendingApplicationRestores = new WeakMap();
     this._restoreStarted = false;
@@ -2239,6 +2245,42 @@ class TabbedFoundryHost extends HandlebarsApplication {
     this._scheduleLayout();
   }
 
+  _syncNativeSidebarTabActivation() {
+    const pane = this._findPane(this._layoutTree, this._activePaneId) || this._firstPane();
+    const app = this._tabbedApps.get(pane?.activeId);
+
+    if (!isNativeSidebarTabApplication(app) || typeof app.activate !== "function") {
+      this._lastNativeSidebarTab = null;
+      return false;
+    }
+
+    // A native sidebar tab uses its own activation lifecycle to subscribe to
+    // directory updates and refresh its visible data. Tabbed has a separate
+    // tab strip, so selecting the child here must also activate the matching
+    // Foundry sidebar tab. The public method synchronizes that state without
+    // moving focus away from the detached Tabbed window.
+    let activeInSidebar;
+    try {
+      activeInSidebar = app.active;
+    } catch (_error) {
+      activeInSidebar = undefined;
+    }
+    if (this._lastNativeSidebarTab === app && activeInSidebar !== false) return false;
+
+    this._lastNativeSidebarTab = app;
+    try {
+      app.activate();
+      return true;
+    } catch (error) {
+      this._lastNativeSidebarTab = null;
+      console.warn(
+        "[" + MODULE_ID + "] Não foi possível sincronizar a ativação da aba nativa do Foundry.",
+        { application: app.constructor?.name ?? "Unknown", id: app.id, error }
+      );
+      return false;
+    }
+  }
+
   _setupLayoutObservers() {
     const element = this.element;
     const view = element?.ownerDocument?.defaultView;
@@ -2345,6 +2387,7 @@ class TabbedFoundryHost extends HandlebarsApplication {
   }
 
   _renderWorkspace({ immediateLayout = false } = {}) {
+    this._syncNativeSidebarTabActivation();
     const workspace = this.element?.querySelector?.("[data-tabbed-workspace]");
     if (!workspace) return;
 
@@ -2917,7 +2960,13 @@ class TabbedFoundryHost extends HandlebarsApplication {
     const pane = this._findPane(this._layoutTree, paneId) || this._findPaneForApp(appId);
     if (!pane || !pane.tabs.includes(appId)) return;
 
-    if (pane.activeId === appId && this._activePaneId === pane.id) return;
+    if (pane.activeId === appId && this._activePaneId === pane.id) {
+      // The native Foundry sidebar can be changed independently while the
+      // detached Tabbed window remains open. Reassert its active child when
+      // the user returns to the already-selected Tabbed tab.
+      this._syncNativeSidebarTabActivation();
+      return;
+    }
 
     pane.activeId = appId;
     this._activePaneId = pane.id;
@@ -2929,6 +2978,7 @@ class TabbedFoundryHost extends HandlebarsApplication {
       // Retain the full-render path as a safe fallback for those cases.
       this._renderWorkspace();
     }
+    this._syncNativeSidebarTabActivation();
     this.persistLayout();
   }
 
@@ -3144,6 +3194,7 @@ class TabbedFoundryHost extends HandlebarsApplication {
     // incomplete DOM tree prevents an incremental update, retain the safe
     // rebuild path but let the next animation frame measure the new layout.
     if (!updatedInPlace) this._renderWorkspace();
+    this._syncNativeSidebarTabActivation();
 
     this.persistLayout();
     if (closeWhenEmpty) this._closeWhenEmpty();

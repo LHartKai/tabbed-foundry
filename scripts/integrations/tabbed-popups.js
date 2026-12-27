@@ -1695,6 +1695,11 @@ Hooks.once("setup", () => {
     } else {
       applicationOwners.delete(app);
       applicationOriginContexts.delete(app);
+      // Detaching a floating DialogV2 removes it from its former host. Release
+      // its local modal shield and restore the original modal option so the
+      // detached window no longer leaves the old Tabbed workspace blocked.
+      removeLocalModalShield(app);
+      if (modalOptionOverrides.has(app)) restoreDialogModalOption(app);
     }
     return true;
   };

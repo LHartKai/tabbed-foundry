@@ -4071,6 +4071,10 @@ function installDetachInterceptor() {
               this.element?.classList?.remove?.("tabbed-foundry-popup");
               game[Symbol.for("tabbed-foundry.set-application-owner")]?.(this, null);
               parent.release(this.id, { restorePosition: false, closeWhenEmpty: false });
+              // The child is now confirmed outside this host. Close the host if
+              // it has no remaining tabs or popup children; _closeWhenEmpty()
+              // waits briefly for Foundry's detached-window transfer to settle.
+              parent._closeWhenEmpty();
               // Drag support is optional. A DOM mismatch must not turn a
               // successful native detach into a rejected detach operation.
               try {

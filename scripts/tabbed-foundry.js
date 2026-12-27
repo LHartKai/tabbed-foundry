@@ -64,21 +64,46 @@ function isJournalEntryPageApplication(app) {
   return document?.documentName === "JournalEntryPage";
 }
 
-function isJournalEntryPageRecord(record) {
-  return typeof record?.documentUuid === "string" &&
-    record.documentUuid.includes(".JournalEntryPage.");
-}
-
-function isInternalJournalPageApplication(app, hasMEJOwner = false) {
-  return isInlineApplicationViewOptions(app?.options) ||
+function isMEJOwnedJournalPage(app, ownerHost = null) {
+  if (!isJournalEntryPageApplication(app)) return false;
+  if (
     isMEJEmbeddedJournalPage(app) ||
-    (hasMEJOwner && isJournalEntryPageApplication(app));
+    isMonksEnhancedJournalApplication(app?.parent)
+  ) return true;
+
+  // Some legacy MEJ page sheets have no enhancedjournal reference or parent
+  // link. Keep them internal only when their rendered element is actually
+  // nested inside the managed Enhanced Journal DOM. A standalone page editor
+  // opened with page.sheet.render(true) must remain a normal Tabbed application.
+  const element = app?.element;
+  if (!element || !ownerHost) return false;
+  const candidates = new Set([
+    ...(ownerHost._tabbedApps?.values?.() ?? []),
+    ...(ownerHost.children?.values?.() ?? [])
+  ]);
+  return [...candidates].some(owner =>
+    owner &&
+    owner !== app &&
+    isMonksEnhancedJournalApplication(owner) &&
+    owner.rendered !== false &&
+    owner.element &&
+    owner.element !== element &&
+    owner.element.ownerDocument === element.ownerDocument &&
+    owner.element.contains?.(element)
+  );
 }
 
-function isInternalJournalPageRecord(record, hasMEJSession = false) {
+function isInternalJournalPageApplication(app, ownerHost = null) {
+  return isInlineApplicationViewOptions(app?.options) ||
+    (isJournalEntryPageApplication(app) && isMEJOwnedJournalPage(app, ownerHost));
+}
+
+function isInternalJournalPageRecord(record) {
+  // Saved records can identify inline views and explicitly embedded MEJ pages.
+  // Do not infer ownership from the presence of another MEJ tab: ordinary
+  // JournalEntryPage editor windows are valid, persistent Tabbed tabs.
   return isInlineApplicationViewOptions(record?.options) ||
-    record?.embeddedJournalPage === true ||
-    (hasMEJSession && isJournalEntryPageRecord(record));
+    record?.embeddedJournalPage === true;
 }
 
 const HandlebarsApplication = HandlebarsApplicationMixin(ApplicationV2);
@@ -1282,8 +1307,7 @@ class TabbedFoundryHost extends HandlebarsApplication {
     if (isKeepNativeApplication(app)) {
       throw new Error("Esta aplicação está configurada para permanecer no workspace nativo do Foundry.");
     }
-    const hasMEJOwner = [...this._tabbedApps.values()].some(isMonksEnhancedJournalApplication);
-    if (isInternalJournalPageApplication(app, hasMEJOwner)) {
+    if (isInternalJournalPageApplication(app, this)) {
       throw new Error("Uma visualização interna de página de Journal deve permanecer dentro da aplicação que a contém.");
     }
 
@@ -1570,11 +1594,8 @@ class TabbedFoundryHost extends HandlebarsApplication {
     const tree = this._cloneLayoutNode(this._layoutTree);
     if (!tree) return null;
     const records = new Map();
-    const hasMEJOwner =
-      [...this._tabbedApps.values()].some(isMonksEnhancedJournalApplication) ||
-      (this._pendingRestore?.apps ?? []).some(isMonksEnhancedJournalRecord);
     for (const app of this._tabbedApps.values()) {
-      if (isInternalJournalPageApplication(app, hasMEJOwner)) {
+      if (isInternalJournalPageApplication(app, this)) {
         this._removeLayoutAppId(String(app.id), tree);
         continue;
       }
@@ -1592,7 +1613,7 @@ class TabbedFoundryHost extends HandlebarsApplication {
       });
     }
     for (const record of this._pendingRestore?.apps ?? []) {
-      if (isInternalJournalPageRecord(record, hasMEJOwner)) {
+      if (isInternalJournalPageRecord(record)) {
         this._removeLayoutAppId(String(record.id), tree);
         continue;
       }
@@ -1736,14 +1757,13 @@ class TabbedFoundryHost extends HandlebarsApplication {
       tabGroups: cloneSerializableValue(record.tabGroups) ?? null,
       embeddedJournalPage: record.embeddedJournalPage === true
     }));
-    const hasMEJSession = savedRecords.some(isMonksEnhancedJournalRecord);
     const inlinePageRecords = savedRecords.filter(record =>
-      isInternalJournalPageRecord(record, hasMEJSession)
+      isInternalJournalPageRecord(record)
     );
     for (const record of inlinePageRecords) this._removeLayoutAppId(record.id, tree);
     this._pendingRestore = {
       apps: savedRecords.filter(record =>
-        !isInternalJournalPageRecord(record, hasMEJSession)
+        !isInternalJournalPageRecord(record)
       )
     };
     this._renderWorkspace();
@@ -1842,10 +1862,9 @@ class TabbedFoundryHost extends HandlebarsApplication {
       tabGroups: cloneSerializableValue(record.tabGroups) ?? null,
       embeddedJournalPage: record.embeddedJournalPage === true
     }));
-    const hasMEJSession = records.some(isMonksEnhancedJournalRecord);
     const excludedRecords = records.filter(record =>
       isKeepNativeApplicationRecord(record) ||
-      isInternalJournalPageRecord(record, hasMEJSession)
+      isInternalJournalPageRecord(record)
     );
     for (const record of excludedRecords) this._removeLayoutAppId(record.id, requestedTree);
     if (excludedRecords.length) {
@@ -1920,15 +1939,8 @@ class TabbedFoundryHost extends HandlebarsApplication {
           if (desiredApplications.has(app)) continue;
 
           const pageDocument = app.document ?? app.object;
-          const documentUuid = getApplicationDocumentUuid(app);
-          const isMEJOwnedPage =
-            hasMEJSession &&
-            (
-              isJournalEntryPageApplication(app) ||
-              documentUuid?.includes(".JournalEntryPage.")
-            );
-          const isInternalJournalView =
-            isInternalJournalPageApplication(app, hasMEJSession) || isMEJOwnedPage;
+          const isMEJOwnedPage = isMEJOwnedJournalPage(app, this);
+          const isInternalJournalView = isInternalJournalPageApplication(app, this);
 
           if (isInternalJournalView) {
             // A page that was previously captured as its own Tabbed tab must
@@ -2131,10 +2143,7 @@ class TabbedFoundryHost extends HandlebarsApplication {
     const pending = this._pendingRestore;
     if (!pending || !(app instanceof ApplicationV2) || app === this) return false;
 
-    const hasMEJOwner =
-      [...this._tabbedApps.values()].some(isMonksEnhancedJournalApplication) ||
-      (pending.apps ?? []).some(isMonksEnhancedJournalRecord);
-    if (isInternalJournalPageApplication(app, hasMEJOwner)) {
+    if (isInternalJournalPageApplication(app, this)) {
       const documentUuid = getApplicationDocumentUuid(app);
       const obsoleteRecords = pending.apps.filter(record =>
         String(record.id) === String(app.id) ||
@@ -3684,7 +3693,7 @@ async function captureApplication(app, options, nativeDetach) {
 
   // Inline views and Journal pages already parented by MEJ are internal
   // render targets, not standalone applications.
-  if (isInternalJournalPageApplication(app, isMonksEnhancedJournalApplication(app.parent))) {
+  if (isInternalJournalPageApplication(app)) {
     recordDetachDecision(app, "native", "internal-journal-page-kept-with-owner");
     return app;
   }
@@ -3695,13 +3704,11 @@ async function captureApplication(app, options, nativeDetach) {
   const promise = (async () => {
     try {
       target = await getOrCreateHost();
-      // Legacy JournalEntryPage sheets may have neither inline-view options
-      // nor an enhancedjournal property. Match the destination host's actual
-      // managed MEJ owner instead of treating another Tabbed session's Journal
-      // as the owner of this page.
-      const hasMEJOwner = [...(target._tabbedApps?.values?.() ?? [])]
-        .some(isMonksEnhancedJournalApplication);
-      if (isInternalJournalPageApplication(app, hasMEJOwner)) {
+      // A page with no explicit owner can still be a legacy MEJ subsheet when
+      // its element is physically nested in the destination MEJ application.
+      // Do not classify every JournalEntryPage as internal merely because an
+      // unrelated or parent MEJ tab exists in the same Tabbed workspace.
+      if (isInternalJournalPageApplication(app, target)) {
         recordDetachDecision(app, "native", "internal-journal-page-kept-with-owner");
         return app;
       }

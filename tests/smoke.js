@@ -1636,7 +1636,8 @@ async function boot({ libWrapperActive = true, registerThrows = false, role = 4 
       configId: null,
       title: "Página antiga salva separadamente",
       documentUuid: "JournalEntry.legacy-parent.JournalEntryPage.legacy-page",
-      options: { tag: "form" }
+      options: { tag: "form" },
+      embeddedJournalPage: true
     }]
   };
 
@@ -1645,6 +1646,25 @@ async function boot({ libWrapperActive = true, registerThrows = false, role = 4 
     env.context
   );
   const firstMacroHost = await api.openSession(macroSnapshot, "Sessão de teste");
+
+  // A standalone JournalEntryPage editor must remain a valid Tabbed tab even
+  // when the same host also contains Monk's Enhanced Journal.
+  const editableJournalPage = new env.ApplicationV2({ id: "editable-journal-page" });
+  editableJournalPage.title = "Página editável do Journal";
+  editableJournalPage.document = {
+    documentName: "JournalEntryPage",
+    id: "editable-page",
+    uuid: "JournalEntry.editable-parent.JournalEntryPage.editable-page"
+  };
+  editableJournalPage.options = { tag: "form", window: { frame: true, positioned: true } };
+  editableJournalPage.rendered = true;
+  await firstMacroHost.adopt(editableJournalPage);
+  assert.equal(firstMacroHost._tabbedApps.get(editableJournalPage.id), editableJournalPage,
+    "a JournalEntryPage editor can be adopted alongside a managed MEJ application");
+  assert.equal(editableJournalPage.parent, firstMacroHost);
+  const layoutWithEditableJournal = firstMacroHost._serializeLayout();
+  assert.ok(layoutWithEditableJournal.apps.some(record => record.id === editableJournalPage.id),
+    "the editable JournalEntryPage is preserved when the Tabbed layout is serialized");
 
   // Simulate a legacy JournalEntryPage that was already captured as its own
   // Tabbed tab by an older build. Reapplying a macro that includes MEJ must
@@ -1658,6 +1678,10 @@ async function boot({ libWrapperActive = true, registerThrows = false, role = 4 
   const staleMEJPage = new env.ApplicationV2({ id: "stale-mej-page-tab" });
   staleMEJPage.document = staleMEJPageDocument;
   staleMEJPage.rendered = true;
+  staleMEJPage.enhancedjournal = {
+    open: existingMEJ.open.bind(existingMEJ),
+    renderSubSheet() {}
+  };
   staleMEJPage.parent = firstMacroHost;
   staleMEJPage.setPosition = () => {
     throw new Error("An internal Journal page must not be restored as a standalone window");
@@ -1707,7 +1731,9 @@ async function boot({ libWrapperActive = true, registerThrows = false, role = 4 
   assert.equal(firstMacroHost._tabbedApps.has("embedded-mej-page-sheet"), false,
     "MEJ-owned page sheets are never adopted as independent macro tabs");
   assert.equal(firstMacroHost._tabbedApps.has("legacy-mej-journal-page-sheet"), false,
-    "legacy macros without an embedded-page marker still keep JournalEntryPage records inside MEJ");
+    "explicitly marked legacy MEJ page records remain internal when restoring a macro");
+  assert.notEqual(editableJournalPage.parent, firstMacroHost,
+    "switching to a preset returns an ordinary Journal editor to the Foundry workspace instead of routing it into MEJ");
   assert.equal(originalTab.changedTabs.at(-1).tab, "entries",
     "the saved internal tab is restored on the original application");
   assert.equal(originalTab.changedTabs.at(-1).group, "primary");

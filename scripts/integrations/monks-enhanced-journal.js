@@ -5,6 +5,7 @@ const TARGET_MEJ_VERSION = "14.02";
 const PATCH_MARKER = Symbol.for("tabbed-foundry.mej-14-02-compat.v1");
 const MEJ_PENDING_NAVIGATION = Symbol.for("tabbed-foundry.mej-pending-navigation");
 const MEJ_SUBSHEET_RENDER_LIFECYCLE = Symbol.for("tabbed-foundry.mej-subsheet-render-lifecycle");
+const MEJ_STANDALONE_PAGE_EDITOR = Symbol.for("tabbed-foundry.mej-standalone-page-editor");
 const INTEGRATION_STATE = Symbol.for("tabbed-foundry.integrations");
 
 const integrationStatus = {
@@ -274,6 +275,107 @@ function patchEnhancedJournalOpen(instance) {
   return instance.open === patchedOpen;
 }
 
+function patchMEJJournalEntryPageEditActions(subsheet) {
+  const SheetClass = subsheet?.constructor;
+  if (SheetClass?.name !== "JournalEntrySheet") return false;
+
+  const actions = SheetClass.DEFAULT_OPTIONS?.actions;
+  if (!actions) return false;
+
+  const createStandaloneEditorAction = (original, resolvePage) => {
+    if (typeof original !== "function" || original[PATCH_MARKER]) return original;
+
+    const patched = async function (event, target) {
+      const page = resolvePage.call(this, event, target);
+      if (!page || page.documentName !== "JournalEntryPage") {
+        return Reflect.apply(original, this, [event, target]);
+      }
+
+      // MEJ's own edit actions already resolve the correct registered sheet
+      // through page.sheet. Mark that instance before its original action
+      // calls render(true), so Tabbed can adopt it instead of sending the
+      // request back to EnhancedJournal.open().
+      const pageEditor = page.sheet;
+      if (
+        pageEditor &&
+        typeof pageEditor.render === "function" &&
+        !pageEditor.enhancedjournal
+      ) {
+        try {
+          if (pageEditor[MEJ_STANDALONE_PAGE_EDITOR] !== true) {
+            Object.defineProperty(pageEditor, MEJ_STANDALONE_PAGE_EDITOR, {
+              configurable: false,
+              enumerable: false,
+              value: true
+            });
+          }
+          return Reflect.apply(original, this, [event, target]);
+        } catch (error) {
+          console.warn(
+            "[" + MODULE_ID + "] Não foi possível marcar a ficha de edição da página do Journal.",
+            { page: page.uuid ?? page.id, error }
+          );
+        }
+      }
+
+      // If the cached sheet is itself an MEJ-owned subsheet, create a clean
+      // instance without the enhancedjournal reference so it has its own
+      // Foundry window and normal Tabbed ownership.
+      const PageSheet = page._getSheetClass?.() ?? pageEditor?.constructor;
+      if (typeof PageSheet !== "function") {
+        return Reflect.apply(original, this, [event, target]);
+      }
+
+      try {
+        const editor = PageSheet.isV2 || PageSheet.DEFAULT_OPTIONS
+          ? new PageSheet({ document: page, editable: page.isOwner })
+          : new PageSheet(page, { editable: page.isOwner });
+        Object.defineProperty(editor, MEJ_STANDALONE_PAGE_EDITOR, {
+          configurable: false,
+          enumerable: false,
+          value: true
+        });
+        return editor.render({ force: true });
+      } catch (error) {
+        console.warn(
+          "[" + MODULE_ID + "] Não foi possível abrir uma ficha independente para editar a página do Journal.",
+          { page: page.uuid ?? page.id, error }
+        );
+        return Reflect.apply(original, this, [event, target]);
+      }
+    };
+
+    Object.defineProperty(patched, PATCH_MARKER, { value: true });
+    Object.defineProperty(patched, "original", { value: original });
+    return patched;
+  };
+
+  const originalEditPage = actions.editPage;
+  const originalEditObservedPage = actions.editObservedPage;
+  const editPage = createStandaloneEditorAction(
+    originalEditPage,
+    function (_event, target) {
+      const pageId = target?.closest?.("[data-page-id]")?.dataset?.pageId;
+      return pageId ? this.entry?.pages?.get(pageId) : null;
+    }
+  );
+  const editObservedPage = createStandaloneEditorAction(
+    originalEditObservedPage,
+    function () {
+      const pageId = this.pageId ?? this.options?.pageId;
+      return pageId ? this.entry?.pages?.get(pageId) : null;
+    }
+  );
+
+  if (typeof editPage === "function") actions.editPage = editPage;
+  if (typeof editObservedPage === "function") actions.editObservedPage = editObservedPage;
+
+  return (
+    (typeof originalEditPage === "function" && actions.editPage !== originalEditPage) ||
+    (typeof originalEditObservedPage === "function" && actions.editObservedPage !== originalEditObservedPage)
+  );
+}
+
 function patchEnhancedJournalSubsheetRenderLifecycle(instance) {
   const originalRenderSubSheet = instance?.renderSubSheet;
   const originalOnRender = instance?._onRender;
@@ -297,7 +399,11 @@ function patchEnhancedJournalSubsheetRenderLifecycle(instance) {
   };
 
   const patchedRenderSubSheet = function (...args) {
-    const run = () => Reflect.apply(lifecycle.originalRenderSubSheet, this, args);
+    const run = async () => {
+      const result = await Reflect.apply(lifecycle.originalRenderSubSheet, this, args);
+      patchMEJJournalEntryPageEditActions(this.subsheet);
+      return result;
+    };
     const task = lifecycle.queue.then(run, run);
     lifecycle.queue = task.catch(() => undefined);
     lifecycle.pending = task;

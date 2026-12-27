@@ -12,8 +12,9 @@ const POPUP_CLASS = "tabbed-foundry-popup";
 function isRegisteredNativeApplication(app) {
   return game[Symbol.for("tabbed-foundry.is-keep-native-application")]?.(app) === true;
 }
-const ROUTER_BUILD = "2026-12-13-inline-application-view-native-render-v4";
+const ROUTER_BUILD = "2026-12-27-overlay-reparenting-v6";
 const MEJ_PENDING_NAVIGATION = Symbol.for("tabbed-foundry.mej-pending-navigation");
+const MEJ_STANDALONE_PAGE_EDITOR = Symbol.for("tabbed-foundry.mej-standalone-page-editor");
 let lastRoutingDecision = null;
 
 const { ApplicationV2, DialogV2 } = foundry.applications.api;
@@ -860,11 +861,49 @@ const OVERLAY_APPLICATIONS = new Set([
   "RollResolver"
 ]);
 
-function isOverlayApplication(app) {
-  return app instanceof DialogV2 ||
+const OVERLAY_APPLICATION_NAME_PATTERN =
+  /(?:Dialog|Popup|Popout|Prompt|Picker|Resolver|Selector|Modal|Configuration|Config)$/i;
+const OVERLAY_APPLICATION_CLASS_TOKENS = new Set([
+  "dialog", "popup", "popout", "prompt", "picker", "resolver",
+  "selector", "modal", "configuration", "config"
+]);
+
+function isStandaloneJournalPageEditor(app) {
+  // JournalEntryPage sheets also appear during MEJ's create-and-open flow.
+  // Only the MEJ edit actions set this marker, so generic page sheets retain
+  // their normal navigation and ownership lifecycle.
+  return app?.[MEJ_STANDALONE_PAGE_EDITOR] === true;
+}
+
+function isSemanticUtilityOverlay(app) {
+  const descriptors = [
+    app?.constructor?.name,
+    getConfiguredApplicationId(app),
+    ...(Array.isArray(app?.options?.classes) ? app.options.classes : []),
+    ...(Array.isArray(app?.constructor?.DEFAULT_OPTIONS?.classes)
+      ? app.constructor.DEFAULT_OPTIONS.classes
+      : []),
+    ...(Array.isArray(app?.options?.window?.classes) ? app.options.window.classes : [])
+  ].filter(value => typeof value === "string" && value.trim());
+
+  return descriptors.some(value => {
+    const normalized = value.trim();
+    if (OVERLAY_APPLICATION_NAME_PATTERN.test(normalized)) return true;
+    const tokens = normalized.split(/[\\s_-]+/).map(token => token.toLowerCase());
+    return tokens.some(token => OVERLAY_APPLICATION_CLASS_TOKENS.has(token));
+  });
+}
+
+function isOverlayApplication(app, targetHost = null) {
+  // A separate JournalEntryPage editor must float above the Tabbed tabs.
+  // Inline views and MEJ-owned subsheets are intentionally not overlays.
+  return app?.[MEJ_STANDALONE_PAGE_EDITOR] === true ||
+    isStandaloneJournalPageEditor(app, targetHost) ||
+    app instanceof DialogV2 ||
     app?.options?.modal === true ||
     app?.options?.window?.modal === true ||
-    OVERLAY_APPLICATIONS.has(app?.constructor?.name);
+    OVERLAY_APPLICATIONS.has(app?.constructor?.name) ||
+    isSemanticUtilityOverlay(app);
 }
 
 function isInlineApplicationView(app) {
@@ -896,10 +935,32 @@ function isInternalJournalPageView(app, targetHost) {
   const document = getDocumentForApplication(app);
   if (document?.documentName !== "JournalEntryPage") return false;
 
-  // Match TabbedFoundryHost._adoptApplication: legacy JournalEntryPage sheets
-  // also remain inside MEJ whenever that owner is already managed by this host,
-  // even when the page sheet has no inline-view options or enhancedjournal link.
-  return [...getManagedApplications(targetHost)].some(isMonksEnhancedJournalApplication);
+  const embeddedOwner = app?.enhancedjournal;
+  if (
+    isMonksEnhancedJournalApplication(app?.parent) ||
+    (
+      embeddedOwner &&
+      typeof embeddedOwner.open === "function" &&
+      typeof embeddedOwner.renderSubSheet === "function"
+    )
+  ) return true;
+
+  // Legacy MEJ sheets may lack both owner metadata and a parent link. Their
+  // DOM relationship is still authoritative: only a page physically rendered
+  // inside the managed MEJ element is an internal view. A separate Edit sheet
+  // in the same detached Document must be routed as its own Tabbed application.
+  const element = app?.element;
+  if (!element || !targetHost) return false;
+  return [...getManagedApplications(targetHost)].some(owner =>
+    owner &&
+    owner !== app &&
+    isMonksEnhancedJournalApplication(owner) &&
+    owner.rendered &&
+    owner.element &&
+    owner.element !== element &&
+    owner.element.ownerDocument === element.ownerDocument &&
+    owner.element.contains?.(element)
+  );
 }
 
 function disableGlobalModalForTabbedDialog(app) {
@@ -1058,18 +1119,27 @@ async function routeApplication(app, targetHost, options, originContext, nativeR
     return nativeRender();
   }
 
+  const overlayApplication = isOverlayApplication(app, targetHost);
   const embedded = isEmbeddedApplicationOfContext(app, originContext);
   const alreadyManaged = isManagedByHost(app, targetHost);
   if (isNativeFoundryUIApplication(app) && !alreadyManaged && !embedded) {
     return nativeRender();
   }
-  if (alreadyManaged && !embedded) return nativeRender();
+  // A popup created with renderChild() by a Tabbed application is technically
+  // already managed through its parent. It still needs to escape that parent's
+  // stacking context and clipping region, so route overlays to the host layer.
+  if (alreadyManaged && !embedded && !overlayApplication) return nativeRender();
 
   // Resolve the internal navigation owner before the "already rendered"
   // native-window shortcut. A Journal sheet can already be rendered without
   // being embedded in MEJ's DOM; MEJ must still get the opportunity to switch
   // its own active entry instead of letting that sheet escape to Foundry.
-  const internalNavigation = findInternalNavigationOwner(app, originContext);
+  const isStandaloneMEJPageEditor =
+    app?.[MEJ_STANDALONE_PAGE_EDITOR] === true ||
+    isStandaloneJournalPageEditor(app, targetHost);
+  const internalNavigation = isStandaloneMEJPageEditor
+    ? null
+    : findInternalNavigationOwner(app, originContext);
 
   // Existing overlay singletons (especially Foundry's FilePicker) are often
   // already rendered in the primary workspace when an action inside Tabbed
@@ -1079,9 +1149,10 @@ async function routeApplication(app, targetHost, options, originContext, nativeR
   // explicit composite owner such as MEJ claims the navigation.
   if (
     app.rendered &&
+    !isStandaloneMEJPageEditor &&
     !embedded &&
     !app.parent &&
-    !isOverlayApplication(app) &&
+    !overlayApplication &&
     !internalNavigation?.verifyMEJNavigation
   ) return nativeRender();
 
@@ -1113,7 +1184,11 @@ async function routeApplication(app, targetHost, options, originContext, nativeR
     }
   }
 
-  if (app.parent && isManagedByHost(app.parent, targetHost)) {
+  if (
+    app.parent &&
+    isManagedByHost(app.parent, targetHost) &&
+    !overlayApplication
+  ) {
     rememberOwnedApplication(app, targetHost, originContext);
     return nativeRender();
   }
@@ -1136,11 +1211,27 @@ async function routeApplication(app, targetHost, options, originContext, nativeR
 
   const route = (async () => {
     try {
-      if (isOverlayApplication(app)) {
+      if (overlayApplication) {
         await targetHost._enqueueTransition(async () => {
-          if (app.parent && isManagedByHost(app, targetHost)) return app;
+          if (app.parent === targetHost) {
+            app.element?.classList.add(POPUP_CLASS);
+            app.bringToFront?.();
+            targetHost.bringToFront();
+            return app;
+          }
+
+          // Detach a nested popup from its source application before attaching
+          // it directly to the host. Otherwise the source tab's stacking
+          // context (and overflow clipping) keeps the popup behind the pane tabs.
+          const previousParent = app.parent;
           await targetHost.ensureDetachedWindow();
           await targetHost.renderChild(app, options);
+          if (
+            previousParent &&
+            previousParent !== targetHost &&
+            previousParent.children?.get(app.id) === app
+          ) previousParent.children.delete(app.id);
+
           app.element?.classList.add(POPUP_CLASS);
           rememberOwnedApplication(app, targetHost, originContext);
           addLocalModalShield(app, targetHost);
@@ -1207,14 +1298,26 @@ function installApplicationCapture() {
         }
 
         const context = getOwnerContext(this);
-        if (!context?.host || (this.parent && isManagedByHost(this, context.host))) {
+        const alreadyManagedChild = Boolean(
+          context?.host &&
+          this.parent &&
+          isManagedByHost(this, context.host)
+        );
+        const shouldRouteManagedChildAsOverlay = alreadyManagedChild &&
+          isOverlayApplication(this, context.host);
+        if (
+          !context?.host ||
+          (alreadyManagedChild && !shouldRouteManagedChildAsOverlay)
+        ) {
           lastRoutingDecision = {
             build: ROUTER_BUILD,
             type: "native",
             application: this?.constructor?.name ?? "Unknown",
             applicationDocument: getApplicationDocument(this)?.URL ?? null,
             activeHost: activeTabbedContext?.host?.id ?? null,
-            reason: context?.host ? "already-parented-outside-managed-host" : "no-tabbed-owner-context"
+            reason: context?.host
+              ? "already-parented-outside-managed-host"
+              : "no-tabbed-owner-context"
           };
           return wrapped(options, legacyOptions);
         }
@@ -1495,7 +1598,7 @@ function installLifecycleHooks() {
     Promise.resolve().then(async () => {
       if (!app.rendered || app.parent || isManagedByHost(app, host)) return;
       try {
-        if (isOverlayApplication(app)) {
+        if (isOverlayApplication(app, host)) {
           await host.renderChild(app, {});
           app.element?.classList.add(POPUP_CLASS);
         } else {

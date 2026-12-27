@@ -519,17 +519,24 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
   assert.equal(staticConfirmation.id, "dialogv2-static-confirm");
   assert.equal(staticConfirmation.parent, host, "DialogV2.confirm() routes through the same ownership manager");
 
-  // A new modal opened from another managed application (including a previous
-  // pop-up) is also captured by the same global document listener.
+  // A modal created as a child of a Tabbed application must be reparented
+  // directly to the host overlay layer, not left inside the tab's stacking
+  // context where it can appear behind the pane tabs.
   const nestedTarget = {};
   confirmation.element = makeElement(doc, [nestedTarget]);
   firstDocument.dispatch("click", nestedTarget, [nestedTarget, confirmation.element]);
   const nestedDialog = new DialogV2();
   nestedDialog.id = "nested-dialog";
   nestedDialog.element = makeElement(doc);
+  confirmation.children = new Map([[nestedDialog.id, nestedDialog]]);
+  nestedDialog.parent = confirmation;
   const nestedResult = await renderRegistration.fn.call(nestedDialog, nativeRender, {});
   assert.equal(nestedResult, nestedDialog);
-  assert.equal(nestedDialog.parent, host, "a pop-up opened from an already-managed pop-up remains in the same host");
+  assert.equal(nestedDialog.parent, host, "a nested popup is moved directly to the host overlay layer");
+  assert.equal(host.children.get(nestedDialog.id), nestedDialog,
+    "the host owns nested popups independently of the source tab");
+  assert.equal(confirmation.children.has(nestedDialog.id), false,
+    "the source application no longer retains the nested popup child");
 
   // Foundry can render a fixed ContextMenu outside the application element.
   // Its menu item must retain the owner of the original folder right-click.
@@ -681,6 +688,44 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
     assert.equal(folderConfig.element.classList.contains("tabbed-foundry-popup"), true,
       label + " receives popup styling");
   }
+
+  // Third-party utility windows that identify themselves as configuration
+  // applications should be overlays even when they are not DialogV2 instances
+  // and are not in the built-in allowlist.
+  firstDocument.dispatch("click", journalTarget, [journalTarget, journalDirectory.element]);
+  class CalendarSettingsConfiguration extends ApplicationV2 {}
+  const calendarSettings = new CalendarSettingsConfiguration();
+  calendarSettings.id = "calendar-settings-configuration";
+  calendarSettings.element = makeElement(doc);
+  const calendarSettingsResult = await renderRegistration.fn.call(
+    calendarSettings,
+    nativeRender,
+    { force: true }
+  );
+  assert.equal(calendarSettingsResult, calendarSettings);
+  assert.equal(calendarSettings.parent, host);
+  assert.equal(host.children.get(calendarSettings.id), calendarSettings,
+    "semantic configuration windows are attached to the floating overlay layer");
+  assert.equal(host._tabbedApps.has(calendarSettings.id), false,
+    "semantic configuration windows do not create Tabbed tabs");
+  assert.equal(calendarSettings.element.classList.contains("tabbed-foundry-popup"), true);
+
+  // The MEJ edit action explicitly marks a standalone JournalEntryPage
+  // editor. Generic page sheets remain eligible for normal MEJ navigation.
+  firstDocument.dispatch("click", journalTarget, [journalTarget, journalDirectory.element]);
+  class JournalEntryPageEditor extends DocumentSheetV2 {}
+  const pageEditor = new JournalEntryPageEditor();
+  pageEditor.id = "journal-entry-page-editor";
+  pageEditor.document = { documentName: "JournalEntryPage" };
+  pageEditor[Symbol.for("tabbed-foundry.mej-standalone-page-editor")] = true;
+  pageEditor.element = makeElement(doc);
+  const pageEditorResult = await renderRegistration.fn.call(pageEditor, nativeRender, { force: true });
+  assert.equal(pageEditorResult, pageEditor);
+  assert.equal(pageEditor.parent, host);
+  assert.equal(host.children.get(pageEditor.id), pageEditor);
+  assert.equal(host._tabbedApps.has(pageEditor.id), false,
+    "standalone JournalEntryPage editors are overlays, not Tabbed tabs");
+  assert.equal(pageEditor.element.classList.contains("tabbed-foundry-popup"), true);
 
   // Document sheets are new tabs, not floating overlays.
   firstDocument.dispatch("click", journalTarget, [journalTarget, journalDirectory.element]);
@@ -936,6 +981,43 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
     "the standalone JournalEntry sheet is not rendered for a document opened by MEJ");
   assert.equal(host._tabbedApps.has(newlyCreatedEntrySheet.id), false,
     "a JournalEntry created from MEJ does not become a new Tabbed tab");
+
+  // An explicit MEJ page-edit action creates a standalone JournalEntryPage
+  // sheet. Do not route this editor through the MEJ parent navigation method.
+  const standalonePageDocument = {
+    documentName: "JournalEntryPage",
+    id: "standalone-mej-page-editor",
+    uuid: "JournalEntry.newly-created-entry.JournalEntryPage.standalone-mej-page-editor",
+    parent: newlyCreatedEntry
+  };
+  class StandaloneMEJPageEditor extends ApplicationV2 {}
+  const standaloneMEJPageEditor = new StandaloneMEJPageEditor();
+  standaloneMEJPageEditor.id = "standalone-mej-page-editor-app";
+  standaloneMEJPageEditor.rendered = true;
+  standaloneMEJPageEditor.document = standalonePageDocument;
+  standaloneMEJPageEditor.element = makeElement(doc);
+  Object.defineProperty(
+    standaloneMEJPageEditor,
+    Symbol.for("tabbed-foundry.mej-standalone-page-editor"),
+    { value: true }
+  );
+  const navigationCountBeforePageEdit = enhancedJournal.openedDocuments.length;
+  const standalonePageEditResult = await renderRegistration.fn.call(
+    standaloneMEJPageEditor,
+    nativeRender,
+    { force: true }
+  );
+  assert.equal(standalonePageEditResult, standaloneMEJPageEditor,
+    "an explicitly marked MEJ page editor is rendered as a floating Tabbed popup");
+  assert.equal(standaloneMEJPageEditor.parent, host);
+  assert.equal(host.children.get(standaloneMEJPageEditor.id), standaloneMEJPageEditor,
+    "the standalone editor belongs to the host's floating child layer");
+  assert.equal(host._tabbedApps.has(standaloneMEJPageEditor.id), false,
+    "the standalone editor is not inserted into the pane tab collection");
+  assert.equal(standaloneMEJPageEditor.element.classList.contains("tabbed-foundry-popup"), true,
+    "the standalone editor receives the popup stacking class above the pane tabs");
+  assert.equal(enhancedJournal.openedDocuments.length, navigationCountBeforePageEdit,
+    "an explicit page edit is not swallowed by EnhancedJournal.open()");
 
   // Reproduce MEJ 14.02's create-entry flow: the initial click is in MEJ,
   // the native directory opens a modal create dialog, and the final Journal
@@ -1488,19 +1570,38 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
   assert.equal(thirdHost.adoptedApps?.includes(internalMEJPageView) ?? false, false,
     "an embedded MEJ page remains inside the application that owns its Journal view");
 
+  const legacyInternalPageElement = makeElement(thirdDocument.document);
+  thirdMEJOwner.element = makeElement(thirdDocument.document, [legacyInternalPageElement]);
   const legacyInternalJournalPageView = new ApplicationV2();
   legacyInternalJournalPageView.id = "legacy-internal-mej-page-view";
   legacyInternalJournalPageView.document = { documentName: "JournalEntryPage" };
   legacyInternalJournalPageView.rendered = true;
-  legacyInternalJournalPageView.element = makeElement(thirdDocument.document);
+  legacyInternalJournalPageView.element = legacyInternalPageElement;
   for (const callback of hooks.get("renderApplicationV2") ?? []) {
     callback(legacyInternalJournalPageView, { ownerDocument: thirdDocument.document });
   }
   await Promise.resolve();
   assert.equal(legacyInternalJournalPageView.parent, null,
-    "a legacy MEJ-owned JournalEntryPage is not recovered as an independent tab");
+    "a legacy Journal page rendered inside the managed MEJ DOM is not recovered as a standalone tab");
   assert.equal(thirdHost.adoptedApps?.includes(legacyInternalJournalPageView) ?? false, false,
-    "legacy JournalEntryPage views are kept inside the managed MEJ owner");
+    "DOM containment preserves legacy MEJ-owned Journal page views");
+
+  // In contrast, a separate editable page sheet in the same detached
+  // Document is not internal merely because MEJ is another managed tab.
+  const editableJournalPageSheet = new ApplicationV2();
+  editableJournalPageSheet.id = "editable-journal-page-sheet";
+  editableJournalPageSheet.document = { documentName: "JournalEntryPage" };
+  editableJournalPageSheet.options = { tag: "form" };
+  editableJournalPageSheet.rendered = true;
+  editableJournalPageSheet.element = makeElement(thirdDocument.document);
+  for (const callback of hooks.get("renderApplicationV2") ?? []) {
+    callback(editableJournalPageSheet, { ownerDocument: thirdDocument.document });
+  }
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(editableJournalPageSheet.parent, thirdHost,
+    "a standalone Journal page editor is recovered into Tabbed even with a MEJ tab in the same window");
+  assert.equal(thirdHost.adoptedApps?.includes(editableJournalPageSheet) ?? false, true,
+    "standalone Journal page editors remain independently usable");
 
   thirdDocument.dispatch("click", thirdTarget, [thirdTarget, thirdChild.element]);
 

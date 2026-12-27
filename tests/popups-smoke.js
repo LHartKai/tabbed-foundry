@@ -1463,12 +1463,13 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
   assert.equal(afterMejNavigationDialog.parent, host,
     "subsequent Tabbed interactions remain routable after MEJ document navigation");
 
-  // Unknown third-party ApplicationV2 subclasses are still routed globally;
-  // the default is to adopt them as tabs rather than leave them in Foundry.
+  // An unknown third-party application backed by a Document remains a
+  // normal Tabbed tab; its child dialogs still inherit the originating host.
   firstDocument.dispatch("click", journalTarget, [journalTarget, journalDirectory.element]);
   class ThirdPartyApplication extends ApplicationV2 {}
   const thirdParty = new ThirdPartyApplication();
   thirdParty.id = "third-party-application";
+  thirdParty.document = { documentName: "JournalEntry", id: "third-party-document" };
   const thirdPartyActionTarget = {};
   thirdParty.element = makeElement(doc, [thirdPartyActionTarget]);
   const thirdPartyResult = await renderRegistration.fn.call(thirdParty, nativeRender, {});

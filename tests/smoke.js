@@ -106,7 +106,12 @@ async function boot({ libWrapperActive = true, registerThrows = false, role = 4 
     }
   }
 
-  class AbstractSidebarTab extends ApplicationV2 {}
+  class AbstractSidebarTab extends ApplicationV2 {
+    activate() {
+      this.activateCalls = (this.activateCalls ?? 0) + 1;
+      this.active = true;
+    }
+  }
   class PlaceableTab extends ApplicationV2 {}
   class TokenTab extends PlaceableTab {}
   class RegionTab extends PlaceableTab {}
@@ -487,6 +492,53 @@ async function boot({ libWrapperActive = true, registerThrows = false, role = 4 
   );
   assert.equal(replacementHost._tabbedApps.get(stableApplicationId), replacementSingleton);
   await replacementHost.close();
+
+  // Tabbed owns its own tab strip, but native Foundry sidebar tabs rely on
+  // AbstractSidebarTab.activate() to run their normal activation lifecycle.
+  // Without mirroring that state, directories can remain stale until the user
+  // manually clicks the original sidebar tab in the main Foundry workspace.
+  const sidebarActivationHost = vm.runInNewContext(
+    "new TabbedFoundryHost({}, { persistLayout: false })",
+    env.context
+  );
+  sidebarActivationHost.rendered = true;
+  sidebarActivationHost.ensureDetachedWindow = async () => {};
+  sidebarActivationHost.renderChild = async function (app) {
+    if (app.parent?.children?.get(app.id) === app) app.parent.children.delete(app.id);
+    this.children.set(app.id, app);
+    app.parent = this;
+    app.rendered = true;
+    return app;
+  };
+  sidebarActivationHost._scheduleLayout = () => {};
+  sidebarActivationHost.persistLayout = () => Promise.resolve();
+  sidebarActivationHost.bringToFront = () => {};
+
+  const nativeSidebarDirectory = new env.AbstractSidebarTab({ id: "native-sidebar-directory" });
+  await sidebarActivationHost.adopt(nativeSidebarDirectory);
+  assert.equal(nativeSidebarDirectory.activateCalls, 1,
+    "adopting a native sidebar tab activates its Foundry lifecycle automatically");
+
+  const regularDocumentSheet = new env.ApplicationV2({ id: "regular-document-sheet" });
+  regularDocumentSheet.activate = () => {
+    regularDocumentSheet.activateCalls = (regularDocumentSheet.activateCalls ?? 0) + 1;
+  };
+  await sidebarActivationHost.adopt(regularDocumentSheet);
+  assert.equal(regularDocumentSheet.activateCalls, undefined,
+    "ordinary ApplicationV2 sheets are not sent through the sidebar activation API");
+
+  const sidebarPane = sidebarActivationHost._findPaneForApp(nativeSidebarDirectory.id);
+  sidebarActivationHost.activate(nativeSidebarDirectory.id, sidebarPane.id);
+  assert.equal(nativeSidebarDirectory.activateCalls, 2,
+    "switching to a native sidebar tab inside Tabbed activates the matching Foundry tab");
+
+  // If the native sidebar was changed independently, selecting the same
+  // Tabbed tab again must restore the matching native active state.
+  nativeSidebarDirectory.active = false;
+  sidebarActivationHost.activate(nativeSidebarDirectory.id, sidebarPane.id);
+  assert.equal(nativeSidebarDirectory.activateCalls, 3,
+    "an already-selected Tabbed tab resynchronizes a native sidebar tab that became inactive");
+  await sidebarActivationHost.close();
 
   const enumeratedApp = new env.ApplicationV2();
   assert.ok(

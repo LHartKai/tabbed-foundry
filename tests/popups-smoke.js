@@ -411,6 +411,84 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
   assert.equal(confirmation.element.classList.contains("tabbed-foundry-popup"), true);
   assert.equal(confirmation.renderOptions.force, true);
 
+  // A third-party utility app with no Document and no conventional "Config"
+  // class suffix is still a floating popup when a Tabbed-owned app launches it.
+  firstDocument.dispatch("click", journalTarget, [journalTarget, journalDirectory.element]);
+  class PLVSoundControlPanel extends ApplicationV2 {}
+  const plvSoundPanel = new PLVSoundControlPanel();
+  plvSoundPanel.id = "plv-sound-control-panel";
+  plvSoundPanel.element = makeElement(doc);
+  const plvSoundResult = await renderRegistration.fn.call(plvSoundPanel, nativeRender, { force: true });
+  assert.equal(plvSoundResult, plvSoundPanel);
+  assert.equal(plvSoundPanel.parent, host);
+  assert.equal(host.children.get(plvSoundPanel.id), plvSoundPanel,
+    "generic no-Document utilities from a Tabbed action use the floating host layer");
+  assert.equal(host._tabbedApps.has(plvSoundPanel.id), false,
+    "generic auxiliary tools do not become ordinary Tabbed tabs");
+  assert.equal(plvSoundPanel.element.classList.contains("tabbed-foundry-popup"), true);
+
+  // A third-party app can explicitly opt into being a normal Tabbed tab.
+  firstDocument.dispatch("click", journalTarget, [journalTarget, journalDirectory.element]);
+  class ThirdPartyWorkspacePanel extends ApplicationV2 {}
+  const workspacePanel = new ThirdPartyWorkspacePanel();
+  workspacePanel.id = "third-party-workspace-panel";
+  workspacePanel.options = { tabbedFoundry: { presentation: "tab" } };
+  workspacePanel.element = makeElement(doc);
+  await renderRegistration.fn.call(workspacePanel, nativeRender, { force: true });
+  assert.equal(host._tabbedApps.get(workspacePanel.id), workspacePanel,
+    "the generic popup default can be explicitly overridden to a Tabbed tab");
+  assert.equal(workspacePanel.element.classList.contains("tabbed-foundry-popup"), false);
+
+  // An explicit native presentation opt-out is honored even when a Tabbed app
+  // launches an application with no backing Document.
+  firstDocument.dispatch("click", journalTarget, [journalTarget, journalDirectory.element]);
+  class ExternalNativeTool extends ApplicationV2 {}
+  const externalNativeTool = new ExternalNativeTool();
+  externalNativeTool.id = "external-native-tool";
+  externalNativeTool.options = { tabbedFoundry: { presentation: "native" } };
+  externalNativeTool.element = makeElement(doc);
+  let externalNativeRenderCalls = 0;
+  await renderRegistration.fn.call(externalNativeTool, async function () {
+    externalNativeRenderCalls += 1;
+    this.rendered = true;
+    return this;
+  }, {});
+  assert.equal(externalNativeRenderCalls, 1);
+  assert.equal(externalNativeTool.parent, null);
+  assert.equal(host.children.has(externalNativeTool.id), false);
+
+  // A native Foundry sidebar tab stays native by default, but a real core
+  // pop-out launched from a Tabbed-owned action is attached as a floating popup.
+  firstDocument.dispatch("click", journalTarget, [journalTarget, journalDirectory.element]);
+  const nativeSidebarPopout = new PlaceableTab();
+  nativeSidebarPopout.id = "native-sidebar-popout";
+  nativeSidebarPopout.isPopout = true;
+  nativeSidebarPopout.element = makeElement(doc);
+  const sidebarPopoutResult = await renderRegistration.fn.call(nativeSidebarPopout, nativeRender, { force: true });
+  assert.equal(sidebarPopoutResult, nativeSidebarPopout);
+  assert.equal(nativeSidebarPopout.parent, host);
+  assert.equal(host.children.get(nativeSidebarPopout.id), nativeSidebarPopout);
+  assert.equal(host._tabbedApps.has(nativeSidebarPopout.id), false);
+  assert.equal(nativeSidebarPopout.element.classList.contains("tabbed-foundry-popup"), true);
+
+  // A Tabbed host being open is not enough to capture a new application.
+  const outsideFoundryTarget = {};
+  firstDocument.dispatch("click", outsideFoundryTarget, [outsideFoundryTarget]);
+  class UnownedFoundryUtility extends ApplicationV2 {}
+  const unownedFoundryUtility = new UnownedFoundryUtility();
+  unownedFoundryUtility.id = "unowned-foundry-utility";
+  unownedFoundryUtility.element = makeElement(doc);
+  let unownedNativeRenderCalls = 0;
+  await renderRegistration.fn.call(unownedFoundryUtility, async function () {
+    unownedNativeRenderCalls += 1;
+    this.rendered = true;
+    return this;
+  }, {});
+  assert.equal(unownedNativeRenderCalls, 1);
+  assert.equal(unownedFoundryUtility.parent, null);
+  assert.equal(host.children.has(unownedFoundryUtility.id), false,
+    "unrelated Foundry apps remain native when no Tabbed app initiated their creation");
+
   // A PlaceableTab that has been explicitly adopted by Tabbed remains
   // owned by that host despite its native Foundry class. Its own pop-ups must
   // inherit the same host context.
@@ -1586,8 +1664,9 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
   assert.equal(thirdHost.adoptedApps?.includes(legacyInternalJournalPageView) ?? false, false,
     "DOM containment preserves legacy MEJ-owned Journal page views");
 
-  // In contrast, a separate editable page sheet in the same detached
-  // Document is not internal merely because MEJ is another managed tab.
+  // In contrast, a separate editable page sheet opened from a real
+  // Tabbed interaction is not internal merely because MEJ is another managed tab.
+  thirdDocument.dispatch("click", thirdTarget, [thirdTarget, thirdChild.element]);
   const editableJournalPageSheet = new ApplicationV2();
   editableJournalPageSheet.id = "editable-journal-page-sheet";
   editableJournalPageSheet.document = { documentName: "JournalEntryPage" };
@@ -1602,8 +1681,6 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
     "a standalone Journal page editor is recovered into Tabbed even with a MEJ tab in the same window");
   assert.equal(thirdHost.adoptedApps?.includes(editableJournalPageSheet) ?? false, true,
     "standalone Journal page editors remain independently usable");
-
-  thirdDocument.dispatch("click", thirdTarget, [thirdTarget, thirdChild.element]);
 
   const crossDocumentDialog = new DialogV2();
   crossDocumentDialog.id = "cross-document-dialog";

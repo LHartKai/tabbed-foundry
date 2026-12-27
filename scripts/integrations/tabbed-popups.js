@@ -12,7 +12,7 @@ const POPUP_CLASS = "tabbed-foundry-popup";
 function isRegisteredNativeApplication(app) {
   return game[Symbol.for("tabbed-foundry.is-keep-native-application")]?.(app) === true;
 }
-const ROUTER_BUILD = "2026-12-27-overlay-reparenting-v6";
+const ROUTER_BUILD = "2026-12-27-origin-aware-popups-v7";
 const MEJ_PENDING_NAVIGATION = Symbol.for("tabbed-foundry.mej-pending-navigation");
 const MEJ_STANDALONE_PAGE_EDITOR = Symbol.for("tabbed-foundry.mej-standalone-page-editor");
 let lastRoutingDecision = null;
@@ -158,9 +158,8 @@ function getActiveTabbedContext() {
 
 function getFrontApplicationOwnerContext({ preferRecentInteraction = false } = {}) {
   // ApplicationV2.frontApp can remain pointed at a Tabbed child after the
-  // user has moved back to the main Foundry workspace. Once that primary
-  // interaction is observed, it invalidates frontApp as an ownership signal
-  // until a new interaction is captured inside a Tabbed-owned Document.
+  // user has moved back to the main Foundry workspace. A primary-workspace
+  // interaction invalidates that stale ownership signal.
   if (lastInteractionWasPrimary) return null;
 
   const frontApp = ApplicationV2.frontApp ?? globalThis.ui?.activeWindow ?? null;
@@ -169,56 +168,51 @@ function getFrontApplicationOwnerContext({ preferRecentInteraction = false } = {
     : null;
   const activeContext = getActiveTabbedContext();
 
-  // A captured interaction in a different Tabbed Document is stronger evidence
-  // than a stale process-wide frontApp left behind by an Electron focus change.
-  if (preferRecentInteraction && activeContext && activeContext.host !== frontHost) {
-    const managed = getManagedApplications(activeContext.host);
-    const sourceApps = (activeContext.sourceApps ?? []).filter(app =>
-      app?.rendered && managed.has(app) &&
-      app.element?.ownerDocument === activeContext.document
-    );
-    const contextIsAnchored = sourceApps.length > 0 ||
-      getHostForDocument(activeContext.document) === activeContext.host;
-    if (contextIsAnchored) {
-      return {
-        host: activeContext.host,
-        document: activeContext.document,
-        sourceApps
-      };
-    }
+  // Prefer a concrete interaction source over a stale process-wide frontApp.
+  if (preferRecentInteraction && activeContext && activeContext.host !== frontHost &&
+      hasManagedOriginatingApplication(activeContext)) {
+    return {
+      host: activeContext.host,
+      document: activeContext.document,
+      sourceApps: [...getOriginatingApplications(activeContext)]
+        .filter(app => app?.rendered && isManagedByHost(app, activeContext.host))
+    };
   }
 
   if (!frontHost?.rendered || !getTabbedHosts().includes(frontHost)) return null;
 
-  // In a two-step flow (for example, MEJ -> create dialog -> new Journal),
-  // frontApp can be the intermediate dialog while the latest captured
-  // interaction context still carries the originating source. Keep both;
-  // getOriginatingApplications() will expand the recorded ancestry.
-  const sourceApps = new Set([frontApp]);
+  // A frontApp is useful only when it is still managed by this exact host.
+  // Keep its original action ancestry so asynchronous, multi-step workflows
+  // can safely open follow-up windows.
+  const sourceApps = new Set();
+  if (frontApp?.rendered && isManagedByHost(frontApp, frontHost)) sourceApps.add(frontApp);
   if (activeContext?.host === frontHost) {
-    for (const sourceApp of activeContext.sourceApps ?? []) {
-      if (sourceApp) sourceApps.add(sourceApp);
+    for (const sourceApp of getOriginatingApplications(activeContext)) {
+      if (sourceApp?.rendered && isManagedByHost(sourceApp, frontHost)) sourceApps.add(sourceApp);
     }
   }
 
-  return {
+  const context = {
     host: frontHost,
     document: hostDocumentRefs.get(frontHost) ??
       getApplicationDocument(frontHost) ??
       getApplicationDocument(frontApp),
     sourceApps: [...sourceApps]
   };
+  return hasManagedOriginatingApplication(context) ? context : null;
 }
 
 function getOwnerContext(app) {
-  // Actual instance ownership takes precedence over class-based native UI
-  // classification. A native sidebar subclass can be a live Tabbed child.
+  // Explicit ApplicationV2 parenting is authoritative. This covers child
+  // applications created by a Tabbed tab even when they are rendered into a
+  // different Document by Foundry or another module.
   const parentHost = findHostInParentChain(app);
   if (parentHost) {
     return {
       host: parentHost,
       document: hostDocumentRefs.get(parentHost) ?? getApplicationDocument(parentHost) ?? getApplicationDocument(app),
-      sourceApps: [app?.parent].filter(Boolean)
+      sourceApps: app?.parent === parentHost ? [] : [app?.parent].filter(Boolean),
+      explicitlyParented: true
     };
   }
 
@@ -227,74 +221,51 @@ function getOwnerContext(app) {
     return {
       host: explicitOwner,
       document: hostDocumentRefs.get(explicitOwner) ?? getApplicationDocument(explicitOwner) ?? getApplicationDocument(app),
-      sourceApps: []
+      sourceApps: [app].filter(source => source?.rendered && isManagedByHost(source, explicitOwner))
     };
   }
-
-  // Only unowned native applications stay in Foundry's own workspace.
-  if (isNativeFoundryUIApplication(app)) return null;
 
   const applicationDocument = getApplicationDocument(app);
   const documentContext = applicationDocument
     ? interactionContexts.get(applicationDocument)
     : null;
   const isValidContext = context =>
-    context?.host?.rendered && getTabbedHosts().includes(context.host);
+    context?.host?.rendered &&
+    getTabbedHosts().includes(context.host) &&
+    hasManagedOriginatingApplication(context);
   const primaryDocument = primaryDocumentBinding?.document ?? globalThis.document;
   const isPrimaryDocument = applicationDocument
     ? applicationDocument === primaryDocument
     : Boolean(primaryDocument);
 
-  // A detached Document is authoritative for an action created in that
-  // window. It must not be overridden by a later click in another Tabbed
-  // session, and an unowned detached Document must remain native.
+  let context = null;
+
+  // A detached Document can carry its own interaction context, but document
+  // membership alone is never ownership: it must be tied to a rendered app
+  // that belongs to that Tabbed host.
   if (applicationDocument && !isPrimaryDocument) {
-    if (isValidContext(documentContext)) return documentContext;
-    const documentHost = getHostForDocument(applicationDocument);
-    if (documentHost) {
-      return {
-        host: documentHost,
-        document: applicationDocument,
-        sourceApps: []
-      };
+    if (isValidContext(documentContext)) {
+      context = documentContext;
+    } else {
+      context = getFrontApplicationOwnerContext();
     }
-
-    // Some modules render a new ApplicationV2 in a separate Document before
-    // Foundry adopts it into a Tabbed-owned window. A non-primary Document
-    // without a binding is not automatically native: if Foundry still
-    // identifies a front application owned by a Tabbed host, that front app
-    // is a concrete origin for this render. This keeps cross-window module
-    // popups inside the session without borrowing an unrelated global context.
-    const frontContext = getFrontApplicationOwnerContext();
-    if (frontContext) return frontContext;
-    return null;
+  } else {
+    // A new app can render in Foundry's primary Document even though its action
+    // originated in a detached Tabbed window. Resolve the actual source chain,
+    // not simply the fact that some Tabbed host happens to be open.
+    context = getFrontApplicationOwnerContext({ preferRecentInteraction: true });
+    if (!isValidContext(context)) context = null;
+    if (!context && isValidContext(getActiveTabbedContext())) context = getActiveTabbedContext();
+    if (!context && isValidContext(documentContext)) context = documentContext;
   }
 
-  // A new ApplicationV2 can create its element in the primary Foundry
-  // Document even when the action started in a detached Tabbed window. In
-  // that case the active origin, not the shared primary Document, is decisive.
-  if (isPrimaryDocument) {
-    // When a third-party action creates its ApplicationV2 in the primary
-    // Foundry Document, frontApp still identifies the actual managed source
-    // when available. Prefer it over the process-wide last interaction,
-    // which can belong to a different BrowserWindow after focus changes.
-    const frontContext = getFrontApplicationOwnerContext({ preferRecentInteraction: true });
-    if (frontContext) return frontContext;
+  if (!isValidContext(context)) return null;
 
-    const activeContext = getActiveTabbedContext();
-    if (activeContext) return activeContext;
-    if (isValidContext(documentContext)) return documentContext;
-
-    // A primary Document binding by itself is not ownership. If neither the
-    // active application nor a captured interaction belongs to Tabbed, stay
-    // native.
-    return null;
-  }
-
-  // Foundry updates its active Application when a user interacts with a
-  // window. This is a useful fallback when a module creates its UI without
-  // retaining the source document on the new instance.
-  return getFrontApplicationOwnerContext();
+  // Foundry's own sidebar tabs remain native unless this exact instance is a
+  // pop-out created from a live Tabbed-originated action. Do not capture all
+  // sidebar applications just because a Tabbed window exists.
+  if (isNativeFoundryUIApplication(app) && app?.isPopout !== true) return null;
+  return context;
 }
 
 function findSourceApplication(targetHost, doc, event) {
@@ -701,6 +672,26 @@ function getOriginatingApplications(context) {
   return sources;
 }
 
+function hasManagedOriginatingApplication(context) {
+  const targetHost = context?.host;
+  if (!targetHost?.rendered || !getTabbedHosts().includes(targetHost)) return false;
+  // Explicit renderChild() parenting is itself an unambiguous ownership signal.
+  if (context.explicitlyParented === true) return true;
+  return [...getOriginatingApplications(context)].some(source =>
+    source &&
+    source !== targetHost &&
+    source.rendered &&
+    isManagedByHost(source, targetHost)
+  );
+}
+
+function getTabbedPresentation(app) {
+  const presentation = app?.options?.tabbedFoundry?.presentation;
+  return presentation === "popup" || presentation === "tab" || presentation === "native"
+    ? presentation
+    : null;
+}
+
 function findInternalNavigationOwner(app, context) {
   const targetDocument = getDocumentForApplication(app);
   const managed = getManagedApplications(context?.host);
@@ -894,16 +885,36 @@ function isSemanticUtilityOverlay(app) {
   });
 }
 
-function isOverlayApplication(app, targetHost = null) {
-  // A separate JournalEntryPage editor must float above the Tabbed tabs.
-  // Inline views and MEJ-owned subsheets are intentionally not overlays.
-  return app?.[MEJ_STANDALONE_PAGE_EDITOR] === true ||
+function isOverlayApplication(app, targetHost = null, originContext = null) {
+  // Inline views belong inside their composite owner, never in the floating layer.
+  if (isInlineApplicationView(app)) return false;
+
+  // Third-party modules can explicitly declare the intended Tabbed presentation
+  // without requiring a system-specific compatibility patch.
+  const presentation = getTabbedPresentation(app);
+  if (presentation === "popup") return true;
+  if (presentation === "tab" || presentation === "native") return false;
+
+  // A Foundry sidebar pop-out is an explicit, documented floating-window signal.
+  // Dialogs, modal windows and known utility applications retain their native
+  // popup semantics as well.
+  if (
+    app?.[MEJ_STANDALONE_PAGE_EDITOR] === true ||
     isStandaloneJournalPageEditor(app, targetHost) ||
+    app?.isPopout === true ||
     app instanceof DialogV2 ||
     app?.options?.modal === true ||
     app?.options?.window?.modal === true ||
     OVERLAY_APPLICATIONS.has(app?.constructor?.name) ||
-    isSemanticUtilityOverlay(app);
+    isSemanticUtilityOverlay(app)
+  ) return true;
+
+  // For an application with no backing Document, a proven action origin inside
+  // a Tabbed app is the generic signal that this is an auxiliary tool/window.
+  // Document-backed sheets remain regular tabs unless they explicitly declare
+  // popup semantics above.
+  return hasManagedOriginatingApplication(originContext) &&
+    !getDocumentForApplication(app);
 }
 
 function isInlineApplicationView(app) {
@@ -1119,10 +1130,15 @@ async function routeApplication(app, targetHost, options, originContext, nativeR
     return nativeRender();
   }
 
-  const overlayApplication = isOverlayApplication(app, targetHost);
+  const overlayApplication = isOverlayApplication(app, targetHost, originContext);
   const embedded = isEmbeddedApplicationOfContext(app, originContext);
   const alreadyManaged = isManagedByHost(app, targetHost);
-  if (isNativeFoundryUIApplication(app) && !alreadyManaged && !embedded) {
+  if (
+    isNativeFoundryUIApplication(app) &&
+    !alreadyManaged &&
+    !embedded &&
+    !(app?.isPopout === true && hasManagedOriginatingApplication(originContext))
+  ) {
     return nativeRender();
   }
   // A popup created with renderChild() by a Tabbed application is technically
@@ -1276,13 +1292,15 @@ function installApplicationCapture() {
       "foundry.applications.api.ApplicationV2.prototype.render",
       function (wrapped, options = {}, legacyOptions = {}) {
         if (isTabbedHost(this)) return wrapped(options, legacyOptions);
-        if (isRegisteredNativeApplication(this)) {
+        if (isRegisteredNativeApplication(this) || getTabbedPresentation(this) === "native") {
           lastRoutingDecision = {
             build: ROUTER_BUILD,
             type: "native",
             application: this?.constructor?.name ?? "Unknown",
             activeHost: activeTabbedContext?.host?.id ?? null,
-            reason: "application-registered-to-remain-native"
+            reason: isRegisteredNativeApplication(this)
+              ? "application-registered-to-remain-native"
+              : "application-explicitly-kept-native"
           };
           return wrapped(options, legacyOptions);
         }
@@ -1304,7 +1322,7 @@ function installApplicationCapture() {
           isManagedByHost(this, context.host)
         );
         const shouldRouteManagedChildAsOverlay = alreadyManagedChild &&
-          isOverlayApplication(this, context.host);
+          isOverlayApplication(this, context.host, context);
         if (
           !context?.host ||
           (alreadyManagedChild && !shouldRouteManagedChildAsOverlay)
@@ -1576,35 +1594,37 @@ function bindHostDocumentIfReady(targetHost, doc) {
 
 function installLifecycleHooks() {
   Hooks.on("renderApplicationV2", (app, element) => {
-    if (isRegisteredNativeApplication(app)) return;
+    if (isRegisteredNativeApplication(app) || getTabbedPresentation(app) === "native") return;
     const doc = element?.ownerDocument ?? getApplicationDocument(app);
     if (isTabbedHost(app)) {
       bindHostDocumentIfReady(app, doc);
       return;
     }
 
-    // Recovery path for an ApplicationV2 that bypassed render() routing but
-    // was still rendered into a Document owned by one Tabbed host.
-    const host = getHostForDocument(doc);
+    // Recovery is deliberately provenance-gated. Sharing a Document with a
+    // Tabbed host is not sufficient: the render must still be attributable to
+    // a live application inside that host.
+    if (!(app instanceof ApplicationV2) || app?.parent) return;
+    const context = getOwnerContext(app);
+    const host = context?.host;
     if (
-      isNativeFoundryUIApplication(app) ||
       !host ||
+      !hasManagedOriginatingApplication(context) ||
+      (isNativeFoundryUIApplication(app) && app?.isPopout !== true) ||
       isInternalJournalPageView(app, host) ||
-      app?.parent ||
       isManagedByHost(app, host)
     ) return;
-    if (!(app instanceof ApplicationV2)) return;
 
     Promise.resolve().then(async () => {
       if (!app.rendered || app.parent || isManagedByHost(app, host)) return;
       try {
-        if (isOverlayApplication(app, host)) {
+        if (isOverlayApplication(app, host, context)) {
           await host.renderChild(app, {});
           app.element?.classList.add(POPUP_CLASS);
         } else {
           await host.adopt(app, {});
         }
-        rememberOwnedApplication(app, host);
+        rememberOwnedApplication(app, host, context);
         host.bringToFront();
       } catch (error) {
         console.warn("[" + MODULE_ID + "] Não foi possível recuperar uma aplicação renderizada fora do encaminhamento.", error);

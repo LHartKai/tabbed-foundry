@@ -948,6 +948,7 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
   class StandaloneMEJPageEditor extends ApplicationV2 {}
   const standaloneMEJPageEditor = new StandaloneMEJPageEditor();
   standaloneMEJPageEditor.id = "standalone-mej-page-editor-app";
+  standaloneMEJPageEditor.rendered = true;
   standaloneMEJPageEditor.document = standalonePageDocument;
   standaloneMEJPageEditor.element = makeElement(doc);
   Object.defineProperty(

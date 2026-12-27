@@ -475,6 +475,33 @@ function enqueueCombatTrackerRefresh(app, state) {
       return;
     }
 
+    const renderStates = app.constructor?.RENDER_STATES ?? ApplicationV2.RENDER_STATES;
+    if (app.state === renderStates?.RENDERING) {
+      // The native WorldCollection may already have started a render before
+      // our document hook fires. Wait for that render to finish, then perform
+      // a trailing pass so updates that arrived after its context was prepared
+      // are not lost.
+      state.dirty = true;
+      if (!state.waitingForExternalRender && typeof app.addEventListener === "function") {
+        state.waitingForExternalRender = true;
+        const onRender = () => {
+          app.removeEventListener?.("render", onRender);
+          app.removeEventListener?.("close", onClose);
+          state.waitingForExternalRender = false;
+          if (isCombatTrackerClosed(app)) combatTrackerRefreshStates.delete(app);
+          else if (state.dirty) enqueueCombatTrackerRefresh(app, state);
+        };
+        const onClose = () => {
+          app.removeEventListener?.("render", onRender);
+          state.waitingForExternalRender = false;
+          combatTrackerRefreshStates.delete(app);
+        };
+        app.addEventListener("render", onRender, { once: true });
+        app.addEventListener("close", onClose, { once: true });
+      }
+      return;
+    }
+
     state.rendering = true;
     state.dirty = false;
     try {

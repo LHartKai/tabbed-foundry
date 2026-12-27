@@ -214,13 +214,22 @@ function patchRemoveDuplicateTabsForInstance(instance) {
 
 function getMEJNavigationKeys(document) {
   const keys = new Set();
-  if (document?.uuid) keys.add(String(document.uuid));
-  if (document?.id) keys.add(String(document.id));
-  const parent = document?.documentName === "JournalEntryPage"
-    ? document.parent
-    : null;
-  if (parent?.uuid) keys.add(String(parent.uuid));
-  if (parent?.id) keys.add(String(parent.id));
+  const documentType = document?.documentName ??
+    document?.constructor?.metadata?.name ??
+    document?.constructor?.name ??
+    "Document";
+  const parentIdentity = document?.parent?.uuid ??
+    document?.parent?.id ??
+    "root";
+
+  // A JournalEntryPage is a distinct destination from its parent JournalEntry
+  // and from sibling pages in that same entry. Include the parent only as part
+  // of the page-ID namespace; never use the shared parent ID as a coalescing
+  // key by itself, or a second page request would be silently discarded.
+  if (document?.uuid) keys.add(documentType + ":uuid:" + String(document.uuid));
+  if (document?.id) {
+    keys.add(documentType + ":id:" + String(parentIdentity) + ":" + String(document.id));
+  }
   return [...keys];
 }
 

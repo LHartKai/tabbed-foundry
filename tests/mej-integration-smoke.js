@@ -458,6 +458,56 @@ async function boot({
   assert.deepEqual(openOrder.slice(-1), ["same-entry-page"],
     "MEJ open() is called only once for the same pending JournalEntry");
 
+  // Two sibling JournalEntryPages are different navigation destinations even
+  // though they share a parent JournalEntry. A pending page request must not
+  // cause a later request for another page to be coalesced into the first.
+  const pageNavigationJournal = new EnhancedJournal();
+  let finishFirstPageNavigation;
+  const pageNavigationOrder = [];
+  pageNavigationJournal.open = function (page) {
+    pageNavigationOrder.push(page.id);
+    if (page.id === "first-page-destination") {
+      return new Promise(resolve => {
+        finishFirstPageNavigation = () => {
+          this.lastOpenedDocument = page;
+          resolve(true);
+        };
+      });
+    }
+    this.lastOpenedDocument = page;
+    return Promise.resolve(true);
+  };
+  assert.equal(state.applyNavigationPromise(pageNavigationJournal), true);
+  const sharedJournalParent = {
+    documentName: "JournalEntry",
+    id: "shared-parent",
+    uuid: "JournalEntry.shared-parent"
+  };
+  const firstPageDestination = {
+    documentName: "JournalEntryPage",
+    id: "first-page-destination",
+    uuid: "JournalEntry.shared-parent.JournalEntryPage.first-page-destination",
+    parent: sharedJournalParent
+  };
+  const secondPageDestination = {
+    documentName: "JournalEntryPage",
+    id: "second-page-destination",
+    uuid: "JournalEntry.shared-parent.JournalEntryPage.second-page-destination",
+    parent: sharedJournalParent
+  };
+  const firstPageNavigation = pageNavigationJournal.open(firstPageDestination);
+  await Promise.resolve();
+  const secondPageNavigation = pageNavigationJournal.open(secondPageDestination);
+  await Promise.resolve();
+  assert.deepEqual(pageNavigationOrder, ["first-page-destination"],
+    "the second sibling-page navigation waits rather than being mistaken for a duplicate");
+  finishFirstPageNavigation();
+  await Promise.all([firstPageNavigation, secondPageNavigation]);
+  assert.deepEqual(pageNavigationOrder, ["first-page-destination", "second-page-destination"],
+    "both distinct page destinations are eventually opened in order");
+  assert.equal(pageNavigationJournal.lastOpenedDocument, secondPageDestination,
+    "the second sibling page becomes the final active navigation destination");
+
   // The page style hook is installed only for MEJ subsheets.
   const pageHook = (env.hooks.get("renderJournalPageSheet") ?? [])[0];
   assert.equal(typeof pageHook, "function");

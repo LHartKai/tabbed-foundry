@@ -14,6 +14,7 @@ function isRegisteredNativeApplication(app) {
 }
 const ROUTER_BUILD = "2026-12-13-inline-application-view-native-render-v4";
 const MEJ_PENDING_NAVIGATION = Symbol.for("tabbed-foundry.mej-pending-navigation");
+const MEJ_STANDALONE_PAGE_EDITOR = Symbol.for("tabbed-foundry.mej-standalone-page-editor");
 let lastRoutingDecision = null;
 
 const { ApplicationV2, DialogV2 } = foundry.applications.api;
@@ -1091,7 +1092,10 @@ async function routeApplication(app, targetHost, options, originContext, nativeR
   // native-window shortcut. A Journal sheet can already be rendered without
   // being embedded in MEJ's DOM; MEJ must still get the opportunity to switch
   // its own active entry instead of letting that sheet escape to Foundry.
-  const internalNavigation = findInternalNavigationOwner(app, originContext);
+  const isStandaloneMEJPageEditor = app?.[MEJ_STANDALONE_PAGE_EDITOR] === true;
+  const internalNavigation = isStandaloneMEJPageEditor
+    ? null
+    : findInternalNavigationOwner(app, originContext);
 
   // Existing overlay singletons (especially Foundry's FilePicker) are often
   // already rendered in the primary workspace when an action inside Tabbed

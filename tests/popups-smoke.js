@@ -710,13 +710,14 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
     "semantic configuration windows do not create Tabbed tabs");
   assert.equal(calendarSettings.element.classList.contains("tabbed-foundry-popup"), true);
 
-  // A standalone JournalEntryPage sheet is an editor window rather than a
-  // document-navigation tab. MEJ's inline and owned page views remain excluded.
+  // The MEJ edit action explicitly marks a standalone JournalEntryPage
+  // editor. Generic page sheets remain eligible for normal MEJ navigation.
   firstDocument.dispatch("click", journalTarget, [journalTarget, journalDirectory.element]);
   class JournalEntryPageEditor extends DocumentSheetV2 {}
   const pageEditor = new JournalEntryPageEditor();
   pageEditor.id = "journal-entry-page-editor";
   pageEditor.document = { documentName: "JournalEntryPage" };
+  pageEditor[Symbol.for("tabbed-foundry.mej-standalone-page-editor")] = true;
   pageEditor.element = makeElement(doc);
   const pageEditorResult = await renderRegistration.fn.call(pageEditor, nativeRender, { force: true });
   assert.equal(pageEditorResult, pageEditor);

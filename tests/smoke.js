@@ -577,13 +577,28 @@ async function boot({ libWrapperActive = true, registerThrows = false, role = 4 
   const combatTracker = new env.CombatTracker({ id: "combat" });
   await combatRefreshHost.adopt(combatTracker);
   combatTracker.active = false;
+
+  // The native sidebar keeps its own CombatTracker instance registered even
+  // when the tab has never been opened. Document changes must refresh it and
+  // the Tabbed-managed instance without activating the native sidebar tab.
+  const inactiveNativeCombatTracker = new env.CombatTracker({ id: "native-combat" });
+  inactiveNativeCombatTracker.active = false;
+  inactiveNativeCombatTracker.rendered = false;
+  env.context.ui.sidebar = { tabs: { combat: inactiveNativeCombatTracker } };
+
   for (const callback of env.hooks.get("updateCombat") ?? []) callback({ id: "combat-document" });
   for (const callback of env.hooks.get("updateCombatant") ?? []) callback({ id: "combatant-document" });
   await new Promise(resolve => setTimeout(resolve, 10));
   assert.equal(combatTracker.renderCalls, 1,
-    "combat and combatant changes are coalesced into one render even while the native tab is inactive");
+    "combat and combatant changes are coalesced into one render for the Tabbed tracker");
   assert.equal(combatTracker.lastRefreshOptions.force, true,
     "the Tabbed refresh explicitly bypasses the inactive-tab update path");
+  assert.equal(inactiveNativeCombatTracker.renderCalls, 1,
+    "the registered native tracker is refreshed even before its tab is opened or rendered");
+  assert.equal(inactiveNativeCombatTracker.lastRefreshOptions.force, true,
+    "the native tracker is refreshed without activating its sidebar tab");
+  assert.equal(inactiveNativeCombatTracker.active, false,
+    "background refresh does not select the native Combat Tracker tab");
   await combatRefreshHost.close();
 
   const enumeratedApp = new env.ApplicationV2();

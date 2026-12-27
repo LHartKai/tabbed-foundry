@@ -810,6 +810,7 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
   class JournalEntrySheet extends DocumentSheetV2 {}
   const journalSheet = new JournalEntrySheet();
   journalSheet.id = "journal-entry-sheet";
+  journalSheet.document = { documentName: "JournalEntry", id: "journal-entry-sheet-document" };
   journalSheet.element = makeElement(doc);
   const journalResult = await renderRegistration.fn.call(journalSheet, nativeRender, { force: true });
   assert.equal(journalResult, journalSheet);

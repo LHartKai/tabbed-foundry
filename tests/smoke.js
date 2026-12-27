@@ -1391,6 +1391,36 @@ async function boot({ libWrapperActive = true, registerThrows = false, role = 4 
   assert.equal(popupOwnershipClearCalls, 1,
     "a detached popup releases its stale application-owner context");
 
+  // Detaching the final tab should also close its now-empty Tabbed host. The
+  // close is deferred until after Foundry has broken the child-parent link.
+  const lastTabDetachHost = vm.runInNewContext(
+    "new TabbedFoundryHost({}, { persistLayout: false })",
+    env.context
+  );
+  lastTabDetachHost.rendered = true;
+  const lastTabDetach = new env.ApplicationV2({ id: "last-tab-detach" });
+  lastTabDetach.parent = lastTabDetachHost;
+  lastTabDetachHost.children.set(lastTabDetach.id, lastTabDetach);
+  lastTabDetachHost._tabbedApps.set(lastTabDetach.id, lastTabDetach);
+  const lastTabPane = lastTabDetachHost._firstPane();
+  lastTabPane.tabs.push(lastTabDetach.id);
+  lastTabPane.activeId = lastTabDetach.id;
+  const lastTabDetachResult = await detachWrapper.fn.call(
+    lastTabDetach,
+    async () => {
+      lastTabDetachHost.children.delete(lastTabDetach.id);
+      lastTabDetach.parent = null;
+      return "native-detach";
+    },
+    {}
+  );
+  assert.equal(lastTabDetachResult, "native-detach");
+  assert.equal(lastTabDetachHost._tabbedApps.size, 0,
+    "the detached application is removed from the host layout");
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(lastTabDetachHost.rendered, false,
+    "the empty Tabbed host closes after the final tab has detached");
+
   // A failed native detach must not pass an overlay through the tab decorator,
   // which would hide it because floating popups have no pane in _layoutTree.
   const failedFloatingPopup = new env.ApplicationV2({ id: "failed-floating-popup-detach" });

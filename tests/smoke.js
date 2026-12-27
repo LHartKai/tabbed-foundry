@@ -112,6 +112,19 @@ async function boot({ libWrapperActive = true, registerThrows = false, role = 4 
       this.active = true;
     }
   }
+  class CombatTracker extends AbstractSidebarTab {
+    constructor(options = {}) {
+      super(options);
+      this.tabName = "combat";
+      this.renderCalls = 0;
+    }
+    async render(options = {}) {
+      this.renderCalls += 1;
+      this.lastRefreshOptions = options;
+      this.rendered = true;
+      return this;
+    }
+  }
   class PlaceableTab extends ApplicationV2 {}
   class TokenTab extends PlaceableTab {}
   class RegionTab extends PlaceableTab {}
@@ -142,7 +155,7 @@ async function boot({ libWrapperActive = true, registerThrows = false, role = 4 
         },
         sidebar: {
           AbstractSidebarTab,
-          tabs: { PlaceableTab, TokenTab, RegionTab }
+          tabs: { AbstractSidebarTab, CombatTracker, PlaceableTab, TokenTab, RegionTab }
         }
       }
     },
@@ -206,6 +219,7 @@ async function boot({ libWrapperActive = true, registerThrows = false, role = 4 
     context,
     ApplicationV2,
     AbstractSidebarTab,
+    CombatTracker,
     PlaceableTab,
     TokenTab,
     RegionTab,
@@ -539,6 +553,38 @@ async function boot({ libWrapperActive = true, registerThrows = false, role = 4 
   assert.equal(nativeSidebarDirectory.activateCalls, 3,
     "an already-selected Tabbed tab resynchronizes a native sidebar tab that became inactive");
   await sidebarActivationHost.close();
+
+  // CombatTracker normally refreshes from lifecycle listeners tied to its
+  // native sidebar activation. Tabbed must refresh its hosted instance even
+  // after the native sidebar has deactivated it.
+  const combatRefreshHost = vm.runInNewContext(
+    "new TabbedFoundryHost({}, { persistLayout: false })",
+    env.context
+  );
+  combatRefreshHost.rendered = true;
+  combatRefreshHost.ensureDetachedWindow = async () => {};
+  combatRefreshHost.renderChild = async function (app) {
+    if (app.parent?.children?.get(app.id) === app) app.parent.children.delete(app.id);
+    this.children.set(app.id, app);
+    app.parent = this;
+    app.rendered = true;
+    return app;
+  };
+  combatRefreshHost._scheduleLayout = () => {};
+  combatRefreshHost.persistLayout = () => Promise.resolve();
+  combatRefreshHost.bringToFront = () => {};
+
+  const combatTracker = new env.CombatTracker({ id: "combat" });
+  await combatRefreshHost.adopt(combatTracker);
+  combatTracker.active = false;
+  for (const callback of env.hooks.get("updateCombat") ?? []) callback({ id: "combat-document" });
+  for (const callback of env.hooks.get("updateCombatant") ?? []) callback({ id: "combatant-document" });
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(combatTracker.renderCalls, 1,
+    "combat and combatant changes are coalesced into one render even while the native tab is inactive");
+  assert.equal(combatTracker.lastRefreshOptions.force, true,
+    "the Tabbed refresh explicitly bypasses the inactive-tab update path");
+  await combatRefreshHost.close();
 
   const enumeratedApp = new env.ApplicationV2();
   assert.ok(

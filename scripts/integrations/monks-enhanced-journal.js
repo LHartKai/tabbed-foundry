@@ -212,24 +212,41 @@ function patchRemoveDuplicateTabsForInstance(instance) {
   return instance.removeDuplicateTabs === patched;
 }
 
-function getMEJNavigationKeys(document) {
-  const keys = new Set();
-  const documentType = document?.documentName ??
+function getMEJDocumentType(document) {
+  return document?.documentName ??
     document?.constructor?.metadata?.name ??
     document?.constructor?.name ??
     "Document";
+}
+
+function getMEJNavigationKeys(document) {
+  const keys = new Set();
+  const documentType = getMEJDocumentType(document);
   const parentIdentity = document?.parent?.uuid ??
     document?.parent?.id ??
     "root";
 
-  // A JournalEntryPage is a distinct destination from its parent JournalEntry
-  // and from sibling pages in that same entry. Include the parent only as part
-  // of the page-ID namespace; never use the shared parent ID as a coalescing
-  // key by itself, or a second page request would be silently discarded.
+  // Exact keys identify one destination. The parent is part of the ID
+  // namespace only; sibling JournalEntryPages must never share a key.
   if (document?.uuid) keys.add(documentType + ":uuid:" + String(document.uuid));
   if (document?.id) {
     keys.add(documentType + ":id:" + String(parentIdentity) + ":" + String(document.id));
   }
+  return [...keys];
+}
+
+function getMEJParentNavigationKeys(document) {
+  if (getMEJDocumentType(document) !== "JournalEntryPage") return [];
+  const parent = document?.parent;
+  if (!parent) return [];
+
+  // Preserve the old hand-off behavior where a JournalEntryPage render can
+  // await an in-flight open() of its parent JournalEntry. These are lookup-only
+  // aliases: they are never stored for a page request, so sibling pages remain
+  // distinct and cannot accidentally coalesce with one another.
+  const keys = new Set();
+  if (parent.uuid) keys.add("JournalEntry:uuid:" + String(parent.uuid));
+  if (parent.id) keys.add("JournalEntry:id:root:" + String(parent.id));
   return [...keys];
 }
 
@@ -244,7 +261,11 @@ function patchEnhancedJournalOpen(instance) {
   let navigationQueue = Promise.resolve();
   const pendingByDocument = new Map();
   const getPendingNavigation = document => {
-    for (const key of getMEJNavigationKeys(document)) {
+    const keys = [
+      ...getMEJNavigationKeys(document),
+      ...getMEJParentNavigationKeys(document)
+    ];
+    for (const key of keys) {
       const pending = pendingByDocument.get(key);
       if (pending) return pending;
     }

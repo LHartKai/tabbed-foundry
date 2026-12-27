@@ -519,17 +519,24 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
   assert.equal(staticConfirmation.id, "dialogv2-static-confirm");
   assert.equal(staticConfirmation.parent, host, "DialogV2.confirm() routes through the same ownership manager");
 
-  // A new modal opened from another managed application (including a previous
-  // pop-up) is also captured by the same global document listener.
+  // A modal created as a child of a Tabbed application must be reparented
+  // directly to the host overlay layer, not left inside the tab's stacking
+  // context where it can appear behind the pane tabs.
   const nestedTarget = {};
   confirmation.element = makeElement(doc, [nestedTarget]);
   firstDocument.dispatch("click", nestedTarget, [nestedTarget, confirmation.element]);
   const nestedDialog = new DialogV2();
   nestedDialog.id = "nested-dialog";
   nestedDialog.element = makeElement(doc);
+  confirmation.children = new Map([[nestedDialog.id, nestedDialog]]);
+  nestedDialog.parent = confirmation;
   const nestedResult = await renderRegistration.fn.call(nestedDialog, nativeRender, {});
   assert.equal(nestedResult, nestedDialog);
-  assert.equal(nestedDialog.parent, host, "a pop-up opened from an already-managed pop-up remains in the same host");
+  assert.equal(nestedDialog.parent, host, "a nested popup is moved directly to the host overlay layer");
+  assert.equal(host.children.get(nestedDialog.id), nestedDialog,
+    "the host owns nested popups independently of the source tab");
+  assert.equal(confirmation.children.has(nestedDialog.id), false,
+    "the source application no longer retains the nested popup child");
 
   // Foundry can render a fixed ContextMenu outside the application element.
   // Its menu item must retain the owner of the original folder right-click.
@@ -681,6 +688,43 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
     assert.equal(folderConfig.element.classList.contains("tabbed-foundry-popup"), true,
       label + " receives popup styling");
   }
+
+  // Third-party utility windows that identify themselves as configuration
+  // applications should be overlays even when they are not DialogV2 instances
+  // and are not in the built-in allowlist.
+  firstDocument.dispatch("click", journalTarget, [journalTarget, journalDirectory.element]);
+  class CalendarSettingsConfiguration extends ApplicationV2 {}
+  const calendarSettings = new CalendarSettingsConfiguration();
+  calendarSettings.id = "calendar-settings-configuration";
+  calendarSettings.element = makeElement(doc);
+  const calendarSettingsResult = await renderRegistration.fn.call(
+    calendarSettings,
+    nativeRender,
+    { force: true }
+  );
+  assert.equal(calendarSettingsResult, calendarSettings);
+  assert.equal(calendarSettings.parent, host);
+  assert.equal(host.children.get(calendarSettings.id), calendarSettings,
+    "semantic configuration windows are attached to the floating overlay layer");
+  assert.equal(host._tabbedApps.has(calendarSettings.id), false,
+    "semantic configuration windows do not create Tabbed tabs");
+  assert.equal(calendarSettings.element.classList.contains("tabbed-foundry-popup"), true);
+
+  // A standalone JournalEntryPage sheet is an editor window rather than a
+  // document-navigation tab. MEJ's inline and owned page views remain excluded.
+  firstDocument.dispatch("click", journalTarget, [journalTarget, journalDirectory.element]);
+  class JournalEntryPageEditor extends DocumentSheetV2 {}
+  const pageEditor = new JournalEntryPageEditor();
+  pageEditor.id = "journal-entry-page-editor";
+  pageEditor.document = { documentName: "JournalEntryPage" };
+  pageEditor.element = makeElement(doc);
+  const pageEditorResult = await renderRegistration.fn.call(pageEditor, nativeRender, { force: true });
+  assert.equal(pageEditorResult, pageEditor);
+  assert.equal(pageEditor.parent, host);
+  assert.equal(host.children.get(pageEditor.id), pageEditor);
+  assert.equal(host._tabbedApps.has(pageEditor.id), false,
+    "standalone JournalEntryPage editors are overlays, not Tabbed tabs");
+  assert.equal(pageEditor.element.classList.contains("tabbed-foundry-popup"), true);
 
   // Document sheets are new tabs, not floating overlays.
   firstDocument.dispatch("click", journalTarget, [journalTarget, journalDirectory.element]);

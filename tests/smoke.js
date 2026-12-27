@@ -583,6 +583,12 @@ async function boot({ libWrapperActive = true, registerThrows = false, role = 4 
   combatTracker.active = false;
   assert.ok(env.context.game.combats.apps.includes(combatTracker),
     "a Tabbed-hosted CombatTracker remains registered with Foundry's Combat collection");
+  const trackerDiagnostics = env.context.getCombatTrackerDiagnostics();
+  const hostedTrackerDiagnostics = trackerDiagnostics.trackers.find(item => item.id === combatTracker.id);
+  assert.equal(hostedTrackerDiagnostics.registeredInCombatCollection, true,
+    "CombatTracker diagnostics report the native collection subscription");
+  assert.equal(hostedTrackerDiagnostics.parentId, combatRefreshHost.id,
+    "CombatTracker diagnostics identify the Tabbed host that owns the tracker");
 
   const visibleCombat = {
     documentName: "Combat",

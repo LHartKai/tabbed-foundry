@@ -937,6 +937,36 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
   assert.equal(host._tabbedApps.has(newlyCreatedEntrySheet.id), false,
     "a JournalEntry created from MEJ does not become a new Tabbed tab");
 
+  // An explicit MEJ page-edit action creates a standalone JournalEntryPage
+  // sheet. Do not route this editor through the MEJ parent navigation method.
+  const standalonePageDocument = {
+    documentName: "JournalEntryPage",
+    id: "standalone-mej-page-editor",
+    uuid: "JournalEntry.newly-created-entry.JournalEntryPage.standalone-mej-page-editor",
+    parent: newlyCreatedEntry
+  };
+  class StandaloneMEJPageEditor extends ApplicationV2 {}
+  const standaloneMEJPageEditor = new StandaloneMEJPageEditor();
+  standaloneMEJPageEditor.id = "standalone-mej-page-editor-app";
+  standaloneMEJPageEditor.document = standalonePageDocument;
+  standaloneMEJPageEditor.element = makeElement(doc);
+  Object.defineProperty(
+    standaloneMEJPageEditor,
+    Symbol.for("tabbed-foundry.mej-standalone-page-editor"),
+    { value: true }
+  );
+  const navigationCountBeforePageEdit = enhancedJournal.openedDocuments.length;
+  const standalonePageEditResult = await renderRegistration.fn.call(
+    standaloneMEJPageEditor,
+    nativeRender,
+    { force: true }
+  );
+  assert.equal(standalonePageEditResult, standaloneMEJPageEditor,
+    "an explicitly marked MEJ page editor is adopted as a normal Tabbed application");
+  assert.equal(standaloneMEJPageEditor.parent, host);
+  assert.equal(enhancedJournal.openedDocuments.length, navigationCountBeforePageEdit,
+    "an explicit page edit is not swallowed by EnhancedJournal.open()");
+
   // Reproduce MEJ 14.02's create-entry flow: the initial click is in MEJ,
   // the native directory opens a modal create dialog, and the final Journal
   // sheet is rendered after clicking the dialog. The origin must survive both

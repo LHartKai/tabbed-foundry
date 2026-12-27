@@ -328,6 +328,82 @@ function isNativeSidebarTabApplication(app) {
   return typeof AbstractSidebarTab === "function" && app instanceof AbstractSidebarTab;
 }
 
+const COMBAT_TRACKER_REFRESH_HOOKS = [
+  "createCombat",
+  "updateCombat",
+  "deleteCombat",
+  "createCombatant",
+  "updateCombatant",
+  "deleteCombatant",
+  "combatRound",
+  "combatStart",
+  "combatTurn",
+  "combatTurnChange",
+  "updateActor",
+  "updateToken",
+  "createActiveEffect",
+  "updateActiveEffect",
+  "deleteActiveEffect",
+  "canvasReady"
+];
+
+const pendingCombatTrackerRefreshes = new WeakSet();
+
+function isCombatTrackerApplication(app) {
+  const CombatTracker = foundry.applications.sidebar?.tabs?.CombatTracker;
+  if (typeof CombatTracker === "function") {
+    try {
+      if (app instanceof CombatTracker) return true;
+    } catch (_error) {
+      // Fall through to the stable tab identity for non-standard wrappers.
+    }
+  }
+  return app?.constructor?.name === "CombatTracker" && app?.tabName === "combat";
+}
+
+function scheduleCombatTrackerRefresh(app) {
+  if (
+    !app ||
+    pendingCombatTrackerRefreshes.has(app) ||
+    app._closed === true ||
+    app.rendered === false ||
+    typeof app.render !== "function"
+  ) return false;
+
+  pendingCombatTrackerRefreshes.add(app);
+  const refresh = () => {
+    pendingCombatTrackerRefreshes.delete(app);
+    if (app._closed === true || app.rendered === false) return;
+    Promise.resolve(app.render({ force: true })).catch(error => {
+      console.warn(
+        "[" + MODULE_ID + "] Não foi possível atualizar o Combat Tracker dentro do Tabbed.",
+        { application: app.id, error }
+      );
+    });
+  };
+
+  const view = app.element?.ownerDocument?.defaultView;
+  if (typeof view?.requestAnimationFrame === "function") {
+    view.requestAnimationFrame(refresh);
+  } else {
+    setTimeout(refresh, 0);
+  }
+  return true;
+}
+
+function refreshTabbedCombatTrackers() {
+  let scheduled = 0;
+  for (const instance of tabbedHosts) {
+    if (!instance?.rendered) continue;
+    for (const app of instance._tabbedApps?.values?.() ?? []) {
+      if (isCombatTrackerApplication(app) && scheduleCombatTrackerRefresh(app)) {
+        scheduled += 1;
+      }
+    }
+  }
+  return scheduled;
+}
+
 function isNativeFoundryUIApplication(app) {
   if (!(app instanceof ApplicationV2)) return false;
   const sidebar = ui?.sidebar;
@@ -3806,6 +3882,15 @@ Hooks.once("setup", () => {
   game[Symbol.for("tabbed-foundry.get-detach-diagnostics")] = getDetachDiagnostics;
   installDetachInterceptor();
   installAttachInterceptor();
+
+  // Core sidebar tabs can stop listening to document updates while another
+  // native sidebar tab is selected. A CombatTracker hosted by Tabbed must not
+  // depend on the original sidebar being open, so refresh it from the same
+  // document lifecycle hooks regardless of its native active state.
+  for (const hookName of COMBAT_TRACKER_REFRESH_HOOKS) {
+    Hooks.on(hookName, () => refreshTabbedCombatTrackers());
+  }
+
   Hooks.on("renderApplicationV2", (app) => {
     installExternalApplicationDrag(app);
     const activeHost = host;

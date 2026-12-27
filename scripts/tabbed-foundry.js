@@ -3898,6 +3898,12 @@ function installDetachInterceptor() {
               // window. Closing the host here can race Foundry's window transfer
               // and cascade a close into the just-detached application.
               rememberTabbedDetach(this);
+              // Floating popups live in host.children rather than _tabbedApps,
+              // so release() intentionally does not own their cleanup. Once
+              // Foundry has detached one successfully, remove its Tabbed-only
+              // presentation and clear the router's stale ownership context.
+              this.element?.classList?.remove?.("tabbed-foundry-popup");
+              game[Symbol.for("tabbed-foundry.set-application-owner")]?.(this, null);
               parent.release(this.id, { restorePosition: false, closeWhenEmpty: false });
               installExternalApplicationDrag(this);
               return result;

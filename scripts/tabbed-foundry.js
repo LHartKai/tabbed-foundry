@@ -1727,6 +1727,7 @@ class TabbedFoundryHost extends HandlebarsApplication {
       ) replacementPreviousParent.children.delete(appId);
 
       game[Symbol.for("tabbed-foundry.set-application-owner")]?.(app, this);
+      if (isCombatTrackerApplication(app)) ensureCombatTrackerCollectionSubscription(app);
       if (!this._findPaneForApp(appId)) this._insertIntoActivePane(appId);
       this._decorateChild(app);
       this._applyOptionalIntegrations(app);

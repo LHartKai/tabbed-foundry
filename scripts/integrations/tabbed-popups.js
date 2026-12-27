@@ -1324,7 +1324,9 @@ function installApplicationCapture() {
         // ApplicationV2.renderChild() re-enters this wrapper for the child.
         // That inner render is the operation the outer routing promise is
         // waiting for, so it must reach Foundry's renderer directly.
-        if (hostChildRenderInProgress.has(this)) return wrapped(options, legacyOptions);
+        if (hostChildRenderInProgress.has(this) && findHostInParentChain(this)) {
+          return wrapped(options, legacyOptions);
+        }
         if (isTabbedHost(this)) return wrapped(options, legacyOptions);
         if (isRegisteredNativeApplication(this) || getTabbedPresentation(this) === "native") {
           lastRoutingDecision = {

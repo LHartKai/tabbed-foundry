@@ -508,6 +508,63 @@ async function boot({
   assert.equal(pageNavigationJournal.lastOpenedDocument, secondPageDestination,
     "the second sibling page becomes the final active navigation destination");
 
+  // Repeated opens of the exact same page still coalesce, even though its
+  // parent aliases are no longer stored by page requests.
+  const duplicatePageJournal = new EnhancedJournal();
+  let finishDuplicatePageNavigation;
+  let duplicatePageOpenCount = 0;
+  duplicatePageJournal.open = function (page) {
+    duplicatePageOpenCount += 1;
+    return new Promise(resolve => {
+      finishDuplicatePageNavigation = () => {
+        this.lastOpenedDocument = page;
+        resolve(true);
+      };
+    });
+  };
+  assert.equal(state.applyNavigationPromise(duplicatePageJournal), true);
+  const firstDuplicatePage = duplicatePageJournal.open(firstPageDestination);
+  await Promise.resolve();
+  const secondDuplicatePage = duplicatePageJournal.open(firstPageDestination);
+  assert.equal(secondDuplicatePage, firstDuplicatePage,
+    "the same JournalEntryPage request shares its existing pending Promise");
+  assert.equal(duplicatePageOpenCount, 1,
+    "the exact same JournalEntryPage is only opened once while pending");
+  finishDuplicatePageNavigation();
+  await secondDuplicatePage;
+
+  // A page render that follows the opening of its parent JournalEntry should
+  // still be able to await that parent navigation. This alias is lookup-only:
+  // it must not make two different page requests collide with each other.
+  const parentHandoffJournal = new EnhancedJournal();
+  let finishParentHandoff;
+  const parentHandoffOrder = [];
+  parentHandoffJournal.open = function (document) {
+    parentHandoffOrder.push(document.id);
+    if (document === sharedJournalParent) {
+      return new Promise(resolve => {
+        finishParentHandoff = () => {
+          this.lastOpenedDocument = document;
+          resolve(true);
+        };
+      });
+    }
+    this.lastOpenedDocument = document;
+    return Promise.resolve(true);
+  };
+  assert.equal(state.applyNavigationPromise(parentHandoffJournal), true);
+  const parentNavigation = parentHandoffJournal.open(sharedJournalParent);
+  await Promise.resolve();
+  const pageDuringParentNavigation = parentHandoffJournal.open(firstPageDestination);
+  assert.equal(pageDuringParentNavigation, parentNavigation,
+    "a JournalEntryPage render reuses the pending open() of its parent JournalEntry");
+  assert.equal(parentHandoffJournal[Symbol.for("tabbed-foundry.mej-pending-navigation")](firstPageDestination), parentNavigation,
+    "the pending-navigation lookup retains the parent-to-page handoff");
+  finishParentHandoff();
+  await pageDuringParentNavigation;
+  assert.deepEqual(parentHandoffOrder, ["shared-parent"],
+    "the parent-to-page handoff does not start a redundant second navigation");
+
   // The page style hook is installed only for MEJ subsheets.
   const pageHook = (env.hooks.get("renderJournalPageSheet") ?? [])[0];
   assert.equal(typeof pageHook, "function");

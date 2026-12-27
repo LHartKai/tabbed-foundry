@@ -1277,7 +1277,16 @@ async function routeApplication(app, targetHost, options, originContext, nativeR
           return app;
         });
       } else {
-        await targetHost.adopt(app, options);
+        // Normal Document-backed tabs also enter ApplicationV2.render() again
+        // through the host's renderChild() call inside adopt(). Keep the same
+        // re-entry guard used for overlays, or the nested render can await the
+        // outer pendingRoutes Promise that is waiting for adopt() to finish.
+        hostChildRenderInProgress.add(app);
+        try {
+          await targetHost.adopt(app, options);
+        } finally {
+          hostChildRenderInProgress.delete(app);
+        }
         rememberOwnedApplication(app, targetHost, originContext);
       }
       return app;

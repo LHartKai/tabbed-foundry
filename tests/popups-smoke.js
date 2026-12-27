@@ -963,8 +963,14 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
     { force: true }
   );
   assert.equal(standalonePageEditResult, standaloneMEJPageEditor,
-    "an explicitly marked MEJ page editor is adopted as a normal Tabbed application");
+    "an explicitly marked MEJ page editor is rendered as a floating Tabbed popup");
   assert.equal(standaloneMEJPageEditor.parent, host);
+  assert.equal(host.children.get(standaloneMEJPageEditor.id), standaloneMEJPageEditor,
+    "the standalone editor belongs to the host's floating child layer");
+  assert.equal(host._tabbedApps.has(standaloneMEJPageEditor.id), false,
+    "the standalone editor is not inserted into the pane tab collection");
+  assert.equal(standaloneMEJPageEditor.element.classList.contains("tabbed-foundry-popup"), true,
+    "the standalone editor receives the popup stacking class above the pane tabs");
   assert.equal(enhancedJournal.openedDocuments.length, navigationCountBeforePageEdit,
     "an explicit page edit is not swallowed by EnhancedJournal.open()");
 

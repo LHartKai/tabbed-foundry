@@ -113,6 +113,14 @@ async function boot({ libWrapperActive = true, registerThrows = false, role = 4 
     }
   }
   class CombatTracker extends AbstractSidebarTab {
+    static RENDER_STATES = {
+      CLOSING: -2,
+      CLOSED: -1,
+      ERROR: -3,
+      NONE: 0,
+      RENDERING: 1,
+      RENDERED: 2
+    };
     constructor(options = {}) {
       super(options);
       this.tabName = "combat";
@@ -122,6 +130,8 @@ async function boot({ libWrapperActive = true, registerThrows = false, role = 4 
       this.renderCalls += 1;
       this.lastRefreshOptions = options;
       this.rendered = true;
+      this.state = CombatTracker.RENDER_STATES.RENDERED;
+      for (const callback of [...(this._eventListeners.get("render") ?? [])]) callback();
       return this;
     }
   }
@@ -690,6 +700,23 @@ async function boot({ libWrapperActive = true, registerThrows = false, role = 4 
   await new Promise(resolve => setTimeout(resolve, 20));
   assert.equal(combatTracker.renderCalls, renderCountBeforeRace + 2,
     "an update arriving during render schedules one trailing render instead of being lost");
+
+  // The collection's native auto-refresh can already be rendering the tracker
+  // when our hook fires. Wait for its render event before issuing the trailing
+  // pass rather than racing a second ApplicationV2.render() call.
+  const renderCountBeforeExternal = combatTracker.renderCalls;
+  combatTracker.state = env.CombatTracker.RENDER_STATES.RENDERING;
+  for (const callback of env.hooks.get("updateCombat") ?? []) {
+    callback({ id: "combat-document", documentName: "Combat" });
+  }
+  await new Promise(resolve => setTimeout(resolve, 5));
+  assert.equal(combatTracker.renderCalls, renderCountBeforeExternal,
+    "a tracker already rendering through Foundry's native collection path is not rendered concurrently");
+  combatTracker.state = env.CombatTracker.RENDER_STATES.RENDERED;
+  for (const callback of [...(combatTracker._eventListeners.get("render") ?? [])]) callback();
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(combatTracker.renderCalls, renderCountBeforeExternal + 1,
+    "the hook performs one trailing refresh after the native render completes");
 
   await combatRefreshHost.close();
   assert.equal(env.context.game.combats.apps.includes(combatTracker), false,

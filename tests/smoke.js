@@ -574,9 +574,15 @@ async function boot({ libWrapperActive = true, registerThrows = false, role = 4 
   combatRefreshHost.persistLayout = () => Promise.resolve();
   combatRefreshHost.bringToFront = () => {};
 
+  // Foundry's WorldCollection.apps is its native automatic-update registry.
+  // A tracker hosted by Tabbed must remain subscribed even when the core
+  // sidebar deactivates the tab.
+  env.context.game.combats = { apps: [], viewed: null };
   const combatTracker = new env.CombatTracker({ id: "combat" });
   await combatRefreshHost.adopt(combatTracker);
   combatTracker.active = false;
+  assert.ok(env.context.game.combats.apps.includes(combatTracker),
+    "a Tabbed-hosted CombatTracker remains registered with Foundry's Combat collection");
 
   const visibleCombat = {
     documentName: "Combat",
@@ -585,6 +591,7 @@ async function boot({ libWrapperActive = true, registerThrows = false, role = 4 
   };
   combatTracker.combats = [visibleCombat];
   combatTracker.viewed = visibleCombat;
+  env.context.game.combats.viewed = visibleCombat;
 
   // The native sidebar keeps its own CombatTracker instance registered even
   // when the tab has never been opened. Document changes must refresh it and
@@ -645,7 +652,40 @@ async function boot({ libWrapperActive = true, registerThrows = false, role = 4 
     "the post-database combatTurnChange hook refreshes after the new turn state is committed");
   assert.equal(inactiveNativeCombatTracker.active, false,
     "post-database refresh does not activate the native sidebar tab");
+
+  // A second document update arriving while the first render is still pending
+  // must not be discarded. This reproduces the lost-refresh race that leaves
+  // the tracker stale until the native sidebar is opened again.
+  let releaseBlockedRender;
+  let notifyBlockedRenderStarted;
+  const blockedRenderGate = new Promise(resolve => { releaseBlockedRender = resolve; });
+  const blockedRenderStarted = new Promise(resolve => { notifyBlockedRenderStarted = resolve; });
+  const originalCombatRender = combatTracker.render.bind(combatTracker);
+  let blockNextCombatRender = true;
+  combatTracker.render = async function (options = {}) {
+    if (blockNextCombatRender) {
+      blockNextCombatRender = false;
+      notifyBlockedRenderStarted();
+      await blockedRenderGate;
+    }
+    return originalCombatRender(options);
+  };
+  const renderCountBeforeRace = combatTracker.renderCalls;
+  for (const callback of env.hooks.get("updateCombat") ?? []) {
+    callback({ id: "combat-document", documentName: "Combat" });
+  }
+  await blockedRenderStarted;
+  for (const callback of env.hooks.get("updateCombatant") ?? []) {
+    callback({ id: "combatant-document", parent: visibleCombat });
+  }
+  releaseBlockedRender();
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(combatTracker.renderCalls, renderCountBeforeRace + 2,
+    "an update arriving during render schedules one trailing render instead of being lost");
+
   await combatRefreshHost.close();
+  assert.equal(env.context.game.combats.apps.includes(combatTracker), false,
+    "the Tabbed-owned collection subscription is removed when its tracker closes");
 
   const enumeratedApp = new env.ApplicationV2();
   assert.ok(

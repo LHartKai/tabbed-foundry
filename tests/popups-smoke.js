@@ -418,8 +418,17 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
   const plvSoundPanel = new PLVSoundControlPanel();
   plvSoundPanel.id = "plv-sound-control-panel";
   plvSoundPanel.element = makeElement(doc);
-  const plvSoundResult = await renderRegistration.fn.call(plvSoundPanel, nativeRender, { force: true });
+  // Foundry's renderChild() calls app.render() after assigning the parent.
+  // Route that nested render through the installed libWrapper callback too;
+  // otherwise this test would miss a self-await in the outer popup route.
+  const plvNativeRender = plvSoundPanel.render.bind(plvSoundPanel);
+  plvSoundPanel.render = function (options = {}) {
+    return renderRegistration.fn.call(this, plvNativeRender, options);
+  };
+  const plvSoundResult = await renderRegistration.fn.call(plvSoundPanel, plvNativeRender, { force: true });
   assert.equal(plvSoundResult, plvSoundPanel);
+  assert.equal(plvSoundPanel.nativeRenderCalls, 1,
+    "the renderChild re-entry reaches Foundry exactly once without awaiting its outer routing promise");
   assert.equal(plvSoundPanel.parent, host);
   assert.equal(host.children.get(plvSoundPanel.id), plvSoundPanel,
     "generic no-Document utilities from a Tabbed action use the floating host layer");

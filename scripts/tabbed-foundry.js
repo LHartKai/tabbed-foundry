@@ -641,6 +641,43 @@ function refreshTabbedCombatTrackers(hookName, document) {
   return scheduled;
 }
 
+function getCombatTrackerDiagnostics() {
+  const collection = game.combats;
+  const candidates = new Set(getOpenApplications());
+  for (const instance of tabbedHosts) {
+    for (const app of instance._tabbedApps?.values?.() ?? []) candidates.add(app);
+    for (const app of instance.children?.values?.() ?? []) candidates.add(app);
+  }
+
+  return {
+    viewedCombatUuid: collection?.viewed?.uuid ?? null,
+    activeCombatUuid: collection?.active?.uuid ?? null,
+    collectionApplicationCount: Array.isArray(collection?.apps) ? collection.apps.length : null,
+    trackers: [...candidates].filter(isCombatTrackerApplication).map(app => {
+      const subscription = combatTrackerCollectionSubscriptions.get(app);
+      const refresh = combatTrackerRefreshStates.get(app);
+      return {
+        id: app.id ?? null,
+        title: app.title ?? null,
+        rendered: app.rendered === true,
+        activeInNativeSidebar: app.active ?? null,
+        parentId: app.parent?.id ?? null,
+        localViewedCombatUuid: app.viewed?.uuid ?? null,
+        visibleCombatUuids: getCombatTrackerCombats(app)
+          .map(combat => combat?.uuid ?? combat?.id ?? null)
+          .filter(Boolean),
+        registeredInCombatCollection: Array.isArray(collection?.apps)
+          ? collection.apps.includes(app)
+          : false,
+        collectionSubscriptionAddedByTabbed: subscription?.addedByTabbed === true,
+        refreshScheduled: refresh?.scheduled === true,
+        refreshRunning: refresh?.rendering === true,
+        refreshPendingAfterCurrentRender: refresh?.dirty === true
+      };
+    })
+  };
+}
+
 function isNativeFoundryUIApplication(app) {
   if (!(app instanceof ApplicationV2)) return false;
   const sidebar = ui?.sidebar;
@@ -4075,6 +4112,7 @@ function createGMOnlyAPI() {
       interceptorInstalled: false,
       attachInterceptorInstalled: false
     }),
+    getCombatTrackerDiagnostics: () => ({ available: false, reason: "gm-only" }),
     closeHost: async () => false
   };
 }
@@ -4191,6 +4229,7 @@ Hooks.once("ready", async () => {
       return [...tabbedHosts];
     },
     getDetachDiagnostics,
+    getCombatTrackerDiagnostics,
     async closeHost() {
       if (host) await host.close();
     }

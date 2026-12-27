@@ -1315,6 +1315,39 @@ async function boot({ libWrapperActive = true, registerThrows = false, role = 4 
     "a detached popup no longer carries the Tabbed overlay stacking class");
   assert.equal(popupOwnershipClearCalls, 1,
     "a detached popup releases its stale application-owner context");
+
+  // A failed native detach must not pass an overlay through the tab decorator,
+  // which would hide it because floating popups have no pane in _layoutTree.
+  const failedFloatingPopup = new env.ApplicationV2({ id: "failed-floating-popup-detach" });
+  failedFloatingPopup.parent = floatingPopupHost;
+  floatingPopupHost.children.set(failedFloatingPopup.id, failedFloatingPopup);
+  const failedPopupClasses = new Set(["tabbed-foundry-popup"]);
+  failedFloatingPopup.element = {
+    hidden: false,
+    setAttribute(name, value) { this[name] = value; },
+    classList: {
+      add(name) { failedPopupClasses.add(name); },
+      remove(name) { failedPopupClasses.delete(name); },
+      contains(name) { return failedPopupClasses.has(name); }
+    }
+  };
+  await assert.rejects(
+    detachWrapper.fn.call(
+      failedFloatingPopup,
+      async () => { throw new Error("simulated native popup detach failure"); },
+      {}
+    ),
+    /simulated native popup detach failure/
+  );
+  assert.equal(failedFloatingPopup.parent, floatingPopupHost,
+    "a failed detach keeps the popup parent relationship intact");
+  assert.equal(failedFloatingPopup.element.hidden, false,
+    "a failed detach does not hide a floating popup as though it were a tab");
+  assert.equal(failedPopupClasses.has("tabbed-foundry-popup"), true,
+    "a failed detach preserves the popup's own presentation class");
+  assert.equal(failedPopupClasses.has("tabbed-foundry-child"), false,
+    "a failed detach does not apply tab-only styling to the popup");
+  floatingPopupHost.children.delete(failedFloatingPopup.id);
   await floatingPopupHost.close();
 
   // A missing/inactive libWrapper must fail closed: no wrapper and no prototype edit.

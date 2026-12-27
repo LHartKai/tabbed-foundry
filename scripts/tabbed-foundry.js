@@ -354,15 +354,15 @@ function isNativeSidebarTabApplication(app) {
 }
 
 const COMBAT_TRACKER_REFRESH_HOOKS = [
+  // Document lifecycle hooks run after the world collection has accepted the
+  // change. combatTurnChange is also post-database; combatTurn/combatRound/
+  // combatStart are pre-update intents and must not drive a render.
   "createCombat",
   "updateCombat",
   "deleteCombat",
   "createCombatant",
   "updateCombatant",
   "deleteCombatant",
-  "combatRound",
-  "combatStart",
-  "combatTurn",
   "combatTurnChange",
   "updateActor",
   "updateToken",
@@ -429,14 +429,112 @@ function scheduleCombatTrackerRefresh(app) {
   return true;
 }
 
-function refreshTabbedCombatTrackers() {
+function getCollectionDocuments(collection) {
+  if (!collection) return [];
+  if (Array.isArray(collection)) return collection;
+  if (Array.isArray(collection.contents)) return collection.contents;
+  try {
+    return typeof collection[Symbol.iterator] === "function" ? [...collection] : [];
+  } catch (_error) {
+    return [];
+  }
+}
+
+function getCombatTrackerCombats(app) {
+  const combats = [];
+  try {
+    combats.push(...getCollectionDocuments(app?.combats));
+  } catch (_error) {
+    // A non-standard tracker may not expose the core combats accessor.
+  }
+  if (app?.viewed && !combats.some(combat => combat?.id === app.viewed.id)) {
+    combats.push(app.viewed);
+  }
+  return combats;
+}
+
+function getActorForActiveEffect(effect) {
+  let current = effect?.parent ?? null;
+  const visited = new Set();
+  while (current && !visited.has(current)) {
+    if (
+      current.documentName === "Actor" ||
+      current.constructor?.metadata?.name === "Actor"
+    ) return current;
+    visited.add(current);
+    current = current.parent ?? null;
+  }
+  return null;
+}
+
+function isCombatTrackerAffectedByHook(app, hookName, document) {
+  if (
+    hookName === "createCombat" ||
+    hookName === "updateCombat" ||
+    hookName === "deleteCombat" ||
+    hookName === "canvasReady"
+  ) return true;
+
+  const combats = getCombatTrackerCombats(app);
+  if (
+    hookName === "combatTurnChange" ||
+    hookName === "createCombatant" ||
+    hookName === "updateCombatant" ||
+    hookName === "deleteCombatant"
+  ) {
+    const combatId = document?.id && document?.documentName === "Combat"
+      ? document.id
+      : document?.parent?.id ?? document?.combat?.id ?? document?.combatId;
+    if (!combatId) {
+      return combats.length === 0 ||
+        combats.some(combat => getCollectionDocuments(combat?.combatants)
+          .some(combatant => combatant?.id === document?.id));
+    }
+    return combats.some(combat => combat?.id === combatId);
+  }
+
+  let actorId = null;
+  let tokenId = null;
+  if (hookName === "updateActor") {
+    actorId = document?.id ?? null;
+  } else if (hookName === "updateToken") {
+    tokenId = document?.id ?? null;
+    actorId = document?.actor?.id ?? document?.actorId ?? null;
+  } else if (
+    hookName === "createActiveEffect" ||
+    hookName === "updateActiveEffect" ||
+    hookName === "deleteActiveEffect"
+  ) {
+    actorId = getActorForActiveEffect(document)?.id ?? null;
+  }
+
+  // Unknown document shapes use a conservative fallback rather than silently
+  // missing a visible update from a non-core or legacy system.
+  if (!actorId && !tokenId) return true;
+  return combats.some(combat =>
+    getCollectionDocuments(combat?.combatants).some(combatant =>
+      (actorId && (
+        combatant?.actorId === actorId ||
+        combatant?.actor?.id === actorId ||
+        combatant?.token?.actorId === actorId
+      )) ||
+      (tokenId && (
+        combatant?.tokenId === tokenId ||
+        combatant?.token?.id === tokenId
+      ))
+    )
+  );
+}
+
+function refreshTabbedCombatTrackers(hookName, document) {
   const activeHosts = [...tabbedHosts].filter(instance => instance?.rendered);
   if (!activeHosts.length) return 0;
 
   // Foundry keeps the native CombatTracker instance in ui.sidebar.tabs even
   // while that tab is inactive. ApplicationV2.instances() and the open-app
-  // registry also include Tabbed popouts. Refresh all known tracker instances
-  // so neither presentation depends on the native sidebar tab being opened.
+  // registry also include Tabbed popouts. Refresh both presentations without
+  // activating the native sidebar; document-specific hooks are filtered to
+  // combatants actually visible in each tracker's current scene/combat.
   const candidates = new Set(getOpenApplications());
   for (const instance of activeHosts) {
     for (const app of instance._tabbedApps?.values?.() ?? []) candidates.add(app);
@@ -445,7 +543,11 @@ function refreshTabbedCombatTrackers() {
 
   let scheduled = 0;
   for (const app of candidates) {
-    if (isCombatTrackerApplication(app) && scheduleCombatTrackerRefresh(app)) {
+    if (
+      isCombatTrackerApplication(app) &&
+      isCombatTrackerAffectedByHook(app, hookName, document) &&
+      scheduleCombatTrackerRefresh(app)
+    ) {
       scheduled += 1;
     }
   }
@@ -3918,7 +4020,7 @@ Hooks.once("setup", () => {
   // depend on the original sidebar being open, so refresh it from the same
   // document lifecycle hooks regardless of its native active state.
   for (const hookName of COMBAT_TRACKER_REFRESH_HOOKS) {
-    Hooks.on(hookName, () => refreshTabbedCombatTrackers());
+    Hooks.on(hookName, document => refreshTabbedCombatTrackers(hookName, document));
   }
 
   Hooks.on("renderApplicationV2", (app) => {

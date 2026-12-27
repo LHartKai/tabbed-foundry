@@ -842,8 +842,17 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
   journalSheet.id = "journal-entry-sheet";
   journalSheet.document = { documentName: "JournalEntry", id: "journal-entry-sheet-document" };
   journalSheet.element = makeElement(doc);
-  const journalResult = await renderRegistration.fn.call(journalSheet, nativeRender, { force: true });
+  // The normal tab adoption path also calls renderChild(), which re-enters
+  // ApplicationV2.render(). Route this nested render through the same wrapper
+  // to prove the outer pending route does not await itself.
+  const journalNativeRender = journalSheet.render.bind(journalSheet);
+  journalSheet.render = function (options = {}) {
+    return renderRegistration.fn.call(this, journalNativeRender, options);
+  };
+  const journalResult = await renderRegistration.fn.call(journalSheet, journalNativeRender, { force: true });
   assert.equal(journalResult, journalSheet);
+  assert.equal(journalSheet.nativeRenderCalls, 1,
+    "normal Document-backed tab adoption reaches Foundry's renderer exactly once");
   assert.equal(journalSheet.parent, host);
   assert.equal(host._tabbedApps.get(journalSheet.id), journalSheet, "a Journal sheet is registered in the Tabbed tab collection");
   assert.ok(host.adoptedApps.includes(journalSheet));

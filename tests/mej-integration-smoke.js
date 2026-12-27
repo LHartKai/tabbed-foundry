@@ -70,11 +70,14 @@ async function boot({
   let originalPageEditCalls = 0;
   JournalEntrySheet.DEFAULT_OPTIONS = {
     actions: {
-      editPage() {
+      editPage(_event, target) {
         originalPageEditCalls += 1;
+        const pageId = target.closest("[data-page-id]").dataset.pageId;
+        return this.entry.pages.get(pageId)?.sheet.render(true);
       },
       editObservedPage() {
         originalPageEditCalls += 1;
+        return this.entry.pages.get(this.pageId)?.sheet.render(true);
       }
     }
   };
@@ -83,8 +86,10 @@ async function boot({
     constructor(options) {
       this.document = options.document;
       this.options = options;
+      this.renderCalls = 0;
     }
     render(options) {
+      this.renderCalls += 1;
       this.renderOptions = options;
       return Promise.resolve({ editor: this, options });
     }
@@ -298,16 +303,18 @@ async function boot({
     uuid: "JournalEntry.parent.JournalEntryPage.edit-page",
     isOwner: true,
     _getSheetClass: () => env.StandaloneJournalPageSheet,
-    sheet: { render() { throw new Error("The embedded page sheet must not be reused"); } }
+    sheet: new env.StandaloneJournalPageSheet({ document: null })
   };
+  journalPageForEdit.sheet.document = journalPageForEdit;
   const journalPageForObservedEdit = {
     documentName: "JournalEntryPage",
     id: "observed-page",
     uuid: "JournalEntry.parent.JournalEntryPage.observed-page",
     isOwner: true,
     _getSheetClass: () => env.StandaloneJournalPageSheet,
-    sheet: { render() { throw new Error("The embedded observed page sheet must not be reused"); } }
+    sheet: new env.StandaloneJournalPageSheet({ document: null })
   };
+  journalPageForObservedEdit.sheet.document = journalPageForObservedEdit;
   const journalPageOwner = {
     pages: new Map([
       [journalPageForEdit.id, journalPageForEdit],
@@ -326,19 +333,40 @@ async function boot({
     closest: () => ({ dataset: { pageId: journalPageForEdit.id } })
   });
   const observedEditActionResult = await observedEditAction.call(journalSubsheet, {}, {});
-  assert.equal(editActionResult.editor.document, journalPageForEdit,
-    "Edit page opens an independent sheet for the requested JournalEntryPage");
-  assert.equal(observedEditActionResult.editor.document, journalPageForObservedEdit,
-    "Edit observed page opens an independent sheet for the currently displayed page");
-  assert.equal(editActionResult.options.force, true);
-  assert.equal(observedEditActionResult.options.force, true);
+  assert.equal(editActionResult.editor, journalPageForEdit.sheet,
+    "Edit page uses MEJ's registered standalone page sheet for the requested JournalEntryPage");
+  assert.equal(observedEditActionResult.editor, journalPageForObservedEdit.sheet,
+    "Edit observed page uses the registered sheet for the currently displayed page");
+  assert.equal(editActionResult.editor.renderOptions, true);
+  assert.equal(observedEditActionResult.editor.renderOptions, true);
   assert.equal(
     editActionResult.editor[Symbol.for("tabbed-foundry.mej-standalone-page-editor")],
     true,
-    "independent page editors carry a routing marker so MEJ navigation cannot swallow them"
+    "the MEJ page editor is marked before the original action calls render(true)"
   );
-  assert.equal(env.getOriginalPageEditCalls(), 0,
-    "MEJ's parent-rerender edit actions are replaced rather than invoked");
+  assert.equal(env.getOriginalPageEditCalls(), 2,
+    "the original MEJ actions still execute after their editor is marked");
+
+  // When no cached document sheet is available, the adapter creates a clean
+  // independent sheet rather than trying to render the MEJ-owned subsheet.
+  const fallbackPage = {
+    documentName: "JournalEntryPage",
+    id: "fallback-page",
+    uuid: "JournalEntry.parent.JournalEntryPage.fallback-page",
+    isOwner: true,
+    _getSheetClass: () => env.StandaloneJournalPageSheet
+  };
+  journalPageOwner.pages.set(fallbackPage.id, fallbackPage);
+  const fallbackEditorResult = await editAction.call(journalSubsheet, {}, {
+    closest: () => ({ dataset: { pageId: fallbackPage.id } })
+  });
+  assert.equal(fallbackEditorResult.editor.document, fallbackPage);
+  assert.equal(fallbackEditorResult.options.force, true);
+  assert.equal(
+    fallbackEditorResult.editor[Symbol.for("tabbed-foundry.mej-standalone-page-editor")],
+    true
+  );
+  enhancedJournal.subsheetRenderEvents.length = 0;
 
   // MEJ 14.02 does not await renderSubSheet() from _onRender(). Tabbed must
   // await that async page render and serialize a following Journal tab switch

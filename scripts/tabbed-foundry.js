@@ -372,14 +372,19 @@ function scheduleCombatTrackerRefresh(app) {
 
   pendingCombatTrackerRefreshes.add(app);
   const refresh = () => {
-    pendingCombatTrackerRefreshes.delete(app);
-    if (app._closed === true || app.rendered === false) return;
-    Promise.resolve(app.render({ force: true })).catch(error => {
-      console.warn(
-        "[" + MODULE_ID + "] Não foi possível atualizar o Combat Tracker dentro do Tabbed.",
-        { application: app.id, error }
-      );
-    });
+    if (app._closed === true || app.rendered === false) {
+      pendingCombatTrackerRefreshes.delete(app);
+      return;
+    }
+    Promise.resolve()
+      .then(() => app.render({ force: true }))
+      .catch(error => {
+        console.warn(
+          "[" + MODULE_ID + "] Não foi possível atualizar o Combat Tracker dentro do Tabbed.",
+          { application: app.id, error }
+        );
+      })
+      .finally(() => pendingCombatTrackerRefreshes.delete(app));
   };
 
   const view = app.element?.ownerDocument?.defaultView;

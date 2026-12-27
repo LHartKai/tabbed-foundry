@@ -411,6 +411,27 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
   assert.equal(confirmation.element.classList.contains("tabbed-foundry-popup"), true);
   assert.equal(confirmation.renderOptions.force, true);
 
+  // Clearing a detached modal popup's ownership must also release the local
+  // shield and restore its original DialogV2 modal option.
+  firstDocument.dispatch("click", journalTarget, [journalTarget, journalDirectory.element]);
+  const detachableModal = new DialogV2();
+  detachableModal.id = "detachable-modal";
+  detachableModal.options = { modal: true };
+  detachableModal.element = makeElement(doc);
+  await renderRegistration.fn.call(detachableModal, nativeRender, { force: true });
+  assert.equal(detachableModal.options.modal, false,
+    "a DialogV2 inside Tabbed uses a local modal instead of blocking the primary workspace");
+  const modalContainer = host.element.querySelector(".window-content");
+  assert.ok(modalContainer.children.some(child =>
+    child.className === "tabbed-foundry-modal-shield"
+  ), "a local modal shield is installed while the DialogV2 belongs to Tabbed");
+  context.game[Symbol.for("tabbed-foundry.set-application-owner")](detachableModal, null);
+  assert.equal(detachableModal.options.modal, true,
+    "clearing ownership restores the DialogV2's original modal option");
+  assert.equal(modalContainer.children.some(child =>
+    child.className === "tabbed-foundry-modal-shield"
+  ), false, "clearing ownership removes the now-unneeded local modal shield");
+
   // A third-party utility app with no Document and no conventional "Config"
   // class suffix is still a floating popup when a Tabbed-owned app launches it.
   firstDocument.dispatch("click", journalTarget, [journalTarget, journalDirectory.element]);

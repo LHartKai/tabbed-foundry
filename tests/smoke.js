@@ -578,16 +578,36 @@ async function boot({ libWrapperActive = true, registerThrows = false, role = 4 
   await combatRefreshHost.adopt(combatTracker);
   combatTracker.active = false;
 
+  const visibleCombat = {
+    documentName: "Combat",
+    id: "combat-document",
+    combatants: { contents: [{ id: "combatant-document", actorId: "actor-in-combat", tokenId: "token-in-combat" }] }
+  };
+  combatTracker.combats = [visibleCombat];
+  combatTracker.viewed = visibleCombat;
+
   // The native sidebar keeps its own CombatTracker instance registered even
   // when the tab has never been opened. Document changes must refresh it and
   // the Tabbed-managed instance without activating the native sidebar tab.
   const inactiveNativeCombatTracker = new env.CombatTracker({ id: "native-combat" });
   inactiveNativeCombatTracker.active = false;
   inactiveNativeCombatTracker.rendered = false;
+  inactiveNativeCombatTracker.combats = [visibleCombat];
+  inactiveNativeCombatTracker.viewed = visibleCombat;
   env.context.ui.sidebar = { tabs: { combat: inactiveNativeCombatTracker } };
 
-  for (const callback of env.hooks.get("updateCombat") ?? []) callback({ id: "combat-document" });
-  for (const callback of env.hooks.get("updateCombatant") ?? []) callback({ id: "combatant-document" });
+  assert.equal(env.hooks.has("combatTurn"), false,
+    "pre-database combatTurn intent hooks do not trigger an early refresh");
+  assert.equal(env.hooks.has("combatRound"), false,
+    "pre-database combatRound intent hooks do not trigger an early refresh");
+  assert.equal(env.hooks.has("combatStart"), false,
+    "pre-database combatStart intent hooks do not trigger an early refresh");
+
+  for (const callback of env.hooks.get("updateCombat") ?? []) callback({ id: "combat-document", documentName: "Combat" });
+  for (const callback of env.hooks.get("updateCombatant") ?? []) callback({
+    id: "combatant-document",
+    parent: visibleCombat
+  });
   await new Promise(resolve => setTimeout(resolve, 10));
   assert.equal(combatTracker.renderCalls, 1,
     "combat and combatant changes are coalesced into one render for the Tabbed tracker");
@@ -599,6 +619,32 @@ async function boot({ libWrapperActive = true, registerThrows = false, role = 4 
     "the native tracker is refreshed without activating its sidebar tab");
   assert.equal(inactiveNativeCombatTracker.active, false,
     "background refresh does not select the native Combat Tracker tab");
+
+  // Actor, Token and ActiveEffect changes only redraw trackers that currently
+  // contain the affected actor/token, avoiding scene-wide refresh churn.
+  for (const callback of env.hooks.get("updateActor") ?? []) callback({ id: "unrelated-actor" });
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(combatTracker.renderCalls, 1,
+    "unrelated actor updates do not redraw the current Combat Tracker");
+  for (const callback of env.hooks.get("updateActor") ?? []) callback({ id: "actor-in-combat" });
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(combatTracker.renderCalls, 2,
+    "an actor currently represented in combat triggers a tracker refresh");
+
+  for (const callback of env.hooks.get("updateToken") ?? []) callback({
+    id: "token-in-combat",
+    actorId: "actor-in-combat"
+  });
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(combatTracker.renderCalls, 3,
+    "a token update for a represented combatant triggers a tracker refresh");
+
+  for (const callback of env.hooks.get("combatTurnChange") ?? []) callback(visibleCombat, {}, {});
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(combatTracker.renderCalls, 4,
+    "the post-database combatTurnChange hook refreshes after the new turn state is committed");
+  assert.equal(inactiveNativeCombatTracker.active, false,
+    "post-database refresh does not activate the native sidebar tab");
   await combatRefreshHost.close();
 
   const enumeratedApp = new env.ApplicationV2();

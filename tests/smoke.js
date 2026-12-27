@@ -1285,6 +1285,7 @@ async function boot({ libWrapperActive = true, registerThrows = false, role = 4 
   const popupClasses = new Set(["tabbed-foundry-popup"]);
   floatingPopup.element = {
     classList: {
+      add(name) { popupClasses.add(name); },
       remove(name) { popupClasses.delete(name); },
       contains(name) { return popupClasses.has(name); }
     }

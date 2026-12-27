@@ -362,17 +362,27 @@ function isCombatTrackerApplication(app) {
 }
 
 function scheduleCombatTrackerRefresh(app) {
+  const renderStates = app?.constructor?.RENDER_STATES ?? ApplicationV2.RENDER_STATES;
+  const state = app?.state;
   if (
     !app ||
     pendingCombatTrackerRefreshes.has(app) ||
     app._closed === true ||
-    app.rendered === false ||
+    state === renderStates?.CLOSING ||
+    state === renderStates?.CLOSED ||
+    state === renderStates?.ERROR ||
     typeof app.render !== "function"
   ) return false;
 
   pendingCombatTrackerRefreshes.add(app);
   const refresh = () => {
-    if (app._closed === true || app.rendered === false) {
+    const currentState = app.state;
+    if (
+      app._closed === true ||
+      currentState === renderStates?.CLOSING ||
+      currentState === renderStates?.CLOSED ||
+      currentState === renderStates?.ERROR
+    ) {
       pendingCombatTrackerRefreshes.delete(app);
       return;
     }
@@ -397,13 +407,23 @@ function scheduleCombatTrackerRefresh(app) {
 }
 
 function refreshTabbedCombatTrackers() {
+  const activeHosts = [...tabbedHosts].filter(instance => instance?.rendered);
+  if (!activeHosts.length) return 0;
+
+  // Foundry keeps the native CombatTracker instance in ui.sidebar.tabs even
+  // while that tab is inactive. ApplicationV2.instances() and the open-app
+  // registry also include Tabbed popouts. Refresh all known tracker instances
+  // so neither presentation depends on the native sidebar tab being opened.
+  const candidates = new Set(getOpenApplications());
+  for (const instance of activeHosts) {
+    for (const app of instance._tabbedApps?.values?.() ?? []) candidates.add(app);
+    for (const app of instance.children?.values?.() ?? []) candidates.add(app);
+  }
+
   let scheduled = 0;
-  for (const instance of tabbedHosts) {
-    if (!instance?.rendered) continue;
-    for (const app of instance._tabbedApps?.values?.() ?? []) {
-      if (isCombatTrackerApplication(app) && scheduleCombatTrackerRefresh(app)) {
-        scheduled += 1;
-      }
+  for (const app of candidates) {
+    if (isCombatTrackerApplication(app) && scheduleCombatTrackerRefresh(app)) {
+      scheduled += 1;
     }
   }
   return scheduled;

@@ -264,7 +264,13 @@ function getOwnerContext(app) {
   // Foundry's own sidebar tabs remain native unless this exact instance is a
   // pop-out created from a live Tabbed-originated action. Do not capture all
   // sidebar applications just because a Tabbed window exists.
-  if (isNativeFoundryUIApplication(app) && app?.isPopout !== true) return null;
+  const presentation = getTabbedPresentation(app);
+  if (
+    isNativeFoundryUIApplication(app) &&
+    app?.isPopout !== true &&
+    presentation !== "popup" &&
+    presentation !== "tab"
+  ) return null;
   return context;
 }
 
@@ -914,6 +920,7 @@ function isOverlayApplication(app, targetHost = null, originContext = null) {
   // Document-backed sheets remain regular tabs unless they explicitly declare
   // popup semantics above.
   return hasManagedOriginatingApplication(originContext) &&
+    !isNativeFoundryUIApplication(app) &&
     !getDocumentForApplication(app);
 }
 
@@ -1137,7 +1144,11 @@ async function routeApplication(app, targetHost, options, originContext, nativeR
     isNativeFoundryUIApplication(app) &&
     !alreadyManaged &&
     !embedded &&
-    !(app?.isPopout === true && hasManagedOriginatingApplication(originContext))
+    !(
+      (app?.isPopout === true || getTabbedPresentation(app) === "popup" ||
+        getTabbedPresentation(app) === "tab") &&
+      hasManagedOriginatingApplication(originContext)
+    )
   ) {
     return nativeRender();
   }

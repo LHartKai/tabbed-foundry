@@ -366,7 +366,7 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
   // Any child application can launch a modal, including after an asynchronous
   // operation. No knowledge of the originating module or action handler is
   // required; the source window's interaction context remains active.
-  firstDocument.dispatch("pointerdown", journalTarget);
+  firstDocument.dispatch("pointerdown", journalTarget, [journalTarget, journalDirectory.element]);
   let resolveDelayedAction;
   const delayedActionGate = new Promise(resolve => {
     resolveDelayedAction = resolve;
@@ -592,7 +592,7 @@ const source = fs.readFileSync(path.join(__dirname, "..", "scripts", "integratio
 
   // Exercise the real static helper shape used by Foundry modules, rather
   // than testing only direct construction and render().
-  firstDocument.dispatch("click", journalTarget);
+  firstDocument.dispatch("click", journalTarget, [journalTarget, journalDirectory.element]);
   const staticConfirmation = await DialogV2.confirm({ content: "Confirm?" });
   assert.equal(staticConfirmation.id, "dialogv2-static-confirm");
   assert.equal(staticConfirmation.parent, host, "DialogV2.confirm() routes through the same ownership manager");

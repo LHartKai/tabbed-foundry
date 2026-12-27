@@ -418,8 +418,16 @@ function ensureCombatTrackerCollectionSubscription(app) {
   // Core may remove inactive sidebar applications from its update registry.
   // Reinsert only while Tabbed owns the tracker, and avoid duplicate entries.
   if (!apps.includes(app)) {
-    apps.push(app);
-    subscription.addedByTabbed = true;
+    try {
+      apps.push(app);
+      subscription.addedByTabbed = true;
+    } catch (error) {
+      console.warn(
+        "[" + MODULE_ID + "] Não foi possível registrar o Combat Tracker na coleção nativa de combates; a atualização por hooks continuará ativa.",
+        { application: app.id, error }
+      );
+      return false;
+    }
   }
 
   if (!subscription.closeListener && typeof app.addEventListener === "function") {
@@ -433,9 +441,14 @@ function releaseCombatTrackerCollectionSubscription(app) {
   const subscription = combatTrackerCollectionSubscriptions.get(app);
   if (!subscription) return false;
   const apps = subscription.collection?.apps;
-  if (subscription.addedByTabbed && Array.isArray(apps)) {
-    const index = apps.indexOf(app);
-    if (index >= 0) apps.splice(index, 1);
+  if (Array.isArray(apps)) {
+    // A closed ApplicationV2 must not remain in the collection's automatic
+    // update list, regardless of whether core or Tabbed first registered it.
+    let index = apps.indexOf(app);
+    while (index >= 0) {
+      apps.splice(index, 1);
+      index = apps.indexOf(app);
+    }
   }
   if (subscription.closeListener) {
     app.removeEventListener?.("close", subscription.closeListener);

@@ -1105,6 +1105,7 @@ async function routeApplication(app, targetHost, options, originContext, nativeR
   // explicit composite owner such as MEJ claims the navigation.
   if (
     app.rendered &&
+    !isStandaloneMEJPageEditor &&
     !embedded &&
     !app.parent &&
     !isOverlayApplication(app) &&

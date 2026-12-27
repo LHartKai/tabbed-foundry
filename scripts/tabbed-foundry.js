@@ -372,7 +372,11 @@ const COMBAT_TRACKER_REFRESH_HOOKS = [
   "canvasReady"
 ];
 
-const pendingCombatTrackerRefreshes = new WeakSet();
+// Keep a Tabbed-hosted tracker in Foundry's documented WorldCollection
+// application registry. The collection can then deliver its own native
+// collection-change refreshes even when the Sidebar tab is inactive.
+const combatTrackerCollectionSubscriptions = new WeakMap();
+const combatTrackerRefreshStates = new WeakMap();
 
 function isCombatTrackerApplication(app) {
   const CombatTracker = foundry.applications.sidebar?.tabs?.CombatTracker;
@@ -386,46 +390,118 @@ function isCombatTrackerApplication(app) {
   return app?.constructor?.name === "CombatTracker" && app?.tabName === "combat";
 }
 
-function scheduleCombatTrackerRefresh(app) {
-  if (!app || typeof app.render !== "function") return false;
-  const renderStates = app.constructor?.RENDER_STATES ?? ApplicationV2.RENDER_STATES;
-  const terminalStates = [
+function isCombatTrackerClosed(app) {
+  const renderStates = app?.constructor?.RENDER_STATES ?? ApplicationV2.RENDER_STATES;
+  return app?._closed === true || [
     renderStates?.CLOSING,
     renderStates?.CLOSED,
     renderStates?.ERROR
-  ].filter(state => state !== undefined);
-  if (
-    pendingCombatTrackerRefreshes.has(app) ||
-    app._closed === true ||
-    terminalStates.includes(app.state)
-  ) return false;
+  ].filter(state => state !== undefined).includes(app?.state);
+}
 
-  pendingCombatTrackerRefreshes.add(app);
-  const refresh = () => {
-    if (
-      app._closed === true ||
-      terminalStates.includes(app.state)
-    ) {
-      pendingCombatTrackerRefreshes.delete(app);
+function ensureCombatTrackerCollectionSubscription(app) {
+  if (!isCombatTrackerApplication(app)) return false;
+  const collection = game.combats;
+  const apps = collection?.apps;
+  if (!Array.isArray(apps)) return false;
+
+  let subscription = combatTrackerCollectionSubscriptions.get(app);
+  if (!subscription || subscription.collection !== collection) {
+    subscription = {
+      collection,
+      addedByTabbed: false,
+      closeListener: null
+    };
+    combatTrackerCollectionSubscriptions.set(app, subscription);
+  }
+
+  // Core may remove inactive sidebar applications from its update registry.
+  // Reinsert only while Tabbed owns the tracker, and avoid duplicate entries.
+  if (!apps.includes(app)) {
+    apps.push(app);
+    subscription.addedByTabbed = true;
+  }
+
+  if (!subscription.closeListener && typeof app.addEventListener === "function") {
+    subscription.closeListener = () => releaseCombatTrackerCollectionSubscription(app);
+    app.addEventListener("close", subscription.closeListener, { once: true });
+  }
+  return true;
+}
+
+function releaseCombatTrackerCollectionSubscription(app) {
+  const subscription = combatTrackerCollectionSubscriptions.get(app);
+  if (!subscription) return false;
+  const apps = subscription.collection?.apps;
+  if (subscription.addedByTabbed && Array.isArray(apps)) {
+    const index = apps.indexOf(app);
+    if (index >= 0) apps.splice(index, 1);
+  }
+  if (subscription.closeListener) {
+    app.removeEventListener?.("close", subscription.closeListener);
+  }
+  combatTrackerCollectionSubscriptions.delete(app);
+  return true;
+}
+
+function enqueueCombatTrackerRefresh(app, state) {
+  if (state.scheduled) return;
+  state.scheduled = true;
+
+  // Do not use requestAnimationFrame here. Detached/background Electron
+  // windows may throttle animation frames, which is unsuitable for keeping
+  // document state synchronized.
+  Promise.resolve().then(async () => {
+    state.scheduled = false;
+    if (isCombatTrackerClosed(app)) {
+      combatTrackerRefreshStates.delete(app);
       return;
     }
-    Promise.resolve()
-      .then(() => app.render({ force: true }))
-      .catch(error => {
-        console.warn(
-          "[" + MODULE_ID + "] Não foi possível atualizar o Combat Tracker dentro do Tabbed.",
-          { application: app.id, error }
-        );
-      })
-      .finally(() => pendingCombatTrackerRefreshes.delete(app));
-  };
+    if (state.rendering) {
+      state.dirty = true;
+      return;
+    }
 
-  const view = app.element?.ownerDocument?.defaultView;
-  if (typeof view?.requestAnimationFrame === "function") {
-    view.requestAnimationFrame(refresh);
-  } else {
-    setTimeout(refresh, 0);
+    state.rendering = true;
+    state.dirty = false;
+    try {
+      await app.render({ force: true });
+    } catch (error) {
+      console.warn(
+        "[" + MODULE_ID + "] Não foi possível atualizar o Combat Tracker dentro do Tabbed.",
+        { application: app.id, error }
+      );
+    } finally {
+      state.rendering = false;
+      if (isCombatTrackerClosed(app)) {
+        combatTrackerRefreshStates.delete(app);
+      } else if (state.dirty) {
+        // An update landed while render() was preparing or replacing its
+        // content. Never drop it: run one trailing render using the newest
+        // persisted Combat/Combatant state.
+        enqueueCombatTrackerRefresh(app, state);
+      } else {
+        combatTrackerRefreshStates.delete(app);
+      }
+    }
+  });
+}
+
+function scheduleCombatTrackerRefresh(app) {
+  if (!app || typeof app.render !== "function" || isCombatTrackerClosed(app)) return false;
+
+  let state = combatTrackerRefreshStates.get(app);
+  if (!state) {
+    state = { scheduled: false, rendering: false, dirty: false };
+    combatTrackerRefreshStates.set(app, state);
   }
+
+  if (state.scheduled || state.rendering) {
+    state.dirty = true;
+    return false;
+  }
+
+  enqueueCombatTrackerRefresh(app, state);
   return true;
 }
 
@@ -447,8 +523,14 @@ function getCombatTrackerCombats(app) {
   } catch (_error) {
     // A non-standard tracker may not expose the core combats accessor.
   }
-  if (app?.viewed && !combats.some(combat => combat?.id === app.viewed.id)) {
-    combats.push(app.viewed);
+  // Foundry exposes the globally viewed encounter on game.combats.viewed.
+  // Include it even when an inactive tracker instance still holds an older
+  // local view, so event filtering cannot ignore the combat actually shown.
+  const viewed = game.combats?.viewed ?? game.combat ?? app?.viewed ?? null;
+  for (const combat of [app?.viewed, viewed]) {
+    if (combat && !combats.some(candidate => candidate?.id === combat.id)) {
+      combats.push(combat);
+    }
   }
   return combats;
 }
@@ -543,13 +625,18 @@ function refreshTabbedCombatTrackers(hookName, document) {
 
   let scheduled = 0;
   for (const app of candidates) {
+    if (!isCombatTrackerApplication(app)) continue;
+
+    const hostedByTabbed = activeHosts.some(instance =>
+      instance._tabbedApps?.get?.(String(app.id)) === app ||
+      instance.children?.get?.(String(app.id)) === app
+    );
+    if (hostedByTabbed) ensureCombatTrackerCollectionSubscription(app);
+
     if (
-      isCombatTrackerApplication(app) &&
       isCombatTrackerAffectedByHook(app, hookName, document) &&
       scheduleCombatTrackerRefresh(app)
-    ) {
-      scheduled += 1;
-    }
+    ) scheduled += 1;
   }
   return scheduled;
 }
@@ -1495,6 +1582,7 @@ class TabbedFoundryHost extends HandlebarsApplication {
       const previousParent = app.parent;
       await this.renderChild(app, options);
       game[Symbol.for("tabbed-foundry.set-application-owner")]?.(app, this);
+      if (isCombatTrackerApplication(app)) ensureCombatTrackerCollectionSubscription(app);
       // renderChild establishes the new parent relationship, but clean a stale
       // entry from the previous parent's child registry defensively. This is
       // important when an explicit detach originated inside another app.

@@ -868,33 +868,11 @@ const OVERLAY_APPLICATION_CLASS_TOKENS = new Set([
   "selector", "modal", "configuration", "config"
 ]);
 
-function isStandaloneJournalPageEditor(app, targetHost = null) {
-  const document = getDocumentForApplication(app);
-  if (
-    document?.documentName !== "JournalEntryPage" ||
-    isInternalJournalPageView(app, targetHost)
-  ) {
-    return false;
-  }
-
-  const embeddedOwner = app?.enhancedjournal;
-  if (
-    embeddedOwner &&
-    typeof embeddedOwner.open === "function" &&
-    typeof embeddedOwner.renderSubSheet === "function"
-  ) return false;
-
-  const visited = new Set();
-  let parent = app?.parent ?? null;
-  while (parent && !visited.has(parent)) {
-    if (isMonksEnhancedJournalApplication(parent)) return false;
-    visited.add(parent);
-    parent = parent.parent ?? null;
-  }
-
-  // A standalone JournalEntryPage sheet is an editor window. Inline page
-  // views and MEJ-owned subsheets are excluded above and keep their owner.
-  return true;
+function isStandaloneJournalPageEditor(app) {
+  // JournalEntryPage sheets also appear during MEJ's create-and-open flow.
+  // Only the MEJ edit actions set this marker, so generic page sheets retain
+  // their normal navigation and ownership lifecycle.
+  return app?.[MEJ_STANDALONE_PAGE_EDITOR] === true;
 }
 
 function isSemanticUtilityOverlay(app) {

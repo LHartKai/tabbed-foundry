@@ -3905,12 +3905,32 @@ function installDetachInterceptor() {
               this.element?.classList?.remove?.("tabbed-foundry-popup");
               game[Symbol.for("tabbed-foundry.set-application-owner")]?.(this, null);
               parent.release(this.id, { restorePosition: false, closeWhenEmpty: false });
-              installExternalApplicationDrag(this);
+              // Drag support is optional. A DOM mismatch must not turn a
+              // successful native detach into a rejected detach operation.
+              try {
+                installExternalApplicationDrag(this);
+              } catch (dragError) {
+                console.warn("[" + MODULE_ID + "] Não foi possível preparar o arraste da janela desanexada.", dragError);
+              }
               return result;
             } catch (error) {
               parent._detachingApps.delete(this.id);
-              parent._decorateChild(this);
-              parent._scheduleLayout();
+              // Floating overlays are host children but deliberately absent
+              // from _tabbedApps and the pane tree. The tab decorator would
+              // mark them hidden because no pane can be found. Restore their
+              // own presentation only when Foundry still keeps the parent
+              // link; a detach that already succeeded must not be re-adopted.
+              const stillParented = this.parent === parent ||
+                parent.children?.get(this.id) === this;
+              if (stillParented && !parent._tabbedApps.has(this.id)) {
+                this.element?.classList?.remove?.("tabbed-foundry-child");
+                this.element?.classList?.add?.("tabbed-foundry-popup");
+                if (this.element) this.element.hidden = false;
+                this.element?.setAttribute?.("aria-hidden", "false");
+              } else if (stillParented) {
+                parent._decorateChild(this);
+              }
+              if (stillParented) parent._scheduleLayout();
               throw error;
             }
           });

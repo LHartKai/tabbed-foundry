@@ -599,8 +599,10 @@ async function boot({ libWrapperActive = true, registerThrows = false, role = 4 
   const inactiveNativeCombatTracker = new env.CombatTracker({ id: "native-combat" });
   inactiveNativeCombatTracker.active = false;
   inactiveNativeCombatTracker.rendered = false;
-  inactiveNativeCombatTracker.combats = [visibleCombat];
-  inactiveNativeCombatTracker.viewed = visibleCombat;
+  // Simulate the native instance having an out-of-date local view while
+  // the collection already knows which combat is globally viewed.
+  inactiveNativeCombatTracker.combats = [];
+  inactiveNativeCombatTracker.viewed = null;
   env.context.ui.sidebar = { tabs: { combat: inactiveNativeCombatTracker } };
 
   assert.equal(env.hooks.has("combatTurn"), false,

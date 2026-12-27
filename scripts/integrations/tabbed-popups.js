@@ -1476,23 +1476,28 @@ function installLegacyApplicationCapture() {
       function (wrapped, force = false, options = {}) {
         const existingOwner = legacyApplicationOwners.get(this);
         const context = existingOwner?.rendered
-          ? { host: existingOwner }
-          : getActiveTabbedContext();
+          ? { host: existingOwner, sourceApps: [this], explicitlyOwned: true }
+          : getOwnerContext(this);
         const wasRendered = Boolean(this.rendered);
+        const shouldCapture = existingOwner?.rendered === true ||
+          hasManagedOriginatingApplication(context);
         const result = wrapped(force, options);
 
         lastRoutingDecision = {
           build: ROUTER_BUILD,
-          type: context?.host?.rendered && (!wasRendered || existingOwner === context.host) ? "tabbed-v1" : "native-v1",
+          type: shouldCapture && context?.host?.rendered &&
+            (!wasRendered || existingOwner === context.host) ? "tabbed-v1" : "native-v1",
           application: this?.constructor?.name ?? "Unknown",
           host: context?.host?.id ?? existingOwner?.id ?? null,
+          originVerified: shouldCapture,
           elementFound: Boolean(getLegacyApplicationElement(this))
         };
 
-        // Capture first-time windows created from Tabbed, and keep refreshing
-        // already-owned legacy windows in their existing host. Do not steal a
-        // legacy app that was already open in the native Foundry workspace.
-        if (context?.host?.rendered && (!wasRendered || existingOwner === context.host)) {
+        // Capture first-time legacy windows only when the action has a live,
+        // managed Tabbed origin. Existing V1 windows remain with their explicit
+        // owner, and a previously-open native V1 app is never stolen.
+        if (shouldCapture && context?.host?.rendered &&
+            (!wasRendered || existingOwner === context.host)) {
           if (!moveLegacyApplicationToHost(this, context.host)) {
             console.warn(
               "[" + MODULE_ID + "] Aplicação V1 criada a partir do Tabbed, mas seu elemento não pôde ser movido.",

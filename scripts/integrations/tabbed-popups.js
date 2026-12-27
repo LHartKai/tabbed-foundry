@@ -29,6 +29,11 @@ const legacyApplicationOwners = new WeakMap();
 const legacyApplicationsByHost = new WeakMap();
 const legacyHostCleanup = new WeakSet();
 const pendingRoutes = new WeakMap();
+// renderChild() invokes the child's render() method. Mark router-owned child
+// renders so the nested ApplicationV2.render wrapper delegates to Foundry
+// instead of awaiting the outer route Promise that is currently awaiting
+// renderChild() itself.
+const hostChildRenderInProgress = new WeakSet();
 const contextMenuOwners = new WeakMap();
 const contextMenuElementOwners = new WeakMap();
 const cleanedHostSessions = new WeakSet();
@@ -1252,7 +1257,12 @@ async function routeApplication(app, targetHost, options, originContext, nativeR
           // context (and overflow clipping) keeps the popup behind the pane tabs.
           const previousParent = app.parent;
           await targetHost.ensureDetachedWindow();
-          await targetHost.renderChild(app, options);
+          hostChildRenderInProgress.add(app);
+          try {
+            await targetHost.renderChild(app, options);
+          } finally {
+            hostChildRenderInProgress.delete(app);
+          }
           if (
             previousParent &&
             previousParent !== targetHost &&
@@ -1302,6 +1312,10 @@ function installApplicationCapture() {
       MODULE_ID,
       "foundry.applications.api.ApplicationV2.prototype.render",
       function (wrapped, options = {}, legacyOptions = {}) {
+        // ApplicationV2.renderChild() re-enters this wrapper for the child.
+        // That inner render is the operation the outer routing promise is
+        // waiting for, so it must reach Foundry's renderer directly.
+        if (hostChildRenderInProgress.has(this)) return wrapped(options, legacyOptions);
         if (isTabbedHost(this)) return wrapped(options, legacyOptions);
         if (isRegisteredNativeApplication(this) || getTabbedPresentation(this) === "native") {
           lastRoutingDecision = {

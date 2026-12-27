@@ -1320,14 +1320,26 @@ function installApplicationCapture() {
         }
 
         const context = getOwnerContext(this);
-        if (!context?.host || (this.parent && isManagedByHost(this, context.host))) {
+        const alreadyManagedChild = Boolean(
+          context?.host &&
+          this.parent &&
+          isManagedByHost(this, context.host)
+        );
+        const shouldRouteManagedChildAsOverlay = alreadyManagedChild &&
+          isOverlayApplication(this, context.host);
+        if (
+          !context?.host ||
+          (alreadyManagedChild && !shouldRouteManagedChildAsOverlay)
+        ) {
           lastRoutingDecision = {
             build: ROUTER_BUILD,
             type: "native",
             application: this?.constructor?.name ?? "Unknown",
             applicationDocument: getApplicationDocument(this)?.URL ?? null,
             activeHost: activeTabbedContext?.host?.id ?? null,
-            reason: context?.host ? "already-parented-outside-managed-host" : "no-tabbed-owner-context"
+            reason: context?.host
+              ? "already-parented-outside-managed-host"
+              : "no-tabbed-owner-context"
           };
           return wrapped(options, legacyOptions);
         }

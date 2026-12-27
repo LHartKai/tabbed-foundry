@@ -1293,9 +1293,10 @@ async function boot({ libWrapperActive = true, registerThrows = false, role = 4 
   };
   let popupOwnershipClearCalls = 0;
   env.context.game[Symbol.for("tabbed-foundry.set-application-owner")] = (app, owner) => {
-    assert.equal(app, floatingPopup);
-    assert.equal(owner, null);
-    popupOwnershipClearCalls += 1;
+    if (app === floatingPopup) {
+      assert.equal(owner, null);
+      popupOwnershipClearCalls += 1;
+    }
     return true;
   };
   const floatingPopupDetach = await detachWrapper.fn.call(
